@@ -68,7 +68,52 @@ def list_disks(sock: socket.socket) -> list[str]:
     return sorted(devs)
 
 
+def connect_usbmux_direct() -> socket.socket:
+    """Talk to usbmuxd directly and only accept a USB device in restore mode (0x12ac)."""
+    import plistlib, struct
+
+    def req(s: socket.socket, d: dict) -> dict:
+        d = {"ClientVersionString": "macosonipad", "ProgName": "macosonipad", "kLibUSBMuxVersion": 3, **d}
+        b = plistlib.dumps(d)
+        s.sendall(struct.pack("<IIII", 16 + len(b), 1, 8, 1) + b)
+
+        def rd(n: int) -> bytes:
+            r = b""
+            while len(r) < n:
+                c = s.recv(n - len(r))
+                if not c:
+                    raise SystemExit("usbmuxd closed the connection")
+                r += c
+            return r
+
+        return plistlib.loads(rd(struct.unpack("<I", rd(16)[:4])[0] - 16))
+
+    def conn() -> socket.socket:
+        s = socket.socket(socket.AF_UNIX)
+        s.connect("/var/run/usbmuxd")
+        return s
+
+    devs = [
+        d for d in req(conn(), {"MessageType": "ListDevices"}).get("DeviceList", [])
+        if d["Properties"].get("ConnectionType") == "USB" and d["Properties"].get("ProductID") == 0x12AC
+    ]
+    if len(devs) != 1:
+        raise SystemExit(f"Expected exactly one USB restore-mode device, found {len(devs)}")
+    s = conn()
+    r = req(s, {"MessageType": "Connect", "DeviceID": devs[0]["DeviceID"], "PortNumber": socket.htons(2222)})
+    if r.get("Number") != 0:
+        raise SystemExit(f"usbmuxd connect failed: {r.get('Number')}")
+    return s
+
+
 def connect_with_iproxy(port: int, start_iproxy: bool) -> tuple[socket.socket, subprocess.Popen | None]:
+    if os.environ.get("MACOSONIPAD_USBMUX_DIRECT") == "1":
+        s = connect_usbmux_direct()
+        s.sendall(b"PING\n")
+        pong = recv_line(s)
+        if not pong.startswith("PONG"):
+            raise SystemExit(f"ipad_ramdiskd did not answer: {pong!r}")
+        return s, None, ("v2" in pong)
     proc = None
     if start_iproxy:
         proc = subprocess.Popen(

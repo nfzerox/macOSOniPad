@@ -216,12 +216,14 @@ else
 
     # iBoot rejects kernelcache.img4 whose exact byte size is a multiple of 64!
     KC_SZ="$(stat -f%z "$OUT/kernelcache.img4")"
-    if [ $((KC_SZ % 64)) -eq 0 ]; then
-        echo "  [!] kernelcache.img4 size ($KC_SZ) is a multiple of 64 — appending 1-byte pad before re-wrapping"
-        printf '\x00' >> "$OUT/kernelcache.raw"
+    # The pad must not compress away, a single zero byte does.
+    while [ $((KC_SZ % 64)) -eq 0 ]; do
+        echo "  [!] kernelcache.img4 size ($KC_SZ) is a multiple of 64 — appending a pad before re-wrapping"
+        printf 'q7Z.kW2' >> "$OUT/kernelcache.raw"
         "$IPSW" img4 im4p create --type rkrn --compress lzfse_iboot "$OUT/kernelcache.raw" -o "$OUT/kernelcache.im4p"
         "$IPSW" img4 create --im4p "$OUT/kernelcache.im4p" --im4m "$IM4M" --output "$OUT/kernelcache.img4"
-    fi
+        KC_SZ="$(stat -f%z "$OUT/kernelcache.img4")"
+    done
 
     # Also emit fsboot-tagged IMG4s (dtre / trst / krnl) for standalone RP2350 NVMe stick boot
     mkdir -p "$OUT/fsboot"

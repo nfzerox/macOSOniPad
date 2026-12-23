@@ -65,8 +65,9 @@ bootstrap_venv() {
         local gosrc
         gosrc="$(mktemp -d /tmp/ipsw_a2sb_build.XXXXXX)"
         trap 'rm -rf "$gosrc"' RETURN
-        git clone --quiet --filter=blob:none --no-checkout https://github.com/blacktop/ipsw.git "$gosrc"
-        git -C "$gosrc" checkout --quiet b7229017
+        git -C "$gosrc" init --quiet
+        git -C "$gosrc" fetch --quiet --depth 1 https://github.com/blacktop/ipsw.git b7229017247457d7cf310c942dd9910e485624b3
+        git -C "$gosrc" checkout --quiet FETCH_HEAD
         cp "$UNCACHE_DIR/dyld_a2sb.go" "$gosrc/cmd/ipsw/cmd/dyld/dyld_a2sb.go"
         (cd "$gosrc" && go build -o "$VENV/bin/ipsw-a2sb" ./cmd/ipsw)
     fi

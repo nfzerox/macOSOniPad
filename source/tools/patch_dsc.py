@@ -496,7 +496,7 @@ def patch_dsc_dir(
     ref_dsc: Path | None = None,
     ipsw_bin: str | None = None,
 ) -> dict[str, str]:
-    ipsw = ipsw_bin or shutil.which("ipsw") or "/opt/homebrew/bin/ipsw"
+    ipsw = ipsw_bin or os.environ.get("DSC_IPSW") or shutil.which("ipsw") or "/opt/homebrew/bin/ipsw"
     subcaches = _index_subcaches(dsc_dir)
     if not subcaches:
         raise FileNotFoundError(f"No dyld_shared_cache_arm64e* files found in {dsc_dir}")

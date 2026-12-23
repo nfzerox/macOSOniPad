@@ -8,6 +8,7 @@ raw position-independent machine code that slides automatically with KASLR.
 
 from __future__ import annotations
 
+import os
 import shutil
 import struct
 import subprocess
@@ -73,7 +74,7 @@ def compile_cave(
 
     Returns `(machine_code_bytes, exported_symbol_vas, bss_size)`.
     """
-    clang = shutil.which("clang") or "/usr/bin/clang"
+    clang = os.environ.get("CAVE_CC") or shutil.which("clang") or "/usr/bin/clang"
     src = Path(source_path)
     externals = dict(externals or {})
 

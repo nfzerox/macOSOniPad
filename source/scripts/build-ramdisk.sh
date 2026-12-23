@@ -204,11 +204,13 @@ if [ -s "$IM4M" ]; then
         "$IPSW" img4 create --im4p "$OUT/${stem}.im4p" --im4m "$IM4M" --output "$OUT/${stem}.img4"
     done
     KC_SZ="$(stat -f%z "$OUT/kernelcache.img4")"
-    if [ $((KC_SZ % 64)) -eq 0 ]; then
-        printf '\x00' >> "$OUT/kernelcache.raw"
+    # The pad must not compress away, a single zero byte does.
+    while [ $((KC_SZ % 64)) -eq 0 ]; do
+        printf 'q7Z.kW2' >> "$OUT/kernelcache.raw"
         "$IPSW" img4 im4p create --type rkrn --compress lzfse_iboot "$OUT/kernelcache.raw" -o "$OUT/kernelcache.im4p"
         "$IPSW" img4 create --im4p "$OUT/kernelcache.im4p" --im4m "$IM4M" --output "$OUT/kernelcache.img4"
-    fi
+        KC_SZ="$(stat -f%z "$OUT/kernelcache.img4")"
+    done
 else
     echo "  [!] No IM4M yet at $IM4M — IM4P payloads ready (will wrap to IMG4 automatically on Day 1)."
 fi
