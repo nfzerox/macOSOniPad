@@ -743,6 +743,17 @@ def _emit_stub_cave(
         0x1A9F07E0,  # cset w0, ne
         0xD65F03C0,  # ret
     ])
+    # Quarantine: x20 = "0081;..." for user space. Sets QTN_FLAG_DO_NOT_TRANSLOCATE (0x0100) in it
+    add_fn("__qtn_no_translocate_hook", [
+        0x39400688,  # ldrb w8, [x20, #1]
+        0x4A481909,  # eor w9, w8, w8, lsr #6 (the ASCII letters are odd where the digits are even)
+        0x2A2903E9,  # mvn w9, w9
+        0x12000129,  # and w9, w9, #1
+        0x0B090108,  # add w8, w8, w9
+        0x39000688,  # strb w8, [x20, #1]
+        0xAA1403E0,  # mov x0, x20
+        0xD65F03C0,  # ret
+    ])
     # int csr_get_active_config(uint32_t *out): *out = 0x0fef; return 0
     add_fn("_csr_get_active_config", [
         0x5281FDE8,  # mov w8, #0x0fef
@@ -1661,6 +1672,25 @@ def port_kexts(
             struct.pack_into("<I", new_buf, dst_exec_fo + b_off, 0x14000000 | (delta & 0x03FFFFFF))
             if verbose:
                 print(f"[kextport] Sandbox: patched _hook_cred_label_update_execve @ {pk.new_exec_va + b_off:#x} -> {pk.new_exec_va + clr_off:#x} (allow DriverKit unsandboxed exec)")
+
+        if pk.name == "Quarantine" and "__qtn_no_translocate_hook" in symbols:
+            # App translocation runs an app that was just downloaded from a nullfs mount. iPadOS has
+            # no nullfs, so such apps failed to open with error -36. The user space library learns
+            # the flags from this syscall only, so tell it that none of them needs translocation.
+            # The question at the first start does not change, nor does the attribute of the file,
+            # unless a program writes back the flags that it has read.
+            seq = (0xF94003F8, 0x91000AC1, 0xAA1403E0, 0xAA1803E2)  # ldr x24, [sp] ; add x1, x22, #2 ; mov x0, x20 ; mov x2, x24
+            hits = [
+                off
+                for off in range(0, e_copy - 16, 4)
+                if struct.unpack_from("<IIII", new_buf, dst_exec_fo + off) == seq
+            ]
+            if len(hits) != 1:
+                raise LookupError(f"Quarantine: expected 1 copyout of the info string, got {len(hits)}")
+            off = hits[0] + 8
+            struct.pack_into("<I", new_buf, dst_exec_fo + off, _encode_b(pk.new_exec_va + off, symbols["__qtn_no_translocate_hook"], link=True))
+            if verbose:
+                print(f"[kextport] Quarantine: no app translocation (hook @ {pk.new_exec_va + off:#x})")
 
         if pk.name == "AppleVPKeyStore":
             def _vpks_fo(sym_nm: str) -> int:
