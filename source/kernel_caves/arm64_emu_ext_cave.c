@@ -13,6 +13,10 @@
  *   - FEAT_SHA512 (ARMv8.2-A): SHA512H, SHA512H2, SHA512SU0, SHA512SU1,
  *     emitted unconditionally by M1-baseline macOS arm64 crypto runtimes
  *     (Chrome BoringSSL, Node/Raycast native addons) and absent on A12Z.
+ *   - FEAT_LRCPC2 (ARMv8.4-A), aligned LDAPUR* and 32/64-bit STLUR only. They are
+ *     single-copy atomic, but copyin()/copyout() go byte by byte below 16 bytes, and
+ *     another core then sees half of a pointer. Everything else, MAP_JIT memory
+ *     included, is left to macos_compat_cave.c.
  *
  * Compiled with -mgeneral-regs-only -Oz (no FP/SIMD register usage in EL1).
  */
@@ -20,6 +24,10 @@
 #include <stdint.h>
 
 extern int copyin(uint64_t uaddr, void *kaddr, uint64_t len);
+extern int copyin_atomic32(uint64_t uaddr, uint32_t *val);
+extern int copyin_atomic64(uint64_t uaddr, uint64_t *val);
+extern int copyout_atomic32(uint32_t val, uint64_t uaddr);
+extern int copyout_atomic64(uint64_t val, uint64_t uaddr);
 extern void ml_sign_thread_state(void *st, uint64_t pc, uint64_t cpsr,
                                  uint64_t lr, uint64_t x16, uint64_t x17);
 extern void sleh_undef_prev_trampoline(void);
@@ -144,6 +152,40 @@ static inline uint64_t sha512_small_s1(uint64_t x) {
     return ror64(x, 19u) ^ ror64(x, 61u) ^ (x >> 6u);
 }
 
+/* STLUR / LDAPUR{B,H,,SB,SH,SW}: returns 1 if done */
+static int emulate_lrcpc2_atomic(char *st, uint32_t w) {
+    uint32_t size = w >> 30, opc = (w >> 22) & 3u;
+    uint32_t bits = 8u << size, rn = (w >> 5) & 31u, rt = w & 31u;
+    int64_t imm9 = (int64_t)((uint64_t)w << 43) >> 55;
+    if ((size == 3u && opc >= 2u) || (size == 2u && opc == 3u)) return 0;
+    uint64_t *x = (uint64_t *)(st + 0x08u);
+    uint64_t addr = (rn == 31u ? *(uint64_t *)(st + 0x100u) : x[rn]) + (uint64_t)imm9;
+    if ((addr & ((1u << size) - 1u)) != 0u) return 0;
+
+    if (opc == 0u) {
+        uint64_t v = rt == 31u ? 0ULL : x[rt];
+        int rc = -1;
+        __asm__ volatile("dmb ish\n" ::: "memory");
+        if (size == 3u) rc = copyout_atomic64(v, addr);
+        else if (size == 2u) rc = copyout_atomic32((uint32_t)v, addr);
+        __asm__ volatile("dmb ish\n" ::: "memory");
+        return rc == 0;
+    }
+    uint64_t v = 0;
+    if (size == 3u) {
+        if (copyin_atomic64(addr, &v) != 0) return 0;
+    } else {
+        uint32_t word = 0;
+        if (copyin_atomic32(addr & ~3ULL, &word) != 0) return 0;
+        v = (uint64_t)word >> ((addr & 3u) * 8u) << (64u - bits);
+        v = opc == 1u ? v >> (64u - bits) : (uint64_t)((int64_t)v >> (64u - bits));
+        if (opc == 3u) v = (uint32_t)v;
+    }
+    __asm__ volatile("dmb ish\n" ::: "memory");
+    if (rt != 31u) x[rt] = v;
+    return 1;
+}
+
 int emulate_arm64_ext_el0(void *state_ptr) {
     char *st = (char *)state_ptr;
     if (*(const uint32_t *)st != 0x15u) return 0; /* ARM_SAVED_STATE64 */
@@ -158,6 +200,12 @@ int emulate_arm64_ext_el0(void *state_ptr) {
     uint32_t rd = w & 31u;
     volatile uint64_t *dst = (volatile uint64_t *)(st + 0x140u + (uint64_t)rd * 16u);
     const volatile uint64_t *srcn = (const volatile uint64_t *)(st + 0x140u + (uint64_t)rn * 16u);
+
+    /* 0. FEAT_LRCPC2 */
+    if ((w & 0x3F200C00u) == 0x19000000u) {
+        if (emulate_lrcpc2_atomic(st, w)) goto advance_pc;
+        return 0;
+    }
 
     /* 1. FEAT_SHA512: SHA512H, SHA512H2, SHA512SU0, SHA512SU1 */
     if ((w & 0xFFFFFC00u) == 0xCEC08000u) {

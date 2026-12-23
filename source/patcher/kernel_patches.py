@@ -88,6 +88,49 @@ def _find_copyin_copyout(fk: FilesetKernel, sc_map: dict[int, int]) -> tuple[int
     return copyin_va, copyout_va
 
 
+def _find_user_atomics(fk: FilesetKernel) -> dict[str, int]:
+    """Locate copyin_atomic32/64() and copyout_atomic32/64().
+
+    Each has a tiny assembly helper that does the one access. The four callers are next to each
+    other in copyio.c, which tells them from other users of a helper.
+    """
+    seg = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    words = [fk.read_u32(seg.vmaddr + 4 * i) for i in range(seg.filesize // 4)]
+    access = {
+        "copyin_atomic32": [0xB9400008, 0xB9000028],  # ldr w8, [x0] ; str w8, [x1]
+        "copyin_atomic64": [0xF9400008, 0xF9000028],  # ldr x8, [x0] ; str x8, [x1]
+        "copyout_atomic32": [0xB9000020],  # str w0, [x1]
+        "copyout_atomic64": [0xF9000020],  # str x0, [x1]
+    }
+    helpers = {}
+    for name, insns in access.items():
+        tail = insns + [0xD2800000]  # mov x0, #0
+        hits = []
+        for i in range(4, len(words) - 8):
+            if words[i] != tail[0] or words[i : i + len(tail)] != tail:
+                continue
+            j = i - 1 if words[i - 1] == 0xD503201F else i  # nop
+            if words[j - 3 : j] == [0xD503237F, 0xA9BF7BFD, 0x910003FD]:  # pacibsp ; stp ; mov x29, sp
+                hits.append(j - 3)
+        if len(hits) != 1:
+            raise LookupError(f"Expected 1 helper of {name}, found {len(hits)}")
+        helpers[hits[0]] = name
+    found: dict[str, list[int]] = {}
+    for i, w in enumerate(words):
+        if (w & 0xFC000000) == 0x94000000:
+            rel = w & 0x3FFFFFF
+            name = helpers.get(i + (rel - (1 << 26) if rel >> 25 else rel))
+            if name:
+                start = next((k for k in range(i, max(-1, i - 0xC0), -1) if words[k] == 0xD503237F), None)
+                if start is not None:
+                    found.setdefault(name, []).append(seg.vmaddr + 4 * start)
+    anchor = min((v[0] for v in found.values() if len(v) == 1), default=0)
+    found = {name: [va for va in v if abs(va - anchor) < 0x1000] for name, v in found.items()}
+    if sorted(found) != sorted(access) or any(len(v) != 1 for v in found.values()):
+        raise LookupError(f"Could not resolve the atomic user copies: {found}")
+    return {name: v[0] for name, v in found.items()}
+
+
 def patch_amfi_cs_enforcement_disable(fk: FilesetKernel) -> None:
     """Allow `cs_enforcement_disable=1` boot-arg on release kernel without panicking."""
     sva = fk.find_cstring(b"cs_enforcement_disable\x00", "com.apple.driver.AppleMobileFileIntegrity")
@@ -2894,6 +2937,7 @@ def patch_audit_and_csrctl_cave(
         data_va=data_va + bss_sz,
         externals={
             "copyin": copyin_va,
+            **_find_user_atomics(fk),
             "ml_sign_thread_state": externals["ml_sign_thread_state"],
             "sleh_undef_prev_trampoline": syms["sleh_undef_emulate_trampoline"],
             "sleh_sync_clean_exit": externals["sleh_sync_clean_exit"],
@@ -2906,7 +2950,7 @@ def patch_audit_and_csrctl_cave(
         ext_va,
         ext_code,
         expected=b"\x00" * len(ext_code),
-        note=f"Compiled {ext_src.name} ({len(ext_code)} B code, FEAT_FRINTTS)",
+        note=f"Compiled {ext_src.name} ({len(ext_code)} B code, FEAT_FRINTTS, FEAT_SHA512, FEAT_LRCPC2)",
     )
     fk.patch_u32(
         "arm64.emulate_armv84_ec0",
@@ -3326,6 +3370,57 @@ def patch_debug_exception_triage(fk: FilesetKernel) -> None:
             )
             return
     raise LookupError(f"Could not find DEBUG4K b.ne guard before {panic_va:#x}")
+
+
+def patch_iosurface_global_lookup(fk: FilesetKernel) -> None:
+    """Let other processes look up surfaces that were created with kIOSurfaceIsGlobal, as on macOS.
+
+    `IOSurfaceRoot::find_surface` of iPadOS refuses them ("Security: Process %s (%d) failed global
+    (insecure) IOSurface lookup"), macOS returns them. Firefox hands every video frame to its GPU
+    process this way, so videos had sound but no picture ("Failed to look up MacIOSurface").
+    Surfaces without the property and private ones stay refused, which is what macOS does too.
+
+        tbnz w0, #0, found          ; knows_surface()
+        ldr  w8, [surface, #flags]
+        tbnz w8, #19, refuse        ; kIOSurfaceIsPrivate
+        ldr  w9, [root, #options]
+        tbnz w8, #1, global         ; kIOSurfaceIsGlobal
+        ...
+    global:
+        tbnz w9, #2, ...            -> b found
+    """
+    bid = "com.apple.iokit.IOSurface"
+    seg = fk.entries[bid].segments["__TEXT_EXEC"]
+
+    def tb_target(va: int, insn: int) -> int:
+        imm = (insn >> 5) & 0x3FFF
+        return va + 4 * (imm - 0x4000 if imm & 0x2000 else imm)
+
+    hits = []
+    for va in range(seg.vmaddr, seg.vmaddr + seg.filesize - 0x18, 4):
+        if (fk.read_u32(va + 16) & 0xFFF8001F) != 0x37080008:  # tbnz w8, #1
+            continue
+        i = [fk.read_u32(va + 4 * k) for k in range(5)]
+        if (
+            (i[0] & 0xFFF8001F) == 0x37000000  # tbnz w0, #0
+            and (i[1] & 0xFFC0001F) == 0xB9400008  # ldr w8, [xN, #imm]
+            and (i[2] & 0xFFF8001F) == 0x37980008  # tbnz w8, #19
+            and (i[3] & 0xFFC0001F) == 0xB9400009  # ldr w9, [xN, #imm]
+        ):
+            hits.append((tb_target(va, i[0]), tb_target(va + 16, i[4])))
+    if len(hits) != 1:
+        raise LookupError(f"IOSurfaceRoot::find_surface: expected 1 match, got {len(hits)}")
+    found, site = hits[0]
+    orig = fk.read_u32(site)
+    if (orig & 0xFFF8001F) != 0x37100009:  # tbnz w9, #2
+        raise AssertionError(f"IOSurfaceRoot::find_surface: unexpected {orig:#010x} at {site:#x}")
+    fk.patch_u32(
+        "iokit.iosurface_global_lookup",
+        site,
+        0x14000000 | (((found - site) >> 2) & 0x03FFFFFF),
+        expected_insn=orig,
+        note="IOSurfaceRoot::find_surface: return surfaces with kIOSurfaceIsGlobal like macOS",
+    )
 
 
 def patch_iokit_iosurface_root_name(fk: FilesetKernel) -> None:
@@ -7126,6 +7221,7 @@ def apply_all_kernel_patches(
         # The RestoreRamDisk runs iPadOS userland, whose IOSurface.framework looks up the
         # original "IOCoreSurfaceRoot" name and retries with sleep(1) for ~4 minutes.
         patch_iokit_iosurface_root_name(fk)
+    patch_iosurface_global_lookup(fk)
     patch_iokit_disable_dext_crash_panic(fk)
     patch_multitouch_hid_plugin(fk)
     if os.environ.get("MACOSONIPAD_ENABLE_STYLUS", "1") == "1":
