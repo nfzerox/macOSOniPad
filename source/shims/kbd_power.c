@@ -57,6 +57,7 @@ static const struct { int64_t from, to; } key_map[] = {
     { 0xC00000030, 0xC0000019E },   // key with the lock: power -> terminal lock, locks the screen
     { 0xC00000079, 0xFF00000008 },  // backlight up, as sent by the keyboard of a MacBook
     { 0xC0000007A, 0xFF00000009 },  // backlight down
+    { 0xC00000040, 0x700000029 },   // menu (home on iPadOS), top left -> escape
 };
 static int asleep, covered;
 static struct kbd *kbds;

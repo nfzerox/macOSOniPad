@@ -105,6 +105,8 @@ extras = [
     repo / "out/shims/set_default_audio",
     repo / "out/shims/mt_probe",
     repo / "out/shims/smc_dump",
+    repo / "out/shims/hdiutil_shim",
+    repo / "out/shims/no_biometrics",
     repo / "out/shims/ipad_buttond",
     repo / "out/shims/cameracaptured_h10",
     repo / "out/shims/libAppleCVHWA_ipad.dylib",
