@@ -30,6 +30,7 @@ extern int copyout_atomic32(uint32_t val, uint64_t uaddr);
 extern int copyout_atomic64(uint64_t val, uint64_t uaddr);
 extern void ml_sign_thread_state(void *st, uint64_t pc, uint64_t cpsr,
                                  uint64_t lr, uint64_t x16, uint64_t x17);
+extern int jit_patch_insn(uint64_t pc, uint32_t insn);
 extern void sleh_undef_prev_trampoline(void);
 extern void sleh_sync_clean_exit(void);
 
@@ -186,6 +187,36 @@ static int emulate_lrcpc2_atomic(char *st, uint32_t w) {
     return 1;
 }
 
+/* JavaScriptCore asks "is this double an integer?" for every Math.floor() & co. with
+ *     fcvtzs/fcvtns Rt, Dn;  frint32z/frint64z Dd, Dn;  fcmp Dn, Dd;  b.ne
+ * and an exception for each makes them ~100x slower. scvtf Dd, Rt gives the same answer to the
+ * comparison, NaN, -0 and values out of range included, so the JIT code gets that instead.
+ * The one exception is 2^63: 64-bit is only done where the Int52 range check follows, directly
+ * or after a zero check. Returns 1 to run the instruction at pc again. */
+static int frint_to_scvtf(uint64_t pc, uint32_t w) {
+    uint32_t c[6];
+    if ((w & 0x7FFFFC00u) == 0x1E620000u) return 1; /* another core has just replaced it */
+    uint32_t is_64 = (w >> 16) & 1u, sf = is_64 << 31, n = w & 0x3E0u, d = w & 31u;
+    if ((w & 0xFFFEFC00u) != 0x1E684000u || copyin(pc - 4u, c, sizeof(c)) != 0) return 0;
+    uint32_t cvt = (c[0] & ~31u) ^ (sf | n), t = c[0] & 31u;
+    if (cvt != 0x1E780000u && cvt != 0x1E600000u) return 0;
+    if (t == 31u || c[1] != w || d == n >> 5) return 0;
+    if (c[2] != (0x1E602000u | (d << 16) | n) && c[2] != (0x1E602000u | (n << 11) | (d << 5))) return 0;
+    if ((c[3] & 0xFF00001Eu) != 0x54000000u) return 0; /* b.eq, b.ne */
+    if (is_64) {
+        if (!(c[3] & 1u)) return 0; /* the range check is looked for behind b.ne only */
+        uint32_t next = c[4], cb = next & 0xFF00001Fu;
+        if (cb == (0xB4000000u | t)) {
+            next = c[5]; /* cbz Xt: goes on for values other than 0 */
+        } else if (cb == (0xB5000000u | t)) { /* cbnz Xt: they jump */
+            int64_t off = (int64_t)((uint64_t)next << 40) >> 45;
+            if (copyin(pc + 12u + (uint64_t)(off * 4), &next, 4u) != 0) return 0;
+        }
+        if ((next & ~31u) != 0xB24D03E0u) return 0; /* mov Xm, #0x8000000000000 */
+    }
+    return jit_patch_insn(pc, 0x1E620000u | sf | (t << 5) | d);
+}
+
 int emulate_arm64_ext_el0(void *state_ptr) {
     char *st = (char *)state_ptr;
     if (*(const uint32_t *)st != 0x15u) return 0; /* ARM_SAVED_STATE64 */
@@ -206,6 +237,8 @@ int emulate_arm64_ext_el0(void *state_ptr) {
         if (emulate_lrcpc2_atomic(st, w)) goto advance_pc;
         return 0;
     }
+
+    if (frint_to_scvtf(pc, w)) return 1;
 
     /* 1. FEAT_SHA512: SHA512H, SHA512H2, SHA512SU0, SHA512SU1 */
     if ((w & 0xFFFFFC00u) == 0xCEC08000u) {
