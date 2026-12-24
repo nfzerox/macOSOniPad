@@ -34,7 +34,8 @@
 
 #define USAGE_KBD_POWER 0x66
 #define MAX_TRIES 5
-#define MAX_MAP_TRIES 240       // 0.5 s each; at boot the event service takes its time
+#define FAST_MAP_TRIES 25       // 0.2 s each, enough when a keyboard is attached
+#define MAX_MAP_TRIES 265       // then 0.5 s each; at boot the event service takes its time
 #define PAGE_BACKLIGHT 0xff70   // 1 level, 2 fade time for it, 3 enable, 4 fade time for it (ms)
 #define VENDOR_APPLE 0x05ac
 #define COVER_NOTIFICATION "com.macosonipad.cover-closed"     // from ipad_buttond
@@ -229,7 +230,8 @@ static void set_repeat(void) {
 
 // Adds entries to the key mapping of the keyboard's event service, see key_map
 static int map_keys(struct kbd *k) {
-    IOHIDEventSystemClientRef sys = event_system(k->map_tries % 10 == 0);
+    // A client only knows the services from when it was created
+    IOHIDEventSystemClientRef sys = event_system(k->map_tries <= FAST_MAP_TRIES || k->map_tries % 10 == 0);
     CFArrayRef svcs = sys ? IOHIDEventSystemClientCopyServices(sys) : NULL;
     long vid = prop(k->dev, CFSTR(kIOHIDVendorIDKey)), pid = prop(k->dev, CFSTR(kIOHIDProductIDKey));
     int done = 0;
@@ -262,7 +264,7 @@ static void set_power(CFRunLoopTimerRef timer, void *ctx) {
         k->map_tries++;
         k->mapped = map_keys(k);
         if (!k->mapped && k->map_tries < MAX_MAP_TRIES) {   // the event service comes later than the device
-            CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + 0.5);
+            CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + (k->map_tries < FAST_MAP_TRIES ? 0.2 : 0.5));
             return;
         }
         say("keyboard power usage hidden from macOS", k->mapped);
@@ -355,7 +357,7 @@ static void matched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
             k->feature = (IOHIDElementRef)CFRetain(feature);
             k->state = state ? (IOHIDElementRef)CFRetain(state) : NULL;
             CFRunLoopTimerContext tc = { .info = k };
-            k->timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1, 4, 0, 0, set_power, &tc);
+            k->timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.2, 4, 0, 0, set_power, &tc);
             // only the power state is delivered to this process
             CFMutableArrayRef want = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
             if (state) deliver(want, state);
