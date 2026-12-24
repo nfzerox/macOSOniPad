@@ -1,5 +1,5 @@
 /*
- * Freestanding ARMv8.3-A XNU kernel cave for iPadOS 27.3 (24C65) running macOS 27.3 userland.
+ * Freestanding ARMv8.3-A XNU kernel cave for iPadOS running macOS userland.
  *
  * Compiled with patcher/kcc.py into com.apple.kernel.__TEXT_EXEC zero padding (KASLR-safe,
  * strictly PC-relative relocations, .bss only in com.apple.kernel.__DATA).
@@ -7,7 +7,7 @@
  * Implements:
  *   - Minimal BSM audit session syscalls (#350, #351, #353, #354, #357, #358, #359, #428, #429, #432)
  *   - Minimal csrctl (#483) returning SIP-disabled / unauthenticated-root config (0x87f)
- *   - S_ISUID / S_ISGID credential elevation in exec_handle_sugid (matching macOS 27.3 26C60)
+ *   - S_ISUID / S_ISGID credential elevation in exec_handle_sugid (matching macOS XNU)
  *   - APFS DT_get_fstab_entries `vol.fs_spec` override for deterministic internal dual-boot
  *   - IOKit OSMetaClassBase::metaCast alias: "IOAccelerator" -> IOAcceleratorES::gMetaClass
  *   - In-kernel System V semaphores (#254 semctl, #255 semget, #256 semop) with _sleep/wakeup
@@ -91,7 +91,7 @@ extern void pspa_apply_err(void);
 #define DEFAULT_AUID      0xffffffffu /* AU_DEFAUDITID */
 #define INITIAL_ASID      100000u     /* macOS audit session IDs start at 100000 */
 #define MAX_AUDIT_PROCS   128
-#define MAX_ASID_SESSIONS 48
+#define MAX_ASID_SESSIONS 64
 #define IKOT_AUDIT_SYNTH  0x30u       /* unused kobject slot, no NSREQUEST */
 
 #define A_OLDGETCOND    20
@@ -122,7 +122,7 @@ struct auditinfo_addr_k {
     uint64_t ai_flags;    /* +0x28 */
 };
 
-/* Verified against MacOSX27.3.sdk <bsm/audit.h>: sizeof == 56 */
+/* Verified against MacOSX SDK <bsm/audit.h>: sizeof == 56 */
 struct auditpinfo_addr_k {
     uint32_t ap_pid;      /* +0x00 */
     uint32_t ap_auid;     /* +0x04 */
@@ -136,7 +136,7 @@ struct auditpinfo_addr_k {
     uint64_t ap_flags;    /* +0x30 */
 };
 
-/* Verified against MacOSX27.3.sdk <bsm/audit.h>: sizeof == 28 */
+/* Verified against MacOSX SDK <bsm/audit.h>: sizeof == 28 */
 struct auditpinfo_k {
     uint32_t ap_pid;      /* +0x00 */
     uint32_t ap_auid;     /* +0x04 */
@@ -161,7 +161,8 @@ static uint32_t g_asid_sess_evict;
 static struct proc_audit_slot g_audit_slots[MAX_AUDIT_PROCS];
 static struct asid_session    g_asid_sessions[MAX_ASID_SESSIONS];
 
-static inline uint64_t audit_lock_acquire(void) {
+__attribute__((noinline))
+static uint64_t audit_lock_acquire(void) {
     uint64_t daif;
     __asm__ volatile("mrs %0, daif\n\tmsr daifset, #2" : "=r"(daif) :: "memory");
     while (__atomic_exchange_n(&g_audit_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
@@ -170,7 +171,8 @@ static inline uint64_t audit_lock_acquire(void) {
     return daif;
 }
 
-static inline void audit_lock_release(uint64_t daif) {
+__attribute__((noinline))
+static void audit_lock_release(uint64_t daif) {
     __atomic_store_n(&g_audit_lock, 0u, __ATOMIC_RELEASE);
     __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
 }
@@ -218,7 +220,8 @@ static struct asid_session *audit_find_session_locked(uint32_t asid) {
     return (struct asid_session *)0;
 }
 
-static struct asid_session *audit_get_or_alloc_session_locked(uint32_t asid) {
+static struct asid_session *audit_get_or_alloc_session_locked(uint32_t asid, void **evicted_port_out) {
+    if (evicted_port_out) *evicted_port_out = (void *)0;
     if (!asid || asid == 0xffffffffu) asid = INITIAL_ASID;
     struct asid_session *free_s = (struct asid_session *)0;
     for (int i = 0; i < MAX_ASID_SESSIONS; i++) {
@@ -226,9 +229,22 @@ static struct asid_session *audit_get_or_alloc_session_locked(uint32_t asid) {
         if (!free_s && g_asid_sessions[i].asid == 0u) free_s = &g_asid_sessions[i];
     }
     if (!free_s) {
-        /* Keep slot 0 (usually root INITIAL_ASID) pinned; evict slots 1..N-1 round-robin. */
-        int idx = 1 + (int)(g_asid_sess_evict++ % (MAX_ASID_SESSIONS - 1));
+        /* Keep slot 0 (root INITIAL_ASID) pinned and prefer evicting transient
+         * sessions (auid == DEFAULT_AUID) so active Aqua user login sessions
+         * never lose their Mach session port under long uptimes. */
+        int start = 1 + (int)(g_asid_sess_evict++ % (MAX_ASID_SESSIONS - 1));
+        int idx = start;
+        for (int k = 0; k < MAX_ASID_SESSIONS - 1; k++) {
+            int cand = 1 + ((start - 1 + k) % (MAX_ASID_SESSIONS - 1));
+            if (g_asid_sessions[cand].auid == DEFAULT_AUID) {
+                idx = cand;
+                break;
+            }
+        }
         free_s = &g_asid_sessions[idx];
+        if (evicted_port_out && free_s->port) {
+            *evicted_port_out = free_s->port;
+        }
     }
     free_s->asid = asid;
     free_s->auid = DEFAULT_AUID;
@@ -250,15 +266,20 @@ static void *audit_get_or_create_port(uint32_t asid) {
     void *new_port = ipc_kobject_alloc_port((void *)(uintptr_t)asid, IKOT_AUDIT_SYNTH, 0, 1);
     if (!new_port) return (void *)0;
 
+    void *evicted_port = (void *)0;
+    void *drop_new = (void *)0;
     daif = audit_lock_acquire();
-    s = audit_get_or_alloc_session_locked(asid);
+    s = audit_get_or_alloc_session_locked(asid, &evicted_port);
     if (s->port) {
         port = s->port;
+        drop_new = new_port;
     } else {
         s->port = new_port;
         port = new_port;
     }
     audit_lock_release(daif);
+    if (drop_new) ipc_port_release_send(drop_new);
+    if (evicted_port) ipc_port_release_send(evicted_port);
     return port;
 }
 
@@ -404,6 +425,12 @@ static int audit_lookup_pid_info(void *p, uint32_t target_pid, uint32_t *auid_ou
     return 0;
 }
 
+__attribute__((noinline))
+static void audit_refresh_token(void *p) {
+    void *cred = proc_ucred(p);
+    if (cred) set_security_token_task_internal(p, cred);
+}
+
 /* #350 audit(void *record, int length) */
 int cave_audit(void *p, void *uap, int32_t *retval) {
     (void)p; (void)uap;
@@ -470,11 +497,13 @@ int cave_auditon(void *p, void *uap, int32_t *retval) {
         uint64_t flags = 0;
         int err = copyin(u_ptr, &flags, sizeof(flags));
         if (err) return err;
+        void *evicted = (void *)0;
         uint64_t daif = audit_lock_acquire();
         uint32_t asid = audit_proc_resolve_asid_locked(p);
-        struct asid_session *s = audit_get_or_alloc_session_locked(asid);
+        struct asid_session *s = audit_get_or_alloc_session_locked(asid, &evicted);
         s->flags = flags;
         audit_lock_release(daif);
+        if (evicted) ipc_port_release_send(evicted);
         retval[0] = 0;
         return 0;
     }
@@ -555,11 +584,14 @@ int cave_setauid(void *p, void *uap, int32_t *retval) {
     if (!u_ptr) return EFAULT;
     int err = copyin(u_ptr, &auid, sizeof(auid));
     if (err) return err;
+    void *evicted = (void *)0;
     uint64_t daif = audit_lock_acquire();
     uint32_t asid = audit_proc_resolve_asid_locked(p);
-    struct asid_session *s = audit_get_or_alloc_session_locked(asid);
+    struct asid_session *s = audit_get_or_alloc_session_locked(asid, &evicted);
     s->auid = auid;
     audit_lock_release(daif);
+    if (evicted) ipc_port_release_send(evicted);
+    audit_refresh_token(p);
     retval[0] = 0;
     return 0;
 }
@@ -615,19 +647,20 @@ int cave_setaudit_addr(void *p, void *uap, int32_t *retval) {
         assigned_asid = audit_alloc_asid_locked();
         info.ai_asid = assigned_asid;
     }
-    struct asid_session *sess = audit_get_or_alloc_session_locked(assigned_asid);
+    void *evicted = (void *)0;
+    struct asid_session *sess = audit_get_or_alloc_session_locked(assigned_asid, &evicted);
     sess->auid = info.ai_auid;
     sess->flags = info.ai_flags;
     struct proc_audit_slot *ps = audit_proc_get_or_alloc_locked(p, cur_pid);
     ps->asid = assigned_asid;
     audit_lock_release(daif);
+    if (evicted) ipc_port_release_send(evicted);
 
     /* Copy back updated auditinfo_addr_t (critical for AU_ASSIGN_ASID callers like launchd!) */
     err = copyout(&info, u_ptr, sizeof(info));
     if (err) return err;
 
-    void *cred = proc_ucred(p);
-    if (cred) set_security_token_task_internal(p, cred);
+    audit_refresh_token(p);
     retval[0] = 0;
     return 0;
 }
@@ -678,8 +711,7 @@ int cave_audit_session_join(void *p, void *uap, int32_t *retval) {
     }
     asid = ps->asid;
     audit_lock_release(daif);
-    void *cred = proc_ucred(p);
-    if (cred) set_security_token_task_internal(p, cred);
+    audit_refresh_token(p);
     retval[0] = (int32_t)asid;
     return 0;
 }
@@ -737,17 +769,19 @@ __attribute__((naked)) void pspa_apply_2_trampoline(void) {
     );
 }
 
-uint32_t proc_get_asid_for_token(void *p) {
+uint64_t proc_get_auid_asid_for_token(void *p) {
+    uint32_t auid = DEFAULT_AUID;
     uint32_t asid = INITIAL_ASID;
-    proc_get_audit(p, (uint32_t *)0, &asid, (uint64_t *)0);
-    return asid;
+    proc_get_audit(p, &auid, &asid, (uint64_t *)0);
+    return ((uint64_t)auid << 32) | (uint64_t)asid;
 }
 
 /*
  * Hook set_security_token_task_internal at `ldr w8, [sp, #4]; stp w8, w21, [sp, #0x28]`
- * so task->audit_token.val[6] (used by Mach IPC trailers & launchservicesd!) always
- * matches getaudit_addr().ai_asid (100000 default or per-proc assigned ASID).
- * Preserves x0, x1, x2, x3, x9-x15, x30 across C helper call.
+ * so task->audit_token.val[0] (auid) and val[6] (asid) — used by Mach IPC trailers,
+ * securityd, tccd, and launchservicesd — always match getaudit_addr() (e.g. auid=501,
+ * asid=100001+ for Aqua sessions, or DEFAULT_AUID/100000 for root daemons).
+ * Preserves x0, x1, x2, x3, x19-x30 across C helper call; w9/w10 are dead at resume.
  */
 __attribute__((naked)) void audit_token_asid_trampoline(void) {
     __asm__ volatile(
@@ -757,11 +791,16 @@ __attribute__((naked)) void audit_token_asid_trampoline(void) {
         "stp  x2, x3, [sp, #0x10]\n"
         "stp  x29, x30, [sp, #0x20]\n"
         "mov  x0, x19\n"
-        "bl   proc_get_asid_for_token\n"
+        "bl   proc_get_auid_asid_for_token\n"
         "mov  w8, w0\n"
+        "lsr  x9, x0, #32\n"
         "ldp  x29, x30, [sp, #0x20]\n"
         "ldp  x2, x3, [sp, #0x10]\n"
         "ldp  x0, x1, [sp], #0x30\n"
+        "ldr  w10, [sp, #0x10]\n"
+        "cmn  w10, #1\n"
+        "b.ne 1f\n"
+        "str  w9, [sp, #0x10]\n"
         "1:\n"
         "b    audit_token_asid_resume\n"
     );
@@ -792,8 +831,8 @@ int cave_audit_session_port(void *p, void *uap, int32_t *retval) {
 /* ============================================================================
  * S_ISUID / S_ISGID credential elevation for exec_handle_sugid
  *
- * Mirrors macOS 27.3 (26C60) exec_handle_sugid callbacks byte-for-byte.
- * iPadOS 27.3 compiles out CONFIG_SETUID so sudo/su/login/passwd never elevate.
+ * Mirrors macOS exec_handle_sugid callbacks byte-for-byte.
+ * iPadOS compiles out CONFIG_SETUID so sudo/su/login/passwd never elevate.
  * ============================================================================ */
 
 #define KAUTH_UID_NONE 0xffffff9bu /* (uid_t)-101 */
@@ -1094,29 +1133,15 @@ struct sembuf_k {
     int16_t  sem_flg;
 };
 
-struct ipc_perm_k {
-    uint32_t uid;
-    uint32_t gid;
-    uint32_t cuid;
-    uint32_t cgid;
-    uint16_t mode;
-    uint16_t _seq;
-    int32_t  _key;
-};
-
-struct semid_ds_k {
-    struct ipc_perm_k sem_perm;
-    int32_t  sem_base;
-    uint16_t sem_nsems;
-    uint16_t _pad0;
-    int64_t  sem_otime;
-    int32_t  sem_pad1;
-    int32_t  _pad1b;
-    int64_t  sem_ctime;
-    int32_t  sem_pad2;
-    int32_t  sem_pad3[4];
-};
-
+/* Matches Darwin arm64e `struct semid_ds` (sizeof == 72 = 18 x uint32_t, #pragma pack(4)):
+ *   ds[0..3] (+0..12): sem_perm.{uid, gid, cuid, cgid}
+ *   ds[4]    (+16):    sem_perm.mode (low 16) | sem_perm._seq (high 16)
+ *   ds[5]    (+20):    sem_perm._key
+ *   ds[6]    (+24):    sem_base (0)
+ *   ds[7]    (+28):    sem_nsems (low 16)
+ *   ds[8..9] (+32):    sem_otime (int64)
+ *   ds[11..12] (+44):  sem_ctime (int64, 4-byte aligned)
+ */
 struct sysv_sem_set {
     uint8_t  used;
     uint8_t  nsems;
@@ -1124,7 +1149,11 @@ struct sysv_sem_set {
     int32_t  key;
     int32_t  semid;
     uint32_t gen;
-    int32_t  vals[SYSV_MAX_NSEMS];
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t cuid;
+    uint32_t cgid;
+    uint16_t vals[SYSV_MAX_NSEMS];
     int32_t  last_pid[SYSV_MAX_NSEMS];
     uint16_t ncnt[SYSV_MAX_NSEMS];
     uint16_t zcnt[SYSV_MAX_NSEMS];
@@ -1135,14 +1164,20 @@ static uint32_t g_sem_next_seq;
 static struct sysv_sem_set g_sem_sets[SYSV_MAX_SETS];
 static const char k_sem_wmsg[] = "sysvsem";
 
-static inline void sem_lock(void) {
+__attribute__((noinline))
+static uint64_t sem_lock(void) {
+    uint64_t daif;
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #2" : "=r"(daif) :: "memory");
     while (__atomic_exchange_n(&g_sem_lock, 1u, __ATOMIC_ACQUIRE) != 0) {
         __asm__ volatile("yield");
     }
+    return daif;
 }
 
-static inline void sem_unlock(void) {
+__attribute__((noinline))
+static void sem_unlock(uint64_t daif) {
     __atomic_store_n(&g_sem_lock, 0u, __ATOMIC_RELEASE);
+    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
 }
 
 static struct sysv_sem_set *sem_find_by_id(int32_t semid) {
@@ -1161,7 +1196,6 @@ static int32_t proc_pid_of(void *p) {
 
 /* #255 semget(key_t key, int nsems, int semflg) */
 int cave_semget(void *p, void *uap, int32_t *retval) {
-    (void)p;
     const uint64_t *args = (const uint64_t *)uap;
     int32_t key = (int32_t)args[0];
     int32_t nsems = (int32_t)args[1];
@@ -1169,30 +1203,34 @@ int cave_semget(void *p, void *uap, int32_t *retval) {
 
     if (nsems < 0 || nsems > SYSV_MAX_NSEMS) return EINVAL;
 
-    sem_lock();
+    const uint8_t *cr = p ? (const uint8_t *)proc_ucred(p) : (const uint8_t *)0;
+    uint32_t uid = cr ? *(const uint32_t *)(cr + 0x18) : 0u;
+    uint32_t gid = cr ? *(const uint32_t *)(cr + 0x28) : 0u;
+
+    uint64_t daif = sem_lock();
     if (key != IPC_PRIVATE) {
         for (int i = 0; i < SYSV_MAX_SETS; i++) {
             if (g_sem_sets[i].used && g_sem_sets[i].key == key) {
                 if ((semflg & (IPC_CREAT | IPC_EXCL)) == (IPC_CREAT | IPC_EXCL)) {
-                    sem_unlock();
+                    sem_unlock(daif);
                     return EEXIST;
                 }
                 if (nsems > 0 && nsems > g_sem_sets[i].nsems) {
-                    sem_unlock();
+                    sem_unlock(daif);
                     return EINVAL;
                 }
                 retval[0] = g_sem_sets[i].semid;
-                sem_unlock();
+                sem_unlock(daif);
                 return 0;
             }
         }
         if (!(semflg & IPC_CREAT)) {
-            sem_unlock();
+            sem_unlock(daif);
             return ENOENT;
         }
     }
     if (nsems <= 0) {
-        sem_unlock();
+        sem_unlock(daif);
         return EINVAL;
     }
 
@@ -1204,7 +1242,7 @@ int cave_semget(void *p, void *uap, int32_t *retval) {
         }
     }
     if (slot < 0) {
-        sem_unlock();
+        sem_unlock(daif);
         return ENOSPC;
     }
 
@@ -1215,6 +1253,10 @@ int cave_semget(void *p, void *uap, int32_t *retval) {
     s->mode = (uint16_t)(semflg & 0777);
     s->key = key;
     s->gen = g_sem_next_seq;
+    s->uid = uid;
+    s->gid = gid;
+    s->cuid = uid;
+    s->cgid = gid;
     s->semid = SYSV_ID_BASE + ((int32_t)(g_sem_next_seq & 0x7fff) << 8) + slot;
     for (int j = 0; j < SYSV_MAX_NSEMS; j++) {
         s->vals[j] = 0;
@@ -1223,7 +1265,7 @@ int cave_semget(void *p, void *uap, int32_t *retval) {
         s->zcnt[j] = 0;
     }
     retval[0] = s->semid;
-    sem_unlock();
+    sem_unlock(daif);
     return 0;
 }
 
@@ -1236,10 +1278,10 @@ int cave_semctl(void *p, void *uap, int32_t *retval) {
     uint64_t arg = args[3];
     int32_t pid = proc_pid_of(p);
 
-    sem_lock();
+    uint64_t daif = sem_lock();
     struct sysv_sem_set *s = sem_find_by_id(semid);
     if (!s) {
-        sem_unlock();
+        sem_unlock(daif);
         return EINVAL;
     }
 
@@ -1247,52 +1289,52 @@ int cave_semctl(void *p, void *uap, int32_t *retval) {
     case IPC_RMID:
         s->used = 0;
         s->gen++;
-        sem_unlock();
+        sem_unlock(daif);
         bsd_wakeup((void *)s);
         retval[0] = 0;
         return 0;
 
     case GETVAL:
-        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(); return EINVAL; }
+        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(daif); return EINVAL; }
         retval[0] = s->vals[semnum];
-        sem_unlock();
+        sem_unlock(daif);
         return 0;
 
     case SETVAL: {
-        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(); return EINVAL; }
+        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(daif); return EINVAL; }
         int32_t val = (int32_t)arg;
-        if (val < 0 || val > 32767) { sem_unlock(); return ERANGE; }
-        s->vals[semnum] = val;
+        if (val < 0 || val > 32767) { sem_unlock(daif); return ERANGE; }
+        s->vals[semnum] = (uint16_t)val;
         s->last_pid[semnum] = pid;
-        sem_unlock();
+        sem_unlock(daif);
         bsd_wakeup((void *)s);
         retval[0] = 0;
         return 0;
     }
 
     case GETPID:
-        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(); return EINVAL; }
+        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(daif); return EINVAL; }
         retval[0] = s->last_pid[semnum];
-        sem_unlock();
+        sem_unlock(daif);
         return 0;
 
     case GETNCNT:
-        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(); return EINVAL; }
+        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(daif); return EINVAL; }
         retval[0] = (int32_t)s->ncnt[semnum];
-        sem_unlock();
+        sem_unlock(daif);
         return 0;
 
     case GETZCNT:
-        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(); return EINVAL; }
+        if (semnum < 0 || semnum >= s->nsems) { sem_unlock(daif); return EINVAL; }
         retval[0] = (int32_t)s->zcnt[semnum];
-        sem_unlock();
+        sem_unlock(daif);
         return 0;
 
     case GETALL: {
         uint16_t tmp[SYSV_MAX_NSEMS];
         int n = s->nsems;
         for (int i = 0; i < n; i++) tmp[i] = (uint16_t)s->vals[i];
-        sem_unlock();
+        sem_unlock(daif);
         if (!arg) return EFAULT;
         int err = copyout(tmp, arg, (uint64_t)n * sizeof(uint16_t));
         if (err) return err;
@@ -1302,60 +1344,65 @@ int cave_semctl(void *p, void *uap, int32_t *retval) {
 
     case SETALL: {
         int n = s->nsems;
-        sem_unlock();
+        sem_unlock(daif);
         if (!arg) return EFAULT;
         uint16_t tmp[SYSV_MAX_NSEMS];
         int err = copyin(arg, tmp, (uint64_t)n * sizeof(uint16_t));
         if (err) return err;
-        sem_lock();
+        daif = sem_lock();
         s = sem_find_by_id(semid);
-        if (!s) { sem_unlock(); return EIDRM; }
+        if (!s) { sem_unlock(daif); return EIDRM; }
         int cnt = (n < s->nsems) ? n : s->nsems;
         for (int i = 0; i < cnt; i++) {
-            if (tmp[i] > 32767) { sem_unlock(); return ERANGE; }
+            if (tmp[i] > 32767) { sem_unlock(daif); return ERANGE; }
         }
         for (int i = 0; i < cnt; i++) {
             s->vals[i] = tmp[i];
             s->last_pid[i] = pid;
         }
-        sem_unlock();
+        sem_unlock(daif);
         bsd_wakeup((void *)s);
         retval[0] = 0;
         return 0;
     }
 
     case IPC_STAT: {
-        struct semid_ds_k ds;
-        uint8_t *bp = (uint8_t *)&ds;
-        for (uint64_t i = 0; i < sizeof(ds); i++) bp[i] = 0;
-        ds.sem_perm.mode = s->mode;
-        ds.sem_perm._key = s->key;
-        ds.sem_nsems = s->nsems;
-        sem_unlock();
+        uint32_t ds[18];
+        for (int i = 0; i < 18; i++) ds[i] = 0;
+        ds[0] = s->uid;
+        ds[1] = s->gid;
+        ds[2] = s->cuid;
+        ds[3] = s->cgid;
+        ds[4] = (uint32_t)s->mode | ((s->gen & 0xffffu) << 16);
+        ds[5] = (uint32_t)s->key;
+        ds[7] = (uint32_t)s->nsems;
+        sem_unlock(daif);
         if (!arg) return EFAULT;
-        int err = copyout(&ds, arg, sizeof(ds));
+        int err = copyout(ds, arg, sizeof(ds));
         if (err) return err;
         retval[0] = 0;
         return 0;
     }
 
     case IPC_SET: {
-        sem_unlock();
+        sem_unlock(daif);
         if (!arg) return EFAULT;
-        struct semid_ds_k ds;
-        int err = copyin(arg, &ds, sizeof(ds));
+        uint32_t ds[18];
+        int err = copyin(arg, ds, sizeof(ds));
         if (err) return err;
-        sem_lock();
+        daif = sem_lock();
         s = sem_find_by_id(semid);
-        if (!s) { sem_unlock(); return EIDRM; }
-        s->mode = ds.sem_perm.mode & 0777;
-        sem_unlock();
+        if (!s) { sem_unlock(daif); return EIDRM; }
+        s->uid = ds[0];
+        s->gid = ds[1];
+        s->mode = (uint16_t)(ds[4] & 0777u);
+        sem_unlock(daif);
         retval[0] = 0;
         return 0;
     }
 
     default:
-        sem_unlock();
+        sem_unlock(daif);
         return EINVAL;
     }
 }
@@ -1378,10 +1425,10 @@ int cave_semop(void *p, void *uap, int32_t *retval) {
 
     int waited = 0;
     for (;;) {
-        sem_lock();
+        uint64_t daif = sem_lock();
         struct sysv_sem_set *s = sem_find_by_id(semid);
         if (!s) {
-            sem_unlock();
+            sem_unlock(daif);
             return waited ? EIDRM : EINVAL;
         }
 
@@ -1391,25 +1438,25 @@ int cave_semop(void *p, void *uap, int32_t *retval) {
         int block_zero = 0;
         for (uint64_t i = 0; i < nsops; i++) {
             uint16_t num = ops[i].sem_num;
-            if (num >= s->nsems) { sem_unlock(); return EINVAL; }
+            if (num >= s->nsems) { sem_unlock(daif); return EINVAL; }
             int32_t cur = cur_vals[num];
             int16_t op = ops[i].sem_op;
             if (op < 0) {
                 if (cur < -op) {
-                    if (ops[i].sem_flg & IPC_NOWAIT) { sem_unlock(); return EAGAIN; }
+                    if (ops[i].sem_flg & IPC_NOWAIT) { sem_unlock(daif); return EAGAIN; }
                     block_idx = (int)num;
                     block_zero = 0;
                     break;
                 }
             } else if (op == 0) {
                 if (cur != 0) {
-                    if (ops[i].sem_flg & IPC_NOWAIT) { sem_unlock(); return EAGAIN; }
+                    if (ops[i].sem_flg & IPC_NOWAIT) { sem_unlock(daif); return EAGAIN; }
                     block_idx = (int)num;
                     block_zero = 1;
                     break;
                 }
             } else if (cur + op > 32767) {
-                sem_unlock();
+                sem_unlock(daif);
                 return ERANGE;
             }
             cur_vals[num] = cur + op;
@@ -1421,12 +1468,12 @@ int cave_semop(void *p, void *uap, int32_t *retval) {
             for (uint64_t i = 0; i < nsops; i++) {
                 uint16_t num = ops[i].sem_num;
                 if (ops[i].sem_op != 0) {
-                    s->vals[num] += ops[i].sem_op;
+                    s->vals[num] = (uint16_t)((int32_t)s->vals[num] + ops[i].sem_op);
                     s->last_pid[num] = pid;
                     changed = 1;
                 }
             }
-            sem_unlock();
+            sem_unlock(daif);
             if (changed) bsd_wakeup((void *)s);
             retval[0] = 0;
             return 0;
@@ -1435,51 +1482,22 @@ int cave_semop(void *p, void *uap, int32_t *retval) {
         if (block_zero) s->zcnt[block_idx]++;
         else s->ncnt[block_idx]++;
         void *chan = (void *)s;
-        sem_unlock();
+        sem_unlock(daif);
         waited = 1;
         int serr = bsd_tsleep(chan, PCATCH | PZERO, k_sem_wmsg, 10 /* 100 ms */);
 
-        sem_lock();
+        daif = sem_lock();
         if (s->used && s->semid == semid) {
             if (block_zero && s->zcnt[block_idx] > 0) s->zcnt[block_idx]--;
             if (!block_zero && s->ncnt[block_idx] > 0) s->ncnt[block_idx]--;
         }
-        sem_unlock();
+        sem_unlock(daif);
 
         if (serr && serr != EAGAIN) return EINTR;
     }
 }
 
-/* ============================================================================
- * Sandbox mpo_policy_syscall(proc_t p, int call, user_addr_t arg) trampoline
- *
- * iPadOS Sandbox.kext omits SYSCALL_SET_PROFILE (call == 0, compiled macOS .sb
- * bytecode -> ENOTSUP), only ships iOS builtin profiles (call == 1), and lacks
- * macOS builtin profiles like com.apple.opendirectoryd in call == 0x16 (22,
- * check builtin profile). Returning 0 for call <= 1 and call == 0x16 lets every
- * macOS sandbox_init() / sandbox_apply() succeed cleanly in 1us without hitting
- * missing macOS .sb files. Forward all other calls unchanged.
- * ============================================================================ */
-__attribute__((naked)) void sandbox_policy_syscall_trampoline(void) {
-    __asm__ volatile(
-        "cmp  w1, #1\n"
-        "b.ls 2f\n"
-        "cmp  w1, #0x16\n"
-        "b.eq 2f\n"
-        "cmp  w1, #0x47\n" /* sandbox_register_app_container_*exception */
-        "b.eq 2f\n"
-        "cmp  w1, #0x4b\n" /* sandbox_register_app_container */
-        "b.eq 2f\n"
-        "cmp  w1, #0x4c\n" /* sandbox_unregister_app_container */
-        "b.ne 1f\n"
-        "2:\n"
-        "mov  x0, #0\n"
-        "ret\n"
-        "1:\n"
-        "pacibsp\n"
-        "b    sandbox_policy_syscall_resume\n"
-    );
-}
+/* Sandbox mpo_policy_syscall trampoline moved to kernel_caves/sandbox_ext_cave.c. */
 
 /* ============================================================================
  * Single-volume CarbonCore PreWarmVolumeCache compatibility for statfs64 (#345)
@@ -1534,20 +1552,25 @@ static const char k_fmt_uframe[]    = "[early-bt pid=%d] #%d lr=0x%llx\n";
 
 /* Darwin arm64 variadic ABI passes all `...` args on the stack (not x1..x7),
  * whereas kcc.py compiles freestanding C with ELF AAPCS64. Put varargs at [sp]. */
-static void darwin_printf3(const char *fmt, uint64_t a0, uint64_t a1, uint64_t a2) {
+__attribute__((noinline))
+static void darwin_printf4(const char *fmt, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     __asm__ volatile(
         "sub  sp, sp, #32\n"
         "stp  %1, %2, [sp]\n"
-        "str  %3, [sp, #16]\n"
+        "stp  %3, %4, [sp, #16]\n"
         "mov  x0, %0\n"
         "bl   k_printf\n"
         "add  sp, sp, #32\n"
         :
-        : "r"(fmt), "r"(a0), "r"(a1), "r"(a2)
+        : "r"(fmt), "r"(a0), "r"(a1), "r"(a2), "r"(a3)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
           "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
           "x16", "x17", "x30", "memory"
     );
+}
+
+static inline void darwin_printf3(const char *fmt, uint64_t a0, uint64_t a1, uint64_t a2) {
+    darwin_printf4(fmt, a0, a1, a2, 0ULL);
 }
 
 static void *current_thread_upcb(void) {
@@ -1603,11 +1626,11 @@ __attribute__((naked)) void pthread_kill_diag_trampoline(void) {
 /* ============================================================================
  * EL0 ARMv8.4 / ARMv8.5 / ARMv8.6 Instruction Emulator + Exception Logger
  *
- * macOS 27.3 (26C62) targets Apple Silicon M1+ (ARMv8.5-A) and emits ungated
+ * macOS targets Apple Silicon M1+ (ARMv8.5-A) and emits ungated
  * FEAT_DIT (`mrs/msr dit`) and FEAT_SB (`sb`) inside libsystem_platform
  * `_timingsafe_enable_if_supported`, plus occasional FEAT_ECV (`cntvctss_el0`),
  * FEAT_FlagM/2, and FEAT_LRCPC2 (`ldapur*`/`stlur*`) instructions across
- * userland. A12Z (Vortex/Tempest) is ARMv8.3-A, so those trap to EL1 with
+ * userland. ARMv8.3-A Apple Silicon (Vortex/Tempest), so those trap to EL1 with
  * ESR_EC=0x00 (UNCATEGORIZED) or ESR_EC=0x18 (MSR_TRAP) and kill daemons like
  * logd with SIGILL.
  *
@@ -1621,22 +1644,6 @@ static const char k_fmt_sigtrap[] = "[user-sigtrap] esr=0x%x pc=0x%llx lr=0x%llx
 static uint32_t g_sigill_log_cnt;
 static uint32_t g_sigtrap_log_cnt;
 static uint32_t g_unrec_brk_cnt;
-
-static void darwin_printf4(const char *fmt, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-    __asm__ volatile(
-        "sub  sp, sp, #32\n"
-        "stp  %1, %2, [sp]\n"
-        "stp  %3, %4, [sp, #16]\n"
-        "mov  x0, %0\n"
-        "bl   k_printf\n"
-        "add  sp, sp, #32\n"
-        :
-        : "r"(fmt), "r"(a0), "r"(a1), "r"(a2), "r"(a3)
-        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
-          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
-          "x16", "x17", "x30", "memory"
-    );
-}
 
 static inline uint64_t ss64_get_x(const char *st, uint32_t r, int is_sp) {
     if (r < 31) return *(const uint64_t *)(st + 0x08u + (uint64_t)r * 8u);
@@ -1675,44 +1682,36 @@ extern void ml_phys_write_data(uint64_t paddr, uint64_t val_lo, uint64_t val_hi,
  * pthread_jit_write_protect_np(0)) and store nbytes (1/2/4/8) via physmap.
  * Needed because __bcopyout() uses EL1 stores under APRR_EL1, where MAP_JIT
  * PTEs are read-only and always fail with EFAULT even when EL0 has write access. */
+static int at_s1e0w_pa(uint64_t va, uint64_t *pa_out) {
+    uint64_t daif, par;
+    __asm__ volatile(
+        "mrs %0, daif\n"
+        "msr daifset, #3\n"
+        "at s1e0w, %2\n"
+        "isb\n"
+        "mrs %1, par_el1\n"
+        "msr daif, %0\n"
+        : "=&r"(daif), "=&r"(par)
+        : "r"(va)
+        : "memory"
+    );
+    if (par & 1ULL) return -1;
+    *pa_out = (par & 0x0000FFFFFFFFF000ULL) | (va & 0xFFFULL);
+    return 0;
+}
+
 static int stlur_jit_write(uint64_t addr, uint64_t v, uint64_t nbytes) {
-    uint8_t probe = 0;
-    if (copyin(addr, &probe, 1u) != 0) return -1;
+    uint64_t probe = 0;
+    if (copyin(addr, &probe, nbytes) != 0) return -1;
     uint64_t clean = addr & 0x00FFFFFFFFFFFFFFULL;
+    uint64_t pa = 0;
     if (((clean & 0xFFFULL) + nbytes) <= 0x1000ULL) {
-        uint64_t daif, par;
-        __asm__ volatile(
-            "mrs %0, daif\n"
-            "msr daifset, #3\n"
-            "at s1e0w, %2\n"
-            "isb\n"
-            "mrs %1, par_el1\n"
-            "msr daif, %0\n"
-            : "=&r"(daif), "=&r"(par)
-            : "r"(clean)
-            : "memory"
-        );
-        if (par & 1ULL) return -1;
-        uint64_t pa = (par & 0x0000FFFFFFFFF000ULL) | (clean & 0xFFFULL);
+        if (at_s1e0w_pa(clean, &pa) != 0) return -1;
         ml_phys_write_data(pa, v, 0ULL, (int)nbytes);
         return 0;
     }
     for (uint64_t i = 0; i < nbytes; i++) {
-        uint64_t bva = clean + i;
-        uint64_t daif, par;
-        __asm__ volatile(
-            "mrs %0, daif\n"
-            "msr daifset, #3\n"
-            "at s1e0w, %2\n"
-            "isb\n"
-            "mrs %1, par_el1\n"
-            "msr daif, %0\n"
-            : "=&r"(daif), "=&r"(par)
-            : "r"(bva)
-            : "memory"
-        );
-        if (par & 1ULL) return -1;
-        uint64_t pa = (par & 0x0000FFFFFFFFF000ULL) | (bva & 0xFFFULL);
+        if (at_s1e0w_pa(clean + i, &pa) != 0) return -1;
         ml_phys_write_data(pa, (v >> (i * 8u)) & 0xFFULL, 0ULL, 1);
     }
     return 0;
@@ -1860,49 +1859,11 @@ int emulate_armv84_el0(void *state_ptr, uint32_t ec) {
         }
     }
 
-    /* 6. FEAT_DotProd: UDOT / SDOT (vector & by-element, 2S & 4S) */
-    {
-        int is_vec = ((w & 0x9FE0FC00u) == 0x0E809400u);
-        int is_elm = ((w & 0x9FC0F400u) == 0x0F80E000u);
-        if (is_vec || is_elm) {
-            uint32_t q  = (w >> 30) & 1u;
-            uint32_t u  = (w >> 29) & 1u;
-            uint32_t rd = w & 31u;
-            uint32_t rn = (w >> 5) & 31u;
-            uint32_t rm = (w >> 16) & 31u;
-            uint32_t lanes = q ? 4u : 2u;
-            union neon_q vd, vn, vm;
-            ns64_read_q(st, rd, &vd);
-            ns64_read_q(st, rn, &vn);
-            ns64_read_q(st, rm, &vm);
-            uint32_t elem_off = 0;
-            if (is_elm) {
-                uint32_t h = (w >> 11) & 1u;
-                uint32_t l = (w >> 21) & 1u;
-                elem_off = ((h << 1) | l) * 4u;
-            }
-            for (uint32_t i = 0; i < lanes; i++) {
-                uint32_t sum = vd.u32[i];
-                uint32_t boff = is_elm ? elem_off : (i * 4u);
-                for (uint32_t k = 0; k < 4u; k++) {
-                    if (u) {
-                        sum += (uint32_t)vn.b[i * 4u + k] * (uint32_t)vm.b[boff + k];
-                    } else {
-                        int32_t a = (int8_t)vn.b[i * 4u + k];
-                        int32_t b = (int8_t)vm.b[boff + k];
-                        sum += (uint32_t)(a * b);
-                    }
-                }
-                vd.u32[i] = sum;
-            }
-            if (!q) { vd.u32[2] = 0u; vd.u32[3] = 0u; }
-            ns64_write_q(st, rd, &vd);
-            ss64_finish_emulate(st, pc + 4u);
-            return 1;
-        }
-    }
+    /* 6. FEAT_DotProd (SDOT/UDOT + batched LDP-Q) is handled first in the EC=0x00
+     * chain by arm64_emu_fhm_cave.c to minimize EL1 trap overhead and keep
+     * macos_compat_cave.c well within its 0x2FC0-byte com.apple.kernel slot. */
 
-    /* 7. FEAT_SHA3: EOR3, BCAX, RAX1, XAR (ARMv8.2-SHA3; absent on A12Z) */
+    /* 7. FEAT_SHA3: EOR3, BCAX, RAX1, XAR (ARMv8.2-SHA3; absent on ARMv8.3-A) */
     if ((w & 0xFF000000u) == 0xCE000000u) {
         int is_eor3 = ((w & 0xFFE08000u) == 0xCE000000u);
         int is_bcax = ((w & 0xFFE08000u) == 0xCE200000u);
@@ -2045,7 +2006,7 @@ __attribute__((naked)) void reboot_block_panic_trampoline(void) {
 /* ============================================================================
  * Minimal macOS "Quarantine" MAC policy compatibility shim on __mac_syscall (#381).
  *
- * iPadOS 27.3 (24C69) does not include Quarantine.kext. macOS 27.3 daemons call:
+ * iPadOS does not include Quarantine.kext. macOS daemons call:
  *   - _qtn_proc_apply_to_self() -> __mac_syscall("Quarantine", 0x57, ...) [cfprefsd exits 254 on ENOENT!]
  *   - responsibility_init()     -> __mac_syscall("Quarantine", 0xb5, ...) [launchd/opendirectoryd ENOPOLICY 103]
  *   - responsibility_set_*()    -> __mac_syscall("Quarantine", 0xb7..0xbb, ...)
@@ -2143,10 +2104,13 @@ int mac_syscall_handle_quarantine(const void *uap, int32_t *retval) {
         }
         const uint8_t *cr = (const uint8_t *)proc_ucred(tp);
         const uint8_t *aia = cr ? *(const uint8_t *const *)(cr + 0x80) : (const uint8_t *)0;
-        uint32_t auid = aia ? *(const uint32_t *)(aia + 0x00) : 0xffffffffu;
+        uint32_t auid = aia ? *(const uint32_t *)(aia + 0x00) : DEFAULT_AUID;
         uint32_t asid = aia ? *(const uint32_t *)(aia + 0x24) : 0u;
-        if (asid == 0) {
-            asid = proc_get_asid_for_token(tp);
+        if (asid == 0u || auid == DEFAULT_AUID) {
+            uint32_t c_auid = DEFAULT_AUID, c_asid = INITIAL_ASID;
+            proc_get_audit(tp, &c_auid, &c_asid, (uint64_t *)0);
+            if (asid == 0u) asid = c_asid;
+            if (auid == DEFAULT_AUID) auid = c_auid;
         }
         uint32_t tok[8];
         tok[0] = auid;

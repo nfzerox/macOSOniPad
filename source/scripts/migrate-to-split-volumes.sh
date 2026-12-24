@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# migrate-to-split-volumes.sh - Safely clone a working single-volume macOS 27.3
+# migrate-to-split-volumes.sh - Safely clone a working single-volume macOS
 # install into a real-Mac APFS split layout on the iPad's internal container:
 #   - "Macintosh HD" (Role: System, Case-insensitive APFS) -> / (ro)
 #   - "Data"         (Role: Data,   Case-insensitive APFS, grouped with Macintosh HD) -> /System/Volumes/Data (rw, root data)
@@ -18,15 +18,15 @@ set -euo pipefail
 APFS_BOOT_UTIL_NEW="${1:-/tmp/apfs_boot_util}"
 CONTAINER="${APFS_CONTAINER:-disk1}"
 
-[ "$(id -u)" -eq 0 ] || { echo "ERROR: must run as root" >&2; exit 1; }
-[ -x "$APFS_BOOT_UTIL_NEW" ] || { echo "ERROR: missing executable apfs_boot_util at $APFS_BOOT_UTIL_NEW" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || { echo "Error: must run as root" >&2; exit 1; }
+[ -x "$APFS_BOOT_UTIL_NEW" ] || { echo "Error: missing executable apfs_boot_util at $APFS_BOOT_UTIL_NEW" >&2; exit 1; }
 
 # Safety guard: refuse to run on a host Mac (check device model is iPad)
 MODEL="$(sysctl -n hw.model 2>/dev/null || true)"
 case "$MODEL" in
-    J417*|J418*|J420*|J421*|iPad*) ;;
+    J417*|J418*|J420*|J421*|J317*|J318*|J320*|J321*|J210*|J211*|J217*|J218*|J171*|J172*|J181*|J182*|iPad*) ;;
     *)
-        echo "SAFETY ABORT: refusing to partition $CONTAINER on non-iPad model '$MODEL'!" >&2
+        echo "Safety abort: refusing to partition $CONTAINER on non-iPad model '$MODEL'." >&2
         exit 1
         ;;
 esac
@@ -78,21 +78,21 @@ if [ -z "$SYS_SLICE" ]; then
     diskutil apfs addVolume "$CONTAINER" APFS "Macintosh HD"
     SYS_SLICE="$(find_vol_dev "Macintosh HD")"
 fi
-[ -n "$SYS_SLICE" ] || { echo "ERROR: failed to create/find Macintosh HD" >&2; exit 1; }
+[ -n "$SYS_SLICE" ] || { echo "Error: failed to create/find Macintosh HD" >&2; exit 1; }
 
 DATA_SLICE="$(find_vol_dev "Data" || true)"
 if [ -z "$DATA_SLICE" ]; then
     diskutil apfs addVolume "$CONTAINER" APFS "Data"
     DATA_SLICE="$(find_vol_dev "Data")"
 fi
-[ -n "$DATA_SLICE" ] || { echo "ERROR: failed to create/find Data" >&2; exit 1; }
+[ -n "$DATA_SLICE" ] || { echo "Error: failed to create/find Data" >&2; exit 1; }
 
 PREBOOT_SLICE="$(find_vol_dev "Preboot" || true)"
 if [ -z "$PREBOOT_SLICE" ]; then
     diskutil apfs addVolume "$CONTAINER" APFS "Preboot"
     PREBOOT_SLICE="$(find_vol_dev "Preboot")"
 fi
-[ -n "$PREBOOT_SLICE" ] || { echo "ERROR: failed to create/find Preboot" >&2; exit 1; }
+[ -n "$PREBOOT_SLICE" ] || { echo "Error: failed to create/find Preboot" >&2; exit 1; }
 
 VM_SLICE="$(find_vol_dev "VM" || true)"
 if [ -z "$VM_SLICE" ]; then
@@ -100,7 +100,7 @@ if [ -z "$VM_SLICE" ]; then
         diskutil apfs addVolume "$CONTAINER" APFS "VM"
     VM_SLICE="$(find_vol_dev "VM")"
 fi
-[ -n "$VM_SLICE" ] || { echo "ERROR: failed to create/find VM" >&2; exit 1; }
+[ -n "$VM_SLICE" ] || { echo "Error: failed to create/find VM" >&2; exit 1; }
 
 VOLGROUP_UUID="$(get_vol_group_uuid "$SYS_SLICE" || true)"
 echo "  Macintosh HD : /dev/$SYS_SLICE (System, VolGroupUUID=${VOLGROUP_UUID:-none})"
@@ -182,9 +182,18 @@ for rel in "${FIRMLINKS[@]}"; do
                 --exclude='/var/vm/*' \
                 --exclude='/var/folders/*' \
                 /private/ "$DATA_MNT/private/"
-            mkdir -p "$DATA_MNT/private/tmp" "$DATA_MNT/private/var/run" \
-                     "$DATA_MNT/private/var/vm" "$DATA_MNT/private/var/folders"
-            chmod 1777 "$DATA_MNT/private/tmp"
+            mkdir -p "$DATA_MNT/private/tmp" "$DATA_MNT/private/var/tmp" \
+                     "$DATA_MNT/private/var/run" "$DATA_MNT/private/var/vm" \
+                     "$DATA_MNT/private/var/folders"
+            chmod 1777 "$DATA_MNT/private/tmp" "$DATA_MNT/private/var/tmp"
+            ;;
+        Library)
+            if [ -d "/$rel" ]; then
+                rsync -aH --one-file-system "/$rel/" "$DATA_MNT/$rel/"
+            fi
+            mkdir -p "$DATA_MNT/Library/Caches"
+            chown 0:80 "$DATA_MNT/Library/Caches"
+            chmod 1777 "$DATA_MNT/Library/Caches"
             ;;
         *)
             if [ -d "/$rel" ]; then
@@ -194,18 +203,45 @@ for rel in "${FIRMLINKS[@]}"; do
     esac
 done
 
-echo "[4/6] Re-enabling Spotlight (mds) on Data disabled.plist..."
+echo "[4/6] Aligning Data disabled.plist with minimal real-Mac 7-daemon set..."
 DISABLED_PLIST="$DATA_MNT/private/var/db/com.apple.xpc.launchd/disabled.plist"
 if [ -f "$DISABLED_PLIST" ]; then
+    # Re-enable daemons disabled during early single-volume bringup while keeping
+    # the canonical 7 disabled daemons untouched (watchdogd, mobile.softwareupdated,
+    # mobileactivationd, xartstorageremoted, DumpPanicRecoveryOS, endpointsecurityd, xprotectd).
     for k in \
         com.apple.metadata.mds \
         com.apple.metadata.mds.index \
         com.apple.metadata.mds.scan \
         com.apple.metadata.mds.spindump \
-        com.apple.metadata.mds.stores; do
-        /usr/libexec/PlistBuddy -c "Set :${k} false" "$DISABLED_PLIST" 2>/dev/null || true
+        com.apple.metadata.mds.stores \
+        com.apple.AppSSODaemon \
+        com.apple.biometrickitd \
+        com.apple.cryptexd \
+        com.apple.security.cryptexd \
+        com.apple.findmymac \
+        com.apple.findmymacd \
+        com.apple.icloud.findmydeviced \
+        com.apple.findmymacmessenger \
+        com.apple.findmybeaconingd \
+        com.apple.diskmanagementd \
+        com.apple.coreduetd \
+        com.apple.softwareupdated \
+        com.apple.suhelperd \
+        com.apple.clocksyncd \
+        com.apple.bridgeOSUpdateProxy \
+        com.apple.touchbarserver \
+        com.apple.remoted \
+        com.apple.devicerecoveryd \
+        com.apple.FDERecoveryAgent \
+        com.apple.ospredictiond \
+        com.apple.MobileFileIntegrity \
+        com.apple.mobileassetd \
+        com.apple.aned \
+        com.apple.aneuserd; do
+        /usr/libexec/PlistBuddy -c "Delete :${k}" "$DISABLED_PLIST" 2>/dev/null || true
     done
-    echo "  Updated disabled.plist: re-enabled mds*"
+    echo "  Updated disabled.plist to match canonical minimal 7-daemon set"
 fi
 
 echo "[5/6] Populating Macintosh HD (/dev/$SYS_SLICE -> immutable System volume)..."
@@ -280,7 +316,8 @@ for _hp in ".vol" "Volumes" "bin" "cores" "etc" "home" "opt" "pkg" "private" "sb
         chflags -h hidden "$SYS_MNT/$_hp" 2>/dev/null || true
     fi
 done
-for _hp in "Volumes" "cores" "opt" "pkg" "private" "Applications/Safari.app" "Applications/Utilities/System Information.app"; do
+[ -L "$DATA_MNT/Applications/Utilities/System Information.app" ] && rm -f "$DATA_MNT/Applications/Utilities/System Information.app"
+for _hp in "Volumes" "cores" "home" "mnt" "opt" "pkg" "private" "sw" "usr" "Applications/Safari.app"; do
     if [ -e "$DATA_MNT/$_hp" ] || [ -L "$DATA_MNT/$_hp" ]; then
         chflags -h hidden "$DATA_MNT/$_hp" 2>/dev/null || true
     fi
@@ -288,12 +325,12 @@ done
 
 echo "[6/6] Syncing and verifying split layout..."
 sync
-ls -ld "$SYS_MNT/Users" "$SYS_MNT/private" "$SYS_MNT/System/Volumes/Data" "$DATA_MNT/Users/admin" "$PREBOOT_MNT/Cryptexes/App"
+ls -ld "$SYS_MNT/Users" "$SYS_MNT/private" "$SYS_MNT/System/Volumes/Data" "$DATA_MNT/Users" "$PREBOOT_MNT/Cryptexes/App"
 
 cat <<EOF
 
 ====================================================================
-  SPLIT VOLUMES READY ON $CONTAINER!
+  Split volumes ready on $CONTAINER
 ====================================================================
 Build your parallel split bootset on the Mac with:
 
@@ -304,7 +341,7 @@ Build your parallel split bootset on the Mac with:
     VM_SPEC=/dev/$VM_SLICE \\
     ROOT_DEV=rd=$SYS_SLICE \\
     SYSTEM_UUID=${VOLGROUP_UUID:-61706673-7575-6964-0000-766F6C756D07} \\
-    ./source/scripts/build-bootset.sh macos27.3-j417-split
+    ./source/scripts/build-bootset.sh macos27.3.1-j417-split
 
 (Stock iPadOS disk1s1..disk1s7 and single-volume disk1s8 were NOT modified!)
 EOF

@@ -1,8 +1,8 @@
 /*
  * firmlink_cave.c — Real macOS System/Data APFS firmlinks + MNT_EXT_ROOT_DATA_VOL
- * + MNTK_SWAP_MOUNT for iPadOS 27.3 (24C69) XNU on A12Z.
+ * + MNTK_SWAP_MOUNT for iPadOS XNU.
  *
- * iPadOS 24C69 compiles out CONFIG_FIRMLINKS (no vnode->v_fmlink) and does not
+ * iPadOS compiles out CONFIG_FIRMLINKS (no vnode->v_fmlink) and does not
  * call _vfs_setmntsystemdata() / _vfs_setmntswap() from apfs.kext, even though
  * com.apple.kernel natively provides _vfs_setmntsystemdata(), _vfs_setmntswap(),
  * and _vfs_get_statfs64() MNT_EXT_ROOT_DATA_VOL (bit 27 -> f_flags_ext bit 0).
@@ -59,6 +59,7 @@ extern int   k_vnode_lookup(const char *path, int flags, void **vpp, void *ctx);
 extern int   k_vnode_ref(void *vp);
 extern int   k_vnode_getwithref(void *vp);
 extern int   k_vnode_put(void *vp);
+extern int   k_vget_with_fsid(int32_t *fsid, uint64_t ino, void **vpp, void *ctx);
 extern void *k_vnode_mountedhere(void *vp);
 extern void *k_vnode_mount(void *vp);
 extern void  k_vfs_setmntsystem(void *mp);
@@ -67,8 +68,9 @@ extern void  k_vfs_setmntswap(void *mp);
 extern int   k_strcmp(const char *a, const char *b);
 extern int   k_printf(const char *fmt, ...);
 
-/* Trampoline target into original _apfs_vnop_lookup (defined in asm below) */
+/* Trampoline targets into original _apfs_vnop_lookup and _lookup (defined in asm below) */
 extern int orig_apfs_vnop_lookup(struct vnop_lookup_args_min *ap);
+extern int orig_lookup(uint8_t *ndp);
 
 /* .bss globals (all zero-initialized; pinned in com.apple.kernel.__DATA cave) */
 uint32_t       g_fl_count;
@@ -195,7 +197,7 @@ void fl_on_mount_done(const char *fstype, void *covered_vp, void *ctx) {
     if (!mp)
         return;
 
-    /* mount->mnt_vfsstat.f_mntonname sits at +0xe4 in 24C69 struct mount. */
+    /* mount->mnt_vfsstat.f_mntonname sits at +0xe4 in struct mount. */
     const char *mnton = (const char *)mp + 0xe4;
     if (k_strcmp(mnton, "/System/Volumes/VM") == 0) {
         k_vfs_setmntswap(mp);

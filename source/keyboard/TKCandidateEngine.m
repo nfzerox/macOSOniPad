@@ -1,4 +1,4 @@
-#import "IPKCandidateEngine.h"
+#import "TKCandidateEngine.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -34,19 +34,19 @@ static void init_mecabra_symbols(void) {
     });
 }
 
-@implementation IPKCandidate
+@implementation TKCandidate
 @end
 
-@interface IPKCandidateEngine ()
+@interface TKCandidateEngine ()
 @property (nonatomic, assign) MecabraRef mecabraSimp;
 @property (nonatomic, assign) MecabraRef mecabraTrad;
-@property (nonatomic, strong, nullable) id spellChecker; // AppKit NSSpellChecker (zero Catalyst XPC errors!)
+@property (nonatomic, strong, nullable) id spellChecker;
 @property (nonatomic, strong) NSMutableString *buffer;
 @property (nonatomic, strong) NSMutableString *englishWord;
-@property (nonatomic, strong) NSArray<IPKCandidate *> *currentCandidates;
+@property (nonatomic, strong) NSArray<TKCandidate *> *currentCandidates;
 @end
 
-@implementation IPKCandidateEngine
+@implementation TKCandidateEngine
 
 - (instancetype)init {
     self = [super init];
@@ -70,11 +70,11 @@ static void init_mecabra_symbols(void) {
 
 - (MecabraRef)activeMecabra {
     if (!pMecabraCreate) return NULL;
-    if (self.mode == IPKCandidateModePinyinSimplified) {
+    if (self.mode == TKCandidateModePinyinSimplified) {
         if (!_mecabraSimp) _mecabraSimp = pMecabraCreate(2, NULL, NULL);
         return _mecabraSimp;
     }
-    if (self.mode == IPKCandidateModePinyinTraditional) {
+    if (self.mode == TKCandidateModePinyinTraditional) {
         if (!_mecabraTrad) _mecabraTrad = pMecabraCreate(4, NULL, NULL);
         return _mecabraTrad;
     }
@@ -83,12 +83,12 @@ static void init_mecabra_symbols(void) {
 
 - (NSString *)composingBuffer { return [self.buffer copy]; }
 - (BOOL)isComposingPinyin {
-    return (self.mode == IPKCandidateModePinyinSimplified || self.mode == IPKCandidateModePinyinTraditional)
+    return (self.mode == TKCandidateModePinyinSimplified || self.mode == TKCandidateModePinyinTraditional)
         && self.buffer.length > 0;
 }
-- (NSArray<IPKCandidate *> *)candidates { return self.currentCandidates; }
+- (NSArray<TKCandidate *> *)candidates { return self.currentCandidates; }
 
-- (void)setMode:(IPKCandidateMode)mode {
+- (void)setMode:(TKCandidateMode)mode {
     if (_mode == mode) return;
     _mode = mode;
     [self reset];
@@ -101,7 +101,7 @@ static void init_mecabra_symbols(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Chinese Pinyin via Apple's real libmecabra.dylib
+// Chinese Pinyin via libmecabra.dylib
 // ---------------------------------------------------------------------------
 
 - (void)refreshPinyinCandidates {
@@ -115,7 +115,7 @@ static void init_mecabra_symbols(void) {
         return;
     }
     pMecabraAnalyze(m, (__bridge CFStringRef)self.buffer, 0, NULL);
-    NSMutableArray<IPKCandidate *> *list = [NSMutableArray arrayWithCapacity:32];
+    NSMutableArray<TKCandidate *> *list = [NSMutableArray arrayWithCapacity:32];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (int i = 0; i < 36; i++) {
         MecabraCandidateRef c = pMecabraNext(m);
@@ -131,16 +131,28 @@ static void init_mecabra_symbols(void) {
             CFStringRef analRef = pMecabraAnalysis(c);
             if (analRef) {
                 NSString *anal = (__bridge NSString *)analRef;
-                // Count letters in analysis string (ignoring apostrophes/separators)
                 NSUInteger letters = 0;
                 for (NSUInteger k = 0; k < anal.length; k++) {
                     unichar ch = [anal characterAtIndex:k];
                     if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) letters++;
                 }
-                if (letters > 0 && letters <= self.buffer.length) consumed = letters;
+                if (letters > 0) {
+                    NSUInteger seenLetters = 0;
+                    NSUInteger pos = 0;
+                    while (pos < self.buffer.length && seenLetters < letters) {
+                        unichar bc = [self.buffer characterAtIndex:pos];
+                        if ((bc >= 'a' && bc <= 'z') || (bc >= 'A' && bc <= 'Z')) {
+                            seenLetters++;
+                        }
+                        pos++;
+                    }
+                    if (seenLetters == letters && pos <= self.buffer.length) {
+                        consumed = pos;
+                    }
+                }
             }
         }
-        IPKCandidate *item = [IPKCandidate new];
+        TKCandidate *item = [TKCandidate new];
         item.surface = surf;
         item.consumedChars = consumed;
         item.appendSpace = NO;
@@ -166,13 +178,12 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
 
 - (BOOL)handlePinyinCharacter:(NSString *)ch committedOut:(NSString * _Nullable * _Nullable)outCommitted {
     if (outCommitted) *outCommitted = nil;
-    if (self.mode != IPKCandidateModePinyinSimplified && self.mode != IPKCandidateModePinyinTraditional) {
+    if (self.mode != TKCandidateModePinyinSimplified && self.mode != TKCandidateModePinyinTraditional) {
         return NO;
     }
     if (ch.length != 1) return NO;
     unichar c = [ch characterAtIndex:0];
 
-    // Lowercase a-z (or apostrophe separator inside composing buffer): append to Pinyin buffer
     if ((c >= 'a' && c <= 'z') || (c == '\'' && self.buffer.length > 0)) {
         if (self.buffer.length < 48) {
             [self.buffer appendString:ch];
@@ -181,15 +192,12 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
         return YES;
     }
 
-    // While composing Pinyin:
     if (self.buffer.length > 0) {
-        // Space commits top candidate!
         if (c == ' ') {
             NSString *committed = [self selectCandidateAtIndex:0 deleteBeforeInsertOut:NULL];
             if (outCommitted) *outCommitted = committed ?: @" ";
             return YES;
         }
-        // Digits 1..9 commit candidate 0..8!
         if (c >= '1' && c <= '9') {
             NSUInteger idx = (NSUInteger)(c - '1');
             if (idx < self.currentCandidates.count) {
@@ -198,13 +206,11 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
                 return YES;
             }
         }
-        // Return commits raw ASCII Pinyin!
         if (c == '\n' || c == '\r') {
             NSString *raw = [self commitRawComposingBuffer];
             if (outCommitted) *outCommitted = raw;
             return YES;
         }
-        // Punctuation commits top candidate + fullwidth Chinese punctuation!
         NSString *fw = fullwidthChinesePunctuation(c);
         if (fw) {
             NSString *top = [self selectCandidateAtIndex:0 deleteBeforeInsertOut:NULL] ?: @"";
@@ -212,14 +218,12 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
             if (outCommitted) *outCommitted = [top stringByAppendingString:fw];
             return YES;
         }
-        // Any other char: commit top candidate + pass char through
         NSString *top = [self selectCandidateAtIndex:0 deleteBeforeInsertOut:NULL] ?: @"";
         [self reset];
         if (outCommitted) *outCommitted = [top stringByAppendingString:ch];
         return YES;
     }
 
-    // Not currently composing: convert common punctuation to Chinese fullwidth seamlessly!
     NSString *fw = fullwidthChinesePunctuation(c);
     if (fw) {
         if (outCommitted) *outCommitted = fw;
@@ -243,7 +247,7 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
 }
 
 // ---------------------------------------------------------------------------
-// English Predictive Text via native macOS AppKit NSSpellChecker (zero XPC spam!)
+// English Predictive Text via AppKit NSSpellChecker
 // ---------------------------------------------------------------------------
 
 - (void)refreshEnglishPredictions {
@@ -257,10 +261,9 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
         sel_registerName("completionsForPartialWordRange:inString:language:inSpellDocumentWithTag:"),
         r, self.englishWord, @"en", 0);
 
-    NSMutableArray<IPKCandidate *> *list = [NSMutableArray arrayWithCapacity:3];
+    NSMutableArray<TKCandidate *> *list = [NSMutableArray arrayWithCapacity:3];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
 
-    // If word is misspelled, prepend top spell guess as candidate #1
     NSRange mis = ((NSRange (*)(id, SEL, id, NSInteger, id, BOOL, NSInteger, NSInteger *))objc_msgSend)(
         self.spellChecker,
         sel_registerName("checkSpellingOfString:startingAt:language:wrap:inSpellDocumentWithTag:wordCount:"),
@@ -274,7 +277,7 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
             if (list.count >= 3) break;
             if (![seen containsObject:g.lowercaseString]) {
                 [seen addObject:g.lowercaseString];
-                IPKCandidate *it = [IPKCandidate new];
+                TKCandidate *it = [TKCandidate new];
                 it.surface = g;
                 it.consumedChars = self.englishWord.length;
                 it.appendSpace = YES;
@@ -287,7 +290,7 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
         if (list.count >= 3) break;
         if ([seen containsObject:w.lowercaseString]) continue;
         [seen addObject:w.lowercaseString];
-        IPKCandidate *it = [IPKCandidate new];
+        TKCandidate *it = [TKCandidate new];
         it.surface = w;
         it.consumedChars = self.englishWord.length;
         it.appendSpace = YES;
@@ -297,7 +300,7 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
 }
 
 - (void)trackEnglishCharacter:(NSString *)ch {
-    if (self.mode != IPKCandidateModeEnglish || !ch.length) return;
+    if (self.mode != TKCandidateModeEnglish || !ch.length) return;
     if (ch.length == 1) {
         unichar c = [ch characterAtIndex:0];
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '\'') {
@@ -308,13 +311,12 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
             return;
         }
     }
-    // Space / newline / punctuation ends the current English word -> clear prediction bar cleanly!
     [self.englishWord setString:@""];
     self.currentCandidates = @[];
 }
 
 - (void)trackEnglishBackspace {
-    if (self.mode != IPKCandidateModeEnglish) return;
+    if (self.mode != TKCandidateModeEnglish) return;
     if (self.englishWord.length > 0) {
         [self.englishWord deleteCharactersInRange:NSMakeRange(self.englishWord.length - 1, 1)];
         [self refreshEnglishPredictions];
@@ -323,19 +325,38 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unified Candidate Selection (Chinese Pinyin + English)
-// ---------------------------------------------------------------------------
+- (void)seedEnglishContext:(nullable NSString *)context {
+    [self.englishWord setString:@""];
+    if (self.mode != TKCandidateModeEnglish || context.length == 0) {
+        self.currentCandidates = @[];
+        return;
+    }
+    NSUInteger end = context.length;
+    NSUInteger start = end;
+    while (start > 0 && (end - start) < 32) {
+        unichar c = [context characterAtIndex:start - 1];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '\'') {
+            start--;
+        } else {
+            break;
+        }
+    }
+    if (start < end) {
+        [self.englishWord setString:[context substringWithRange:NSMakeRange(start, end - start)]];
+        [self refreshEnglishPredictions];
+    } else {
+        self.currentCandidates = @[];
+    }
+}
 
 - (nullable NSString *)selectCandidateAtIndex:(NSUInteger)index deleteBeforeInsertOut:(nullable NSUInteger *)outDeleteCount {
     if (outDeleteCount) *outDeleteCount = 0;
     if (index >= self.currentCandidates.count) return nil;
-    IPKCandidate *cand = self.currentCandidates[index];
+    TKCandidate *cand = self.currentCandidates[index];
     NSString *out = cand.surface;
 
-    if (self.mode == IPKCandidateModePinyinSimplified || self.mode == IPKCandidateModePinyinTraditional) {
+    if (self.mode == TKCandidateModePinyinSimplified || self.mode == TKCandidateModePinyinTraditional) {
         NSUInteger toRemove = MIN(cand.consumedChars, self.buffer.length);
-        // Also eat any leading apostrophe separator after removed prefix
         if (toRemove > 0) {
             [self.buffer deleteCharactersInRange:NSMakeRange(0, toRemove)];
         }
@@ -346,7 +367,7 @@ static NSString *fullwidthChinesePunctuation(unichar ch) {
         return out;
     }
 
-    if (self.mode == IPKCandidateModeEnglish) {
+    if (self.mode == TKCandidateModeEnglish) {
         if (outDeleteCount) *outDeleteCount = cand.consumedChars;
         NSString *res = cand.appendSpace ? [out stringByAppendingString:@" "] : out;
         [self.englishWord setString:@""];

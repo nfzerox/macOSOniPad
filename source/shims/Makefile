@@ -1,4 +1,4 @@
-# Build minimal arm64e macOS 27.3 helper binaries (ZERO global DYLD_INSERT_LIBRARIES!)
+# Build minimal arm64e macOS helper binaries (ZERO global DYLD_INSERT_LIBRARIES!)
 #   - libagxa12_macos_glue.dylib: scoped LC_LOAD_DYLIB inside AGXMetalA12.bundle only
 #   - apfs_boot_util:             single-volume APFS bring-up stub
 #   - absentd:                    stub for absent hardware daemons (mobileactivationd, cryptexd)
@@ -13,18 +13,19 @@ TOOLSDIR := ../out/tools
 
 .PHONY: all clean
 
-all: $(OUTDIR)/libagxa12_macos_glue.dylib $(OUTDIR)/libAppleCVHWA_ipad.dylib $(OUTDIR)/libbt_btsync.dylib $(OUTDIR)/libbtleserver_stub.dylib $(OUTDIR)/AccessoryiAP2Shim $(OUTDIR)/apfs_boot_util $(OUTDIR)/absentd $(OUTDIR)/set_default_audio $(OUTDIR)/mt_probe $(OUTDIR)/smc_dump $(OUTDIR)/ipad_ramdiskd $(OUTDIR)/ipad_buttond $(OUTDIR)/cameracaptured_h10 $(OUTDIR)/awc_enable $(OUTDIR)/pencil_pair $(OUTDIR)/pencil_hid_bridge $(OUTDIR)/kbd_power $(OUTDIR)/trackpad_bridge $(TOOLSDIR)/da_block_mount
-
-all: $(OUTDIR)/hdiutil_shim $(OUTDIR)/no_biometrics
+all: $(OUTDIR)/libagxa12_macos_glue.dylib $(OUTDIR)/libAppleCVHWA_ipad.dylib $(OUTDIR)/libbt_btsync.dylib $(OUTDIR)/libbtleserver_stub.dylib $(OUTDIR)/libbtleserver_stub_bb.dylib $(OUTDIR)/libbtleserver_stub_sl.dylib $(OUTDIR)/libbtleserver_stub_vv.dylib $(OUTDIR)/AccessoryiAP2Shim $(OUTDIR)/apfs_boot_util $(OUTDIR)/absentd $(OUTDIR)/set_default_audio $(OUTDIR)/mt_probe $(OUTDIR)/smc_dump $(OUTDIR)/hdiutil_shim $(OUTDIR)/ipad_ramdiskd $(OUTDIR)/ipad_buttond $(OUTDIR)/hid_prefs_sync $(OUTDIR)/cameracaptured_h10 $(OUTDIR)/awc_enable $(OUTDIR)/pencil_pair $(OUTDIR)/pencil_hid_bridge $(OUTDIR)/kbd_power $(OUTDIR)/trackpad_bridge $(TOOLSDIR)/da_block_mount
 
 $(OUTDIR) $(TOOLSDIR):
 	mkdir -p $@
 
-$(OUTDIR)/libagxa12_macos_glue.dylib: agxa12_macos_glue.m agxa12_libcpp_glue.cpp | $(OUTDIR)
+$(OUTDIR)/agx_bc_decode.o: agx_bc_decode.c agx_bc_decode.h | $(OUTDIR)
+	$(CC) $(CFLAGS) -c -o $@ agx_bc_decode.c
+
+$(OUTDIR)/libagxa12_macos_glue.dylib: agxa12_macos_glue.m agxa12_libcpp_glue.cpp $(OUTDIR)/agx_bc_decode.o | $(OUTDIR)
 	clang++ $(CFLAGS) -dynamiclib -fobjc-arc \
 		-install_name @loader_path/../Frameworks/libagxa12_macos_glue.dylib \
-		-lobjc -Wl,-reexport-lc++ \
-		-o $@ agxa12_macos_glue.m agxa12_libcpp_glue.cpp
+		-Wl,-reexport-lc++ \
+		-o $@ agxa12_macos_glue.m agxa12_libcpp_glue.cpp $(OUTDIR)/agx_bc_decode.o
 	codesign -f -s - --timestamp=none $@
 
 $(OUTDIR)/libAppleCVHWA_ipad.dylib: cvhwa_glue.c | $(OUTDIR)
@@ -70,6 +71,10 @@ $(OUTDIR)/ipad_buttond: ipad_buttond.c ipad_buttond.entitlements | $(OUTDIR)
 	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -o $@ $<
 	codesign -f -s - --timestamp=none --entitlements ipad_buttond.entitlements $@
 
+$(OUTDIR)/hid_prefs_sync: hid_prefs_sync.c mt_probe.entitlements | $(OUTDIR)
+	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -lobjc -o $@ $<
+	codesign -f -s - --timestamp=none --entitlements mt_probe.entitlements $@
+
 $(OUTDIR)/cameracaptured_h10: cameracaptured_h10.m cameracaptured_h10.info.plist cameracaptured_h10.entitlements | $(OUTDIR)
 	clang -arch arm64 $(MINVER) -O2 -Wall -Wextra -fobjc-arc \
 		-framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
@@ -86,10 +91,6 @@ $(OUTDIR)/AccessoryiAP2Shim: AccessoryiAP2Shim_stub.m | $(OUTDIR)
 
 $(OUTDIR)/awc_enable: awc_enable.c | $(OUTDIR)
 	$(CC) $(CFLAGS) -framework IOKit -framework CoreFoundation -o $@ $<
-	codesign -f -s - --timestamp=none $@
-
-$(OUTDIR)/no_biometrics: no_biometrics.c | $(OUTDIR)
-	$(CC) $(CFLAGS) -o $@ $<
 	codesign -f -s - --timestamp=none $@
 
 $(OUTDIR)/hdiutil_shim: hdiutil_shim.m | $(OUTDIR)
@@ -111,8 +112,26 @@ $(OUTDIR)/libbt_btsync.dylib: bt_btsync.c | $(OUTDIR)
 	codesign -f -s - --timestamp=none $@
 
 $(OUTDIR)/libbtleserver_stub.dylib: btleserver_stub.m | $(OUTDIR)
-	$(CC) $(CFLAGS) -dynamiclib -fobjc-arc -framework Foundation \
+	$(CC) $(CFLAGS) -DSTUB_ME -dynamiclib -fobjc-arc -framework Foundation \
 		-install_name /usr/local/lib/libbtleserver_stub.dylib \
+		-compatibility_version 1.0.0 -current_version 1.0.0 -o $@ $<
+	codesign -f -s - --timestamp=none $@
+
+$(OUTDIR)/libbtleserver_stub_bb.dylib: btleserver_stub.m | $(OUTDIR)
+	$(CC) $(CFLAGS) -DSTUB_BB -dynamiclib -fobjc-arc -framework Foundation \
+		-install_name /usr/local/lib/libbtleserver_stub_bb.dylib \
+		-compatibility_version 1.0.0 -current_version 1.0.0 -o $@ $<
+	codesign -f -s - --timestamp=none $@
+
+$(OUTDIR)/libbtleserver_stub_sl.dylib: btleserver_stub.m | $(OUTDIR)
+	$(CC) $(CFLAGS) -DSTUB_SL -dynamiclib -fobjc-arc -framework Foundation \
+		-install_name /usr/local/lib/libbtleserver_stub_sl.dylib \
+		-compatibility_version 1.0.0 -current_version 1.0.0 -o $@ $<
+	codesign -f -s - --timestamp=none $@
+
+$(OUTDIR)/libbtleserver_stub_vv.dylib: btleserver_stub.m | $(OUTDIR)
+	$(CC) $(CFLAGS) -DSTUB_VV -dynamiclib -fobjc-arc -framework Foundation \
+		-install_name /usr/local/lib/libbtleserver_stub_vv.dylib \
 		-compatibility_version 1.0.0 -current_version 1.0.0 -o $@ $<
 	codesign -f -s - --timestamp=none $@
 

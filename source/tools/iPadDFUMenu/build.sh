@@ -9,7 +9,7 @@ APP_OUT="$REPO/out/tools/iPadDFU.app"
 APP_INSTALL="/Applications/iPadDFU.app"
 
 if [ ! -x "$MACVDMTOOL" ]; then
-    echo "ERROR: $MACVDMTOOL not found. Build macvdmtool first via ./run.sh setup" >&2
+    echo "Error: $MACVDMTOOL not found. Build macvdmtool first via ./run.sh setup" >&2
     exit 1
 fi
 

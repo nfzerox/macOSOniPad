@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.private.tcc.allow</key>
+    <array>
+        <string>kTCCServiceAccessibility</string>
+        <string>kTCCServiceListenEvent</string>
+        <string>kTCCServicePostEvent</string>
+    </array>
+    <key>com.apple.private.SkyLight.accessibility.ui</key>
+    <true/>
+    <key>com.apple.private.accessibility.secureTap</key>
+    <true/>
+    <key>com.apple.private.hid.client.event-dispatch</key>
+    <true/>
+    <key>com.apple.private.hid.client.event-monitor</key>
+    <true/>
+    <key>com.apple.private.skylight.event-tap.direct-touch</key>
+    <true/>
+</dict>
+</plist>

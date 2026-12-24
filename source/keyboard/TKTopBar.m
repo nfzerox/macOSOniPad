@@ -1,38 +1,38 @@
-#import "IPKTopBar.h"
+#import "TKTopBar.h"
 
-@interface IPKTopBar ()
+@interface TKTopBar ()
 @property (nonatomic, strong) UIButton *undoBtn;
 @property (nonatomic, strong) UIButton *redoBtn;
 @property (nonatomic, strong) UIButton *pasteBtn;
 
 @property (nonatomic, strong) UIView *centerContainer;
 @property (nonatomic, strong) UILabel *composingLabel;
-@property (nonatomic, strong) UIView *candidateStrip; // Plain UIView (avoids macOS 27 UIScrollView automatic edge-blur fog!)
+@property (nonatomic, strong) UIView *candidateStrip;
 @property (nonatomic, strong) UIButton *prevPageBtn;
 @property (nonatomic, strong) UIButton *nextPageBtn;
 @property (nonatomic, strong) NSMutableArray<UIView *> *candidateViews;
 @property (nonatomic, assign) NSUInteger pageStartIndex;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *pageHistory;
 
-@property (nonatomic, strong) UIButton *symbolsBtn;
 @property (nonatomic, strong) UIButton *langBtn;
 @property (nonatomic, strong) UIButton *emojiBtn;
 @property (nonatomic, strong) UIButton *dismissBtn;
 @property (nonatomic, strong) UIView *bottomHairline;
 
-@property (nonatomic, copy) NSArray<IPKCandidate *> *currentCandidates;
+@property (nonatomic, copy) NSArray<TKCandidate *> *currentCandidates;
 @property (nonatomic, copy, nullable) NSString *currentComposing;
 @property (nonatomic, assign) BOOL currentIsPinyin;
 @property (nonatomic, assign) NSUInteger visibleEndIndex;
 @end
 
-@implementation IPKTopBar
+@implementation TKTopBar
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = [UIColor clearColor];
         _darkMode = YES;
+        _showLanguageButton = NO;
         _languageBadge = @"EN";
         _candidateViews = [NSMutableArray array];
         _pageHistory = [NSMutableArray array];
@@ -53,10 +53,11 @@
 }
 
 - (UIButton *)makeTextPillButton:(NSString *)title action:(SEL)sel {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     [b setTitle:title forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
+    b.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     b.layer.cornerRadius = 7.0;
+    b.layer.cornerCurve = kCACornerCurveContinuous;
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:b];
     return b;
@@ -67,8 +68,8 @@
     self.redoBtn  = [self makeIconButton:@"arrow.uturn.forward"  action:@selector(onRedo)];
     self.pasteBtn = [self makeIconButton:@"doc.on.clipboard"     action:@selector(onPaste)];
 
-    self.symbolsBtn = [self makeTextPillButton:@".?123" action:@selector(onSymbols)];
-    self.langBtn    = [self makeTextPillButton:@"EN"    action:@selector(onLang)];
+    self.langBtn    = [self makeTextPillButton:@"EN" action:@selector(onLang)];
+    self.langBtn.hidden = !self.showLanguageButton;
     self.emojiBtn   = [self makeIconButton:@"face.smiling" action:@selector(onEmoji)];
     self.dismissBtn = [self makeIconButton:@"keyboard.chevron.compact.down" action:@selector(onDismiss)];
 
@@ -116,10 +117,17 @@
     [self rebuildCandidateButtons];
 }
 
-- (void)setSymbolsActive:(BOOL)symbolsActive {
-    _symbolsActive = symbolsActive;
-    [self.symbolsBtn setTitle:(symbolsActive ? @"ABC" : @".?123") forState:UIControlStateNormal];
+- (void)setEmojiActive:(BOOL)emojiActive {
+    if (_emojiActive == emojiActive) return;
+    _emojiActive = emojiActive;
     [self applyTheme];
+}
+
+- (void)setShowLanguageButton:(BOOL)showLanguageButton {
+    if (_showLanguageButton == showLanguageButton) return;
+    _showLanguageButton = showLanguageButton;
+    self.langBtn.hidden = !showLanguageButton;
+    [self setNeedsLayout];
 }
 
 - (void)setLanguageBadge:(NSString *)languageBadge {
@@ -130,26 +138,29 @@
 - (void)applyTheme {
     UIColor *ink = self.darkMode
         ? [[UIColor whiteColor] colorWithAlphaComponent:0.92]
-        : [[UIColor blackColor] colorWithAlphaComponent:0.86];
+        : [UIColor colorWithWhite:0.10 alpha:1.0];
     UIColor *pillBg = self.darkMode
-        ? [[UIColor whiteColor] colorWithAlphaComponent:0.12]
-        : [[UIColor blackColor] colorWithAlphaComponent:0.075];
+        ? [[UIColor whiteColor] colorWithAlphaComponent:0.13]
+        : [UIColor colorWithRed:0.73 green:0.76 blue:0.805 alpha:0.86];
     UIColor *activePillBg = self.darkMode
-        ? [[UIColor whiteColor] colorWithAlphaComponent:0.28]
-        : [[UIColor blackColor] colorWithAlphaComponent:0.17];
+        ? [UIColor colorWithRed:0.04 green:0.52 blue:1.00 alpha:0.92]
+        : [UIColor colorWithRed:0.00 green:0.48 blue:1.00 alpha:0.94];
+    UIColor *activeInk = [UIColor whiteColor];
 
-    for (UIButton *b in @[self.undoBtn, self.redoBtn, self.pasteBtn, self.emojiBtn, self.dismissBtn]) {
+    for (UIButton *b in @[self.undoBtn, self.redoBtn, self.pasteBtn, self.dismissBtn]) {
         b.tintColor = ink;
         b.backgroundColor = [UIColor clearColor];
     }
+    self.emojiBtn.tintColor = self.emojiActive ? activeInk : ink;
+    self.emojiBtn.backgroundColor = self.emojiActive ? activePillBg : [UIColor clearColor];
     self.prevPageBtn.tintColor = ink;
     self.prevPageBtn.backgroundColor = pillBg;
     self.nextPageBtn.tintColor = ink;
     self.nextPageBtn.backgroundColor = pillBg;
 
-    self.symbolsBtn.tintColor = ink;
-    self.symbolsBtn.backgroundColor = self.symbolsActive ? activePillBg : pillBg;
     self.langBtn.tintColor = ink;
+    [self.langBtn setTitleColor:ink forState:UIControlStateNormal];
+    [self.langBtn setTitleColor:[ink colorWithAlphaComponent:0.65] forState:UIControlStateHighlighted];
     self.langBtn.backgroundColor = pillBg;
 
     self.composingLabel.textColor = self.darkMode ? [UIColor whiteColor] : [UIColor blackColor];
@@ -162,7 +173,7 @@
         : [[UIColor blackColor] colorWithAlphaComponent:0.09];
 }
 
-- (void)updateCandidates:(NSArray<IPKCandidate *> *)candidates
+- (void)updateCandidates:(NSArray<TKCandidate *> *)candidates
          composingBuffer:(nullable NSString *)composing
                 isPinyin:(BOOL)isPinyin {
     self.currentCandidates = candidates ?: @[];
@@ -209,7 +220,6 @@
 
     NSUInteger count = self.currentCandidates.count;
     if (!self.currentIsPinyin && count > 0 && count <= 3) {
-        // English predictive text: 3 razor-sharp centered pills!
         self.prevPageBtn.hidden = YES;
         self.nextPageBtn.hidden = YES;
         self.candidateStrip.frame = CGRectMake(stripX, 0, MAX(10.0, cw - stripX), ch);
@@ -219,7 +229,7 @@
         CGFloat x = floor((sw - totalW) * 0.5);
 
         for (NSUInteger i = 0; i < count; i++) {
-            IPKCandidate *c = self.currentCandidates[i];
+            TKCandidate *c = self.currentCandidates[i];
             UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
             btn.tag = (NSInteger)i;
             [btn setTitle:c.surface forState:UIControlStateNormal];
@@ -242,7 +252,6 @@
         return;
     }
 
-    // Chinese Pinyin: crisp paged candidate pills (zero UIScrollView edge-blur fog!)
     BOOL showPrev = (self.pageStartIndex > 0);
     CGFloat navReserve = 64.0;
     CGFloat availW = MAX(40.0, cw - stripX - navReserve);
@@ -251,7 +260,7 @@
     CGFloat x = 0;
     NSUInteger idx = self.pageStartIndex;
     while (idx < count) {
-        IPKCandidate *c = self.currentCandidates[idx];
+        TKCandidate *c = self.currentCandidates[idx];
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.tag = (NSInteger)idx;
         [btn setTitle:c.surface forState:UIControlStateNormal];
@@ -319,20 +328,25 @@
     CGFloat iconW = 34.0;
     CGFloat gap = 6.0;
 
-    // Left cluster: [Undo] [Redo] [Paste] — perfectly Y-centered
+    // Left cluster: [Undo] [Redo] [Paste]
     CGFloat lx = padX;
     self.undoBtn.frame  = CGRectMake(lx, btnY, iconW, btnH); lx += iconW + gap;
     self.redoBtn.frame  = CGRectMake(lx, btnY, iconW, btnH); lx += iconW + gap;
     self.pasteBtn.frame = CGRectMake(lx, btnY, iconW, btnH); lx += iconW + 14.0;
 
-    // Right cluster: [.?123 / ABC] [EN / 拼] [☺] [⌨️] — perfectly Y-centered
+    // Right cluster: ([EN / 拼] if multiple input sources) [☺] [⌨️]
     CGFloat rx = W - padX;
     rx -= iconW; self.dismissBtn.frame = CGRectMake(rx, btnY, iconW, btnH); rx -= gap;
     rx -= iconW; self.emojiBtn.frame   = CGRectMake(rx, btnY, iconW, btnH); rx -= (gap + 2.0);
-    CGFloat langW = 38.0;
-    rx -= langW; self.langBtn.frame    = CGRectMake(rx, btnY, langW, btnH); rx -= (gap + 2.0);
-    CGFloat symW = 54.0;
-    rx -= symW;  self.symbolsBtn.frame = CGRectMake(rx, btnY, symW, btnH);  rx -= 14.0;
+    if (self.showLanguageButton) {
+        CGFloat langW = 38.0;
+        rx -= langW;
+        self.langBtn.frame = CGRectMake(rx, btnY, langW, btnH);
+        rx -= 14.0;
+    } else {
+        self.langBtn.frame = CGRectZero;
+        rx -= 8.0;
+    }
 
     self.centerContainer.frame = CGRectMake(lx, 0, MAX(40.0, rx - lx), H);
     if (!self.centerContainer.hidden) {
@@ -345,7 +359,6 @@
 - (void)onUndo    { [self.delegate topBarDidTapUndo]; }
 - (void)onRedo    { [self.delegate topBarDidTapRedo]; }
 - (void)onPaste   { [self.delegate topBarDidTapPaste]; }
-- (void)onSymbols { [self.delegate topBarDidTapSymbolsToggle]; }
 - (void)onLang    { [self.delegate topBarDidTapLanguage]; }
 - (void)onEmoji   { [self.delegate topBarDidTapEmoji]; }
 - (void)onDismiss { [self.delegate topBarDidTapDismiss]; }

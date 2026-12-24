@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from patcher.boards import RELEASES_JSON, load_release_profile
+from tools.fetch_kdk import resolve_kdk_asset
 from tools.fetch_tss_ticket import discover_latest_signed_ipsw
 
 
@@ -39,6 +40,13 @@ def main() -> int:
     mac_dev = base["macos"].get("lookup_device", "VirtualMac2,1")
     mac_ver, mac_bld, mac_url = discover_latest_signed_ipsw(mac_dev, ipsw_bin=ipsw_bin)
     print(f"  macos          ({mac_dev:13s}): {mac_ver:6s} {mac_bld:8s} {mac_url}")
+    kdk_url = ""
+    try:
+        kdk_info = resolve_kdk_asset(mac_bld)
+        kdk_url = kdk_info["url"]
+        print(f"  kdk            ({kdk_info['match']:13s}): {kdk_info['tag']:8s} {kdk_url}")
+    except RuntimeError as e:
+        print(f"  kdk            (unavailable  ): {e}")
 
     new_fams = {}
     for fam_key, fam_cfg in base["families"].items():
@@ -52,14 +60,17 @@ def main() -> int:
         new_fams[fam_key] = updated
 
     if args.add_profile:
+        mac_entry = {
+            "version": mac_ver,
+            "build": mac_bld,
+            "lookup_device": mac_dev,
+            "url": mac_url,
+        }
+        if kdk_url:
+            mac_entry["kdk_url"] = kdk_url
         new_prof = {
             "description": f"macOS {mac_ver} ({mac_bld}) paired with newest signed iPadOS bases (auto-resolved)",
-            "macos": {
-                "version": mac_ver,
-                "build": mac_bld,
-                "lookup_device": mac_dev,
-                "url": mac_url,
-            },
+            "macos": mac_entry,
             "families": new_fams,
         }
         data["profiles"][args.add_profile] = new_prof

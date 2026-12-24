@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Static ABI & symbol verifier for transplanting iPadOS 27.3 (24C65) AGXMetalA12
+"""Static ABI & symbol verifier for transplanting iPadOS AGXMetalA12
 (plus AGXCompilerCoreG9G12, AGXGPURawCounterG9G12, AGXGPURawCounterBundleG9G12)
-onto macOS 27.3 (26C60).
+onto macOS.
 
 Verifies:
-  1. Every LC_LOAD_DYLIB dependency maps cleanly to a macOS 26C60 DSC image (or sibling G9G12 binary).
-  2. Every imported undefined symbol resolves against the real macOS 26C60 DSC exports (or sibling).
-  3. Objective-C class & selector diff of AGXMetalA12's MTLDevice class vs macOS 26C60 AGXMetal13_3.
+  1. Every LC_LOAD_DYLIB dependency maps cleanly to a macOS DSC image (or sibling G9G12 binary).
+  2. Every imported undefined symbol resolves against the real macOS DSC exports (or sibling).
+  3. Objective-C class & selector diff of AGXMetalA12's MTLDevice class vs macOS AGXMetal13_3.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+IPSW_BIN = os.environ.get("IPSW") or shutil.which("ipsw") or "/opt/homebrew/bin/ipsw"
 
 
 def run(cmd: list[str]) -> str:
@@ -23,7 +27,7 @@ def run(cmd: list[str]) -> str:
 
 
 def get_dsc_images(dsc_path: Path) -> set[str]:
-    out = run(["/opt/homebrew/bin/ipsw", "dyld", "info", "-l", str(dsc_path)])
+    out = run([IPSW_BIN, "dyld", "info", "-l", str(dsc_path)])
     imgs: set[str] = set()
     for line in out.splitlines():
         m = re.search(r"(/[^\s]+)$", line.strip())
@@ -88,7 +92,7 @@ def get_defined_syms(binary: Path) -> set[str]:
 
 
 def dump_dsc_objc_selectors(dsc: Path, image: str, cls_pat: str) -> set[str]:
-    out = run(["/opt/homebrew/bin/ipsw", "class-dump", str(dsc), image, "--class", cls_pat])
+    out = run([IPSW_BIN, "class-dump", str(dsc), image, "--class", cls_pat])
     sels: set[str] = set()
     for line in out.splitlines():
         s = line.strip()
@@ -118,7 +122,7 @@ def main() -> int:
     print(f"Checking {len(bins)} G9G12 binaries: {[b.name for b in bins]}")
 
     mac_imgs = get_dsc_images(args.mac_dsc)
-    print(f"Loaded {len(mac_imgs)} image paths from macOS 26C60 DSC.")
+    print(f"Loaded {len(mac_imgs)} image paths from macOS DSC.")
 
     # Collect install IDs of our sibling G9G12 binaries
     sibling_ids: dict[str, Path] = {}
@@ -127,7 +131,7 @@ def main() -> int:
         if len(out) >= 2:
             sibling_ids[out[1].strip()] = b
 
-    print("\n=== 1. LC_LOAD_DYLIB Dependency Resolution (24C65 -> 26C60) ===")
+    print("\n=== 1. LC_LOAD_DYLIB Dependency Resolution (iPadOS -> macOS) ===")
     missing_libs: set[str] = set()
     needed_mac_imgs: dict[str, str] = {}  # short_name -> full mac DSC path
     for b in bins:
@@ -148,7 +152,7 @@ def main() -> int:
                     needed_mac_imgs[Path(mapped).name] = mapped
 
     # Extract needed macOS DSC images once into extract-cache to check exact exported symbols
-    print("\n=== 2. Undefined External Symbol Resolution against 26C60 DSC ===")
+    print("\n=== 2. Undefined External Symbol Resolution against macOS DSC ===")
     args.extract_cache.mkdir(parents=True, exist_ok=True)
     sym_cache: dict[str, set[str]] = {}
     # Preload sibling exports
@@ -166,7 +170,7 @@ def main() -> int:
         if not extracted.exists():
             out_dir.mkdir(parents=True, exist_ok=True)
             subprocess.run(
-                ["/opt/homebrew/bin/ipsw", "dyld", "extract", str(args.mac_dsc), mpath, "-o", str(out_dir)],
+                [IPSW_BIN, "dyld", "extract", str(args.mac_dsc), mpath, "-o", str(out_dir)],
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -193,7 +197,7 @@ def main() -> int:
         for sym, fl in unresolved[:40]:
             print(f"    UNRESOLVED: {sym} (from {fl})")
 
-    print("\n=== 3. ObjC Device Class Method Diff: AGXMetalA12 (24C65) vs AGXMetal13_3 (26C60) ===")
+    print("\n=== 3. ObjC Device Class Method Diff: AGXMetalA12 (iPadOS) vs AGXMetal13_3 (macOS) ===")
     a12_dev = dump_dsc_objc_selectors(args.ipad_dsc, "AGXMetalA12", ".*Device.*")
     m13_dev = dump_dsc_objc_selectors(args.mac_dsc, "AGXMetal13_3", ".*Device.*")
     iogpu_dev = dump_dsc_objc_selectors(args.mac_dsc, "IOGPU", "^IOGPUMetalDevice$")
@@ -203,7 +207,7 @@ def main() -> int:
         f"  AGXMetalA12={len(a12_dev)}, IOGPUMetalDevice={len(iogpu_dev)}, "
         f"_MTLDevice={len(mtl_dev)}, AGXMetal13_3={len(m13_dev)}"
     )
-    print(f"  Missing on A12Z (bridged by AGXMetalA12 LC_LOAD_DYLIB libagxa12_macos_glue.dylib): {len(missing_on_a12)}")
+    print(f"  Missing on target GPU (bridged by AGXMetalA12 LC_LOAD_DYLIB libagxa12_macos_glue.dylib): {len(missing_on_a12)}")
     for sel in missing_on_a12:
         print(f"    - {sel}")
     return 0

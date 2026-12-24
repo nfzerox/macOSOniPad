@@ -24,8 +24,8 @@ BD="$REPO/out/boot/$SET"
 if [ -z "$RAMDISK_IMG4" ] && [ -f "$BD/ramdisk.img4" ]; then
     RAMDISK_IMG4="$BD/ramdisk.img4"
 fi
-IB="${IPAD_BUILD:-24C69}"
-IPAD_FW="$SCRATCH_DIR/fw/ipad_${IB}/${IB}__iPad8,9_10_11_12"
+IB="${IPAD_BUILD:?IPAD_BUILD unset}"
+IPAD_FW="$(find "$SCRATCH_DIR/fw/ipad_${IB}" -maxdepth 1 -mindepth 1 -type d -name "${IB}__*" ! -name '._*' | head -n 1)"
 SEND_IBSS="${SEND_IBSS:-$REPO/tools/send_ibss.py}"
 
 [ -f "$BD/iBSS.patched.raw" ] || { echo "Missing $BD/iBSS.patched.raw — run scripts/build-bootset.sh"; exit 1; }
@@ -38,7 +38,7 @@ wait_mode() {
         [ "$m" = "$want" ] && return 0
         sleep 1; i=$((i + 1))
     done
-    echo "ERROR: timed out waiting for mode $want (last: ${m:-none})" >&2
+    echo "Error: timed out waiting for mode $want (last: ${m:-none})" >&2
     return 1
 }
 
@@ -57,11 +57,16 @@ wait_mode Recovery 45
 if [ ! -s "$APTICKET" ]; then
     echo "[1.5/6] First boot on this iPad: fetching per-device APTicket in iBSS..."
     "$REPO/scripts/make-ticket.sh" fetch
-    echo "[*] Wrapping IMG4s (including iBEC.img4) with your fresh APTicket..."
-    "$REPO/scripts/build-bootset.sh" "$SET"
+    if [ -f "$BD/ramdisk.raw.dmg" ]; then
+        echo "[*] Wrapping ramdisk IMG4s with your fresh APTicket..."
+        "$REPO/scripts/build-ramdisk.sh" "$SET"
+    else
+        echo "[*] Wrapping IMG4s (including iBEC.img4) with your fresh APTicket..."
+        "$REPO/scripts/build-bootset.sh" "$SET"
+    fi
 fi
 
-[ -f "$BD/iBEC.img4" ] || { echo "ERROR: missing $BD/iBEC.img4 after build-bootset.sh" >&2; exit 1; }
+[ -f "$BD/iBEC.img4" ] || { echo "Error: missing $BD/iBEC.img4 after build-bootset.sh" >&2; exit 1; }
 echo "[2/6] Uploading patched iBEC (with macOS boot-args) and jumping via 'go'..."
 "$IRECOVERY" -f "$BD/iBEC.img4"
 "$IRECOVERY" -c go
@@ -75,7 +80,7 @@ echo "[3/6] Uploading DeviceTree + merged macOS TrustCache v2..."
 "$IRECOVERY" -c firmware
 
 if [ -n "$RAMDISK_IMG4" ]; then
-    [ -f "$RAMDISK_IMG4" ] || { echo "ERROR: missing ramdisk $RAMDISK_IMG4" >&2; exit 1; }
+    [ -f "$RAMDISK_IMG4" ] || { echo "Error: missing ramdisk $RAMDISK_IMG4" >&2; exit 1; }
     echo "[3.5/6] Uploading SSH Ramdisk ($RAMDISK_IMG4)..."
     "$IRECOVERY" -f "$RAMDISK_IMG4"
     "$IRECOVERY" -c ramdisk
@@ -87,10 +92,20 @@ if [ -f "$BD/BOARD.txt" ]; then
     BOOT_BOARD="$(sed -n '1p' "$BD/BOARD.txt")"
     GFX_IM4P="$(sed -n '2p' "$BD/BOARD.txt")"
     SIO_IM4P="$(sed -n '3p' "$BD/BOARD.txt")"
+    BOARD_AOP="$(sed -n '4p' "$BD/BOARD.txt")"
+    BOARD_ISP="$(sed -n '5p' "$BD/BOARD.txt")"
+    BOARD_AVE="$(sed -n '6p' "$BD/BOARD.txt")"
+    BOARD_ANE="$(sed -n '7p' "$BD/BOARD.txt")"
+    _BT_LINES="$(wc -l < "$BD/BOARD.txt" | tr -d ' ')"
 else
     BOOT_BOARD="$BOARD"
     GFX_IM4P="$IPAD_FW/Firmware/agx/armfw_g11g.im4p"
     SIO_IM4P="$IPAD_FW/Firmware/SmartIOFirmware_ASCv2.im4p"
+    BOARD_AOP=""
+    BOARD_ISP=""
+    BOARD_AVE=""
+    BOARD_ANE=""
+    _BT_LINES=0
 fi
 "$IPSW" img4 create --im4p "$GFX_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/gfx-${BOOT_BOARD}.img4"
 "$IRECOVERY" -f "$PERSONAL_DIR/gfx-${BOOT_BOARD}.img4"
@@ -102,43 +117,50 @@ sleep 1
 "$IRECOVERY" -c firmware
 sleep 1
 
-AOP_IM4P="${AOP_IM4P:-$IPAD_FW/Firmware/AOP/aopfw-ipad8baop.RELEASE.im4p}"
-if [ "${MACOSONIPAD_LOAD_AOP:-1}" = "1" ] && [ -f "$AOP_IM4P" ]; then
-    echo "  [*] Opt-in: loading personalized AOP firmware ($AOP_IM4P)..."
+if [ "$_BT_LINES" -ge 4 ]; then
+    AOP_IM4P="${AOP_IM4P:-$BOARD_AOP}"
+    ISP_IM4P="${ISP_IM4P:-$BOARD_ISP}"
+    AVE_IM4P="${AVE_IM4P:-$BOARD_AVE}"
+    ANE_IM4P="${ANE_IM4P:-$BOARD_ANE}"
+else
+    AOP_IM4P="${AOP_IM4P:-$IPAD_FW/Firmware/AOP/aopfw-ipad8baop.RELEASE.im4p}"
+    ISP_IM4P="${ISP_IM4P:-$IPAD_FW/Firmware/isp_bni/adc-petra-j4x.im4p}"
+    AVE_IM4P="${AVE_IM4P:-$IPAD_FW/Firmware/ave/AppleAVE2FW_H11G.im4p}"
+    ANE_IM4P="${ANE_IM4P:-$IPAD_FW/Firmware/ane/h11_ane_fw_pontus_release.im4p}"
+fi
+if [ "${MACOSONIPAD_LOAD_AOP:-1}" = "1" ] && [ -n "$AOP_IM4P" ] && [ -f "$AOP_IM4P" ]; then
+    echo "  [*] Loading personalized AOP firmware ($AOP_IM4P)..."
     "$IPSW" img4 create --im4p "$AOP_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/aop-${BOOT_BOARD}.img4"
     "$IRECOVERY" -f "$PERSONAL_DIR/aop-${BOOT_BOARD}.img4"
     "$IRECOVERY" -c firmware
     sleep 1
 fi
 
-ISP_IM4P="${ISP_IM4P:-$IPAD_FW/Firmware/isp_bni/adc-petra-j4x.im4p}"
-if [ "${MACOSONIPAD_LOAD_ISP:-1}" = "1" ] && [ -f "$ISP_IM4P" ]; then
-    echo "  [*] Opt-in: loading personalized ISP firmware ($ISP_IM4P)..."
+if [ "${MACOSONIPAD_LOAD_ISP:-1}" = "1" ] && [ -n "$ISP_IM4P" ] && [ -f "$ISP_IM4P" ]; then
+    echo "  [*] Loading personalized ISP firmware ($ISP_IM4P)..."
     "$IPSW" img4 create --im4p "$ISP_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/isp-${BOOT_BOARD}.img4"
     "$IRECOVERY" -f "$PERSONAL_DIR/isp-${BOOT_BOARD}.img4"
     "$IRECOVERY" -c firmware
     sleep 1
 fi
 
-AVE_IM4P="${AVE_IM4P:-$IPAD_FW/Firmware/ave/AppleAVE2FW_H11G.im4p}"
-if [ "${MACOSONIPAD_LOAD_AVE:-1}" = "1" ] && [ -f "$AVE_IM4P" ]; then
-    echo "  [*] Opt-in: loading personalized AVE2 firmware ($AVE_IM4P)..."
+if [ "${MACOSONIPAD_LOAD_AVE:-1}" = "1" ] && [ -n "$AVE_IM4P" ] && [ -f "$AVE_IM4P" ]; then
+    echo "  [*] Loading personalized AVE2 firmware ($AVE_IM4P)..."
     "$IPSW" img4 create --im4p "$AVE_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/ave-${BOOT_BOARD}.img4"
     "$IRECOVERY" -f "$PERSONAL_DIR/ave-${BOOT_BOARD}.img4"
     "$IRECOVERY" -c firmware
     sleep 1
 fi
 
-ANE_IM4P="${ANE_IM4P:-$IPAD_FW/Firmware/ane/h11_ane_fw_pontus_release.im4p}"
-if [ "${MACOSONIPAD_LOAD_ANE:-1}" = "1" ] && [ -f "$ANE_IM4P" ]; then
-    echo "  [*] Opt-in: loading personalized ANE firmware ($ANE_IM4P)..."
+if [ "${MACOSONIPAD_LOAD_ANE:-1}" = "1" ] && [ -n "$ANE_IM4P" ] && [ -f "$ANE_IM4P" ]; then
+    echo "  [*] Loading personalized ANE firmware ($ANE_IM4P)..."
     "$IPSW" img4 create --im4p "$ANE_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/ane-${BOOT_BOARD}.img4"
     "$IRECOVERY" -f "$PERSONAL_DIR/ane-${BOOT_BOARD}.img4"
     "$IRECOVERY" -c firmware
     sleep 1
 fi
 
-echo "[5/6] Uploading patched kernelcache.img4 LAST (after firmware uploads overwrite load buffer)..."
+echo "[5/6] Uploading patched kernelcache.img4 last (after firmware uploads overwrite load buffer)..."
 "$IRECOVERY" -f "$BD/kernelcache.img4"
 
 echo "[6/6] Executing bootx -> macOS on iPad! Watch SBU UART (/dev/cu.debug-console) for verbose logs."

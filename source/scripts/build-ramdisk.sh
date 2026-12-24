@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# build-ramdisk.sh - Build a native iPadOS 27.3 (24C69) APFS Installer & Rescue Ramdisk bootset.
+# build-ramdisk.sh - Build a native iPadOS APFS Installer & Rescue Ramdisk bootset.
 #
 # Injects our zero-dependency arm64e `ipad_ramdiskd` daemon (TCP :2222 over usbmuxd/iproxy)
-# alongside stock `restored_external` inside the 24C69 RestoreRamDisk (resolved dynamically from
+# alongside stock `restored_external` inside the board's RestoreRamDisk (resolved dynamically from
 # BuildManifest.plist), merges its cdhash with its RestoreTrustCache, and builds a `rd=md0` bootset.
 #
 # Usage:
@@ -13,10 +13,10 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$REPO/config.env" ] && source "$REPO/config.env" || source "$REPO/config.env.example"
 
-IB="${IPAD_BUILD:-24C69}"
-NAME="${1:-ramdisk27.3-${BOARD}}"
+IB="${IPAD_BUILD:?IPAD_BUILD unset}"
+NAME="${1:-${RAMDISK_NAME:-ramdisk${IPAD_VERSION:-27.3.1}-${BOARD}}}"
 OUT="$REPO/out/boot/$NAME"
-RD_WORK="$SCRATCH_DIR/ramdisk_${IB}"
+RD_WORK="$SCRATCH_DIR/ramdisk_${IB}_${BOARD}"
 DEC_IPAD="$SCRATCH_DIR/fw/dec/ipad_${IB}"
 mkdir -p "$OUT" "$RD_WORK"
 
@@ -24,16 +24,22 @@ echo "[1/5] Building arm64e iOS ipad_ramdiskd..."
 make -C "$REPO/shims" all
 
 echo "[2/5] Extracting ${IB} RestoreRamDisk & TrustCache..."
-RD_DMG_NAME="$("$PYTHON" - "$IPAD_IPSW" <<'PY'
+RD_DMG_NAME="$("$PYTHON" - "$IPAD_IPSW" "$BOARD" <<'PY'
 import plistlib, sys, zipfile
+target_dc = sys.argv[2].lower()
+if not target_dc.endswith("ap"):
+    target_dc += "ap"
 with zipfile.ZipFile(sys.argv[1]) as z:
     bm = plistlib.loads(z.read("BuildManifest.plist"))
-for bi in bm["BuildIdentities"]:
-    if bi["Info"].get("DeviceClass") == "j417ap" and bi["Info"].get("RestoreBehavior") == "Erase":
-        m = bi["Manifest"]
-        print(m["RestoreRamDisk"]["Info"]["Path"])
-        print(m["RestoreTrustCache"]["Info"]["Path"])
-        break
+erase_ids = [bi for bi in bm["BuildIdentities"] if bi["Info"].get("RestoreBehavior") == "Erase"]
+match = next((bi for bi in erase_ids if bi["Info"].get("DeviceClass", "").lower() == target_dc), None)
+if match is None and erase_ids:
+    match = erase_ids[0]
+if match is None:
+    raise SystemExit(f"No Erase BuildIdentity found for {target_dc}")
+m = match["Manifest"]
+print(m["RestoreRamDisk"]["Info"]["Path"])
+print(m["RestoreTrustCache"]["Info"]["Path"])
 PY
 )"
 RD_DMG="$(echo "$RD_DMG_NAME" | sed -n '1p')"
@@ -47,12 +53,13 @@ if [ ! -f "$RD_WORK/ramdisk.raw.dmg" ]; then
 fi
 
 echo "[3/5] Injecting ipad_ramdiskd + LaunchDaemon into writable APFS ramdisk copy..."
-RW_DMG="/tmp/macosonipad_rd_rw_${BOARD}_$$.dmg"
-RD_MNT="/tmp/macosonipad_rd_mnt_${BOARD}_$$"
+RD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/macosonipad_rd_${BOARD}.XXXXXX")"
+RW_DMG="$RD_TMP/ramdisk_rw.dmg"
+RD_MNT="$RD_TMP/mnt"
 mkdir -p "$RD_MNT"
 cleanup() {
-    hdiutil detach "$RD_MNT" -force >/dev/null 2>&1 || true
-    rm -rf "$RW_DMG" "$RD_MNT"
+    diskutil eject "$RD_MNT" >/dev/null 2>&1 || hdiutil detach "$RD_MNT" -force >/dev/null 2>&1 || true
+    rm -rf "$RD_TMP"
 }
 trap cleanup EXIT
 
@@ -71,7 +78,7 @@ run_sudo() {
 
 run_sudo mkdir -p "$RD_MNT/mnt" "$RD_MNT/usr/local/bin" "$RD_MNT/System/Library/LaunchDaemons"
 run_sudo install -o 0 -g 0 -m 755 "$REPO/out/shims/ipad_ramdiskd" "$RD_MNT/usr/local/bin/ipad_ramdiskd"
-PLIST_TMP="/tmp/com.macosonipad.ramdiskd.$$.plist"
+PLIST_TMP="$RD_TMP/com.macosonipad.ramdiskd.plist"
 cat > "$PLIST_TMP" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -103,12 +110,12 @@ run_sudo install -o 0 -g 0 -m 644 "$PLIST_TMP" "$RD_MNT/System/Library/LaunchDae
 rm -f "$PLIST_TMP"
 run_sudo xattr -c "$RD_MNT/usr/local/bin/ipad_ramdiskd" "$RD_MNT/System/Library/LaunchDaemons/com.macosonipad.ramdiskd.plist" 2>/dev/null || true
 OWN_CHECK="$(stat -f '%u:%g' "$RD_MNT/System/Library/LaunchDaemons/com.macosonipad.ramdiskd.plist")"
-[ "$OWN_CHECK" = "0:0" ] || { echo "ERROR: ramdiskd plist ownership is $OWN_CHECK, expected 0:0" >&2; exit 1; }
+[ "$OWN_CHECK" = "0:0" ] || { echo "Error: ramdiskd plist ownership is $OWN_CHECK, expected 0:0" >&2; exit 1; }
 
 # Patch restored_external's 120s idle timeout (mov w23, #0x78 -> b [no timeout]) so 28 GB USB installs never reboot mid-stream
 RESTORED_ORIG="$RD_MNT/usr/local/bin/restored_external"
-RESTORED_WORK="/tmp/restored_external_patched_$$"
-RESTORED_ENT="/tmp/restored_external_ent_$$.plist"
+RESTORED_WORK="$RD_TMP/restored_external_patched"
+RESTORED_ENT="$RD_TMP/restored_external_ent.plist"
 cp "$RESTORED_ORIG" "$RESTORED_WORK"
 codesign -d --entitlements :- "$RESTORED_ORIG" > "$RESTORED_ENT" 2>/dev/null
 "$PYTHON" - "$RESTORED_WORK" <<'PY'
@@ -134,7 +141,7 @@ cp "$RESTORED_WORK" "$RD_WORK/restored_external.patched"
 rm -f "$RESTORED_WORK" "$RESTORED_ENT"
 
 sync
-hdiutil detach "$RD_MNT" >/dev/null
+diskutil eject "$RD_MNT" >/dev/null 2>&1 || hdiutil detach "$RD_MNT" >/dev/null 2>&1 || hdiutil detach "$RD_MNT" -force >/dev/null
 cp "$RW_DMG" "$OUT/ramdisk.raw.dmg"
 
 echo "[4/5] Building rd=md0 iBSS/iBEC/DeviceTree/TrustCache/KernelCache for $BOARD..."
@@ -187,7 +194,7 @@ fk = apply_all_kernel_patches(
 )
 print(f"  KernelCache ({paths['kernel'].name}): {len(fk.patches)} patches applied, corecrypto FIPS={fk.verify_corecrypto_fips()}")
 (out / "BOOTARGS.txt").write_text(bootargs + "\n")
-(out / "BOARD.txt").write_text(f"{spec.board}\n{paths['gfx_fw']}\n{paths['sio_fw']}\n")
+(out / "BOARD.txt").write_text(f"{spec.board}\n{paths['gfx_fw']}\n{paths['sio_fw']}\n\n\n\n\n")
 PY
 
 echo "[5/5] Wrapping ramdisk IM4P/IMG4 payloads..."
@@ -204,15 +211,23 @@ if [ -s "$IM4M" ]; then
         "$IPSW" img4 create --im4p "$OUT/${stem}.im4p" --im4m "$IM4M" --output "$OUT/${stem}.img4"
     done
     KC_SZ="$(stat -f%z "$OUT/kernelcache.img4")"
-    # The pad must not compress away, a single zero byte does.
+    KC_PAD="$RD_TMP/kernelcache.pad.raw"
+    KC_TRIES=0
     while [ $((KC_SZ % 64)) -eq 0 ]; do
-        printf 'q7Z.kW2' >> "$OUT/kernelcache.raw"
-        "$IPSW" img4 im4p create --type rkrn --compress lzfse_iboot "$OUT/kernelcache.raw" -o "$OUT/kernelcache.im4p"
+        KC_TRIES=$((KC_TRIES + 1))
+        if [ "$KC_TRIES" -gt 8 ]; then
+            echo "Error: ramdisk kernelcache.img4 remained 64-byte aligned after $KC_TRIES pad attempts" >&2
+            exit 1
+        fi
+        [ -f "$KC_PAD" ] || cp "$OUT/kernelcache.raw" "$KC_PAD"
+        # The pad must not compress away; a single zero byte can vanish in LZFSE.
+        printf 'q7Z.kW2' >> "$KC_PAD"
+        "$IPSW" img4 im4p create --type rkrn --compress lzfse_iboot "$KC_PAD" -o "$OUT/kernelcache.im4p"
         "$IPSW" img4 create --im4p "$OUT/kernelcache.im4p" --im4m "$IM4M" --output "$OUT/kernelcache.img4"
         KC_SZ="$(stat -f%z "$OUT/kernelcache.img4")"
     done
 else
-    echo "  [!] No IM4M yet at $IM4M — IM4P payloads ready (will wrap to IMG4 automatically on Day 1)."
+    echo "  [!] No IM4M yet at $IM4M — IM4P payloads ready (will wrap to IMG4 automatically once an ApImg4Ticket is fetched)."
 fi
 echo "Ramdisk bootset ready in $OUT"
 ls -lh "$OUT"

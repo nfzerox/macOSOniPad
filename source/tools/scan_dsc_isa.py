@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Ultra-fast C-accelerated ISA scanner for macOS 27.3 arm64e dyld_shared_cache vs A12Z (ARMv8.3-A).
+"""Ultra-fast C-accelerated ISA scanner for macOS arm64e dyld_shared_cache vs ARMv8.3-A.
 
 Checks total DSC VM span and scans every executable mapping in every subcache for
-ARMv8.4+/v8.5+/M1-only instructions that trap on A12Z (Vortex/Tempest, ARMv8.3-A).
+ARMv8.4+/v8.5+/M1-only instructions that trap on ARMv8.3-A.
 """
 
 from __future__ import annotations
@@ -25,16 +25,16 @@ typedef struct {
     uint64_t dotprod;     // SDOT / UDOT (ARMv8.4 FEAT_DotProd)
     uint64_t frintts;     // FRINT32Z/X, FRINT64Z/X (ARMv8.5 FEAT_FRINTTS)
     uint64_t flagm;       // CFINV, RMIF, SETF8/16, AXFLAG, XAFLAG (ARMv8.4/v8.5 FEAT_FlagM/2)
-    uint64_t sha3;        // EOR3, RAX1, XAR, BCAX (ARMv8.2-SHA3; A12/A12Z lacks SHA3? check!)
+    uint64_t sha3;        // EOR3, RAX1, XAR, BCAX (ARMv8.2-SHA3; ARMv8.3-A lacks SHA3)
     uint64_t fhm;         // FMLAL / FMLSL (ARMv8.2-FHM)
     uint64_t rcpc2;       // LDAPUR* / STLUR* (ARMv8.4 FEAT_LRCPC2)
     uint64_t sb;          // SB (ARMv8.5 FEAT_SB: 0xD50330FF)
-    uint64_t bti;         // BTI (ARMv8.5 HINT space - NOP on A12Z, counted for info)
+    uint64_t bti;         // BTI (ARMv8.5 HINT space - NOP on ARMv8.3-A, counted for info)
     uint64_t cntvctss;    // MRS Xt, CNTVCTSS_EL0 / CNTPCTSS_EL0 (ARMv8.6 FEAT_ECV)
     uint64_t amx;         // Apple AMX custom insns (0x00201000..0x002013ff)
     uint64_t dit;         // MSR DIT / MRS DIT (ARMv8.4 FEAT_DIT)
     uint64_t bf16_i8mm;   // BFDOT/BFMMLA/SMMLA/UMMLA/USMMLA (ARMv8.6)
-    uint64_t pacga_ext;   // PACGA (ARMv8.3 - supported on A12Z, info only)
+    uint64_t pacga_ext;   // PACGA (ARMv8.3 - supported on ARMv8.3-A, info only)
     uint64_t sample_dotprod[4];
     uint64_t sample_frintts[4];
     uint64_t sample_flagm[4];

@@ -2,7 +2,7 @@
  * ipad_ramdiskd.c - Minimal zero-dependency iPadOS RestoreRamDisk
  *                   installer & rescue daemon (TCP over usbmuxd / iproxy).
  *
- * Runs as a LaunchDaemon inside the 24C65 RestoreRamDisk alongside Apple's
+ * Runs as a LaunchDaemon inside the iPadOS RestoreRamDisk alongside Apple's
  * restored_external (which brings up USB/usbmuxd). Listens on 127.0.0.1:2222
  * (or 0.0.0.0:2222) for `iproxy 2222 2222` from the host Mac.
  *
@@ -10,6 +10,7 @@
  *   PING
  *   LSDEV
  *   MKVOL <volname>           -> /sbin/newfs_apfs -A -i -v <volname> /dev/disk1
+ *   RMVOL <dev>               -> APFSVolumeDelete(<dev>) (guarded: disk1sN N>=8, role==0 only)
  *   MOUNT <dev> <dir>         -> /sbin/mount_apfs <dev> <dir>
  *   UMOUNT <dir>              -> /sbin/umount <dir>
  *   EXEC <cmd...>             -> /bin/sh-free direct execv of absolute binary + args
@@ -353,6 +354,17 @@ static int is_zero_block(const uint8_t blk[512]) {
     return 1;
 }
 
+static int has_dotdot_component(const char *p) {
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        if ((p - start) == 2 && start[0] == '.' && start[1] == '.') return 1;
+    }
+    return 0;
+}
+
 static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
     mkdirs(root, 0755);
     send_str(cfd, "READY\n");
@@ -363,6 +375,10 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
     char pax_path[2048] = {0};
     char pax_link[2048] = {0};
     uint64_t pax_size = (uint64_t)-1;
+    uint32_t pax_flags = 0;
+    int has_pax_uid = 0, has_pax_gid = 0;
+    uid_t pax_uid = 0;
+    gid_t pax_gid = 0;
     uint64_t files_ok = 0;
     uint64_t bytes_done = 0;
     int zero_blocks = 0;
@@ -383,8 +399,8 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
         char type = (char)hdr[156];
         uint64_t size = (pax_size != (uint64_t)-1) ? pax_size : parse_octal(hdr + 124, 12);
         mode_t mode = (mode_t)parse_octal(hdr + 100, 8);
-        uid_t uid = (uid_t)parse_octal(hdr + 108, 8);
-        gid_t gid = (gid_t)parse_octal(hdr + 116, 8);
+        uid_t uid = has_pax_uid ? pax_uid : (uid_t)parse_octal(hdr + 108, 8);
+        gid_t gid = has_pax_gid ? pax_gid : (gid_t)parse_octal(hdr + 116, 8);
         uint64_t pad = (512 - (size % 512)) % 512;
 
         /* PAX extended header ('x') or GNU longname/longlink ('L'/'K') */
@@ -394,6 +410,7 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
             if (read_exact(cfd, ebuf, (size_t)size) != (ssize_t)size) { free(ebuf); return -1; }
             ebuf[size] = 0;
             if (pad && read_exact(cfd, iobuf, (size_t)pad) != (ssize_t)pad) { free(ebuf); return -1; }
+            bytes_done += size + pad;
 
             if (type == 'L') {
                 snprintf(pax_path, sizeof(pax_path), "%s", (char *)ebuf);
@@ -419,6 +436,25 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
                                 memcpy(pax_link, eq + 1, vlen); pax_link[vlen] = '\0';
                             } else if (klen == 4 && memcmp(sp + 1, "size", 4) == 0) {
                                 pax_size = strtoull(eq + 1, NULL, 10);
+                            } else if (klen == 3 && memcmp(sp + 1, "uid", 3) == 0) {
+                                pax_uid = (uid_t)strtoull(eq + 1, NULL, 10);
+                                has_pax_uid = 1;
+                            } else if (klen == 3 && memcmp(sp + 1, "gid", 3) == 0) {
+                                pax_gid = (gid_t)strtoull(eq + 1, NULL, 10);
+                                has_pax_gid = 1;
+                            } else if (klen == 13 && memcmp(sp + 1, "SCHILY.fflags", 13) == 0 && vlen > 0) {
+                                char fbuf[256];
+                                size_t fl = vlen < sizeof(fbuf) - 1 ? vlen : sizeof(fbuf) - 1;
+                                memcpy(fbuf, eq + 1, fl);
+                                fbuf[fl] = '\0';
+                                char *tok = fbuf;
+                                while (tok && *tok) {
+                                    char *comma = strchr(tok, ',');
+                                    if (comma) *comma = '\0';
+                                    if (strcmp(tok, "hidden") == 0) pax_flags |= UF_HIDDEN;
+                                    else if (strcmp(tok, "opaque") == 0) pax_flags |= UF_OPAQUE;
+                                    tok = comma ? comma + 1 : NULL;
+                                }
                             }
                         }
                     }
@@ -446,14 +482,18 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
             memset(linkname, 0, sizeof(linkname));
             memcpy(linkname, hdr + 157, 100);
         }
+        uint32_t entry_flags = pax_flags;
         pax_path[0] = '\0';
         pax_link[0] = '\0';
         pax_size = (uint64_t)-1;
+        pax_flags = 0;
+        has_pax_uid = 0;
+        has_pax_gid = 0;
 
-        /* Skip leading ./ or / and reject .. traversal */
+        /* Skip leading ./ or / and reject .. path-component traversal (allow ".." inside filenames) */
         const char *rp = rel;
         while (*rp == '/' || (rp[0] == '.' && rp[1] == '/')) rp += (*rp == '/') ? 1 : 2;
-        if (rp[0] == '\0' || strcmp(rp, ".") == 0 || strstr(rp, "..") != NULL) {
+        if (rp[0] == '\0' || strcmp(rp, ".") == 0 || has_dotdot_component(rp)) {
             uint64_t rem = size + pad;
             while (rem > 0) {
                 size_t chunk = rem > sizeof(iobuf) ? sizeof(iobuf) : (size_t)rem;
@@ -477,20 +517,25 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
         }
 
         if (type == '5') {
-            mkdirs(full, mode ? (mode & 07777) : 0755);
-            chmod(full, mode ? (mode & 07777) : 0755);
+            mode_t dmode = mode ? (mode & 07777) : 0755;
+            mkdirs(full, dmode);
             (void)lchown(full, uid, gid);
+            (void)chmod(full, dmode);
+            if (entry_flags) (void)lchflags(full, entry_flags);
         } else if (type == '2') {
             unlink(full);
             (void)symlink(linkname, full);
             (void)lchown(full, uid, gid);
+            if (entry_flags) (void)lchflags(full, entry_flags);
         } else if (type == '1') {
             const char *lp = linkname;
             while (*lp == '/' || (lp[0] == '.' && lp[1] == '/')) lp += (*lp == '/') ? 1 : 2;
-            char lfull[2560];
-            snprintf(lfull, sizeof(lfull), "%s/%s", root, lp);
-            unlink(full);
-            (void)link(lfull, full);
+            if (lp[0] != '\0' && !has_dotdot_component(lp)) {
+                char lfull[2560];
+                snprintf(lfull, sizeof(lfull), "%s/%s", root, lp);
+                unlink(full);
+                (void)link(lfull, full);
+            }
         } else if (type == '0' || type == '\0') {
             unlink(full);
             int fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -512,6 +557,7 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
             if (fd >= 0) {
                 (void)fchown(fd, uid, gid);
                 (void)fchmod(fd, mode & 07777);
+                if (entry_flags) (void)fchflags(fd, entry_flags);
                 close(fd);
             }
             if (pad && read_exact(cfd, iobuf, (size_t)pad) != (ssize_t)pad) return -1;
@@ -562,10 +608,178 @@ static void handle_client(int cfd) {
             }
             closedir(d);
             send_str(cfd, "END\n");
+        } else if (strcmp(line, "LSVOL") == 0) {
+            /* Enumerate AppleAPFSVolume entries natively via IOKit + CoreFoundation
+             * (zero /usr/sbin/ioreg / libncurses.5.4.dylib dependency in RestoreRamDisk). */
+            void *iok = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+            void *cf  = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+            if (!iok || !cf) {
+                send_str(cfd, "ERR dlopen(IOKit/CoreFoundation) failed\nEXIT 1\n");
+                continue;
+            }
+            typedef void *(*io_match_fn)(const char *);
+            typedef int (*io_get_svcs_fn)(uint32_t, void *, uint32_t *);
+            typedef uint32_t (*io_next_fn)(uint32_t);
+            typedef int (*io_rel_fn)(uint32_t);
+            typedef void *(*io_prop_fn)(uint32_t, void *, void *, uint32_t);
+            typedef void *(*cf_str_fn)(void *, const char *, uint32_t);
+            typedef uint8_t (*cf_cstr_fn)(void *, char *, long, uint32_t);
+            typedef uint8_t (*cf_num_fn)(void *, int, void *);
+            typedef uint8_t (*cf_bool_fn)(void *);
+            typedef unsigned long (*cf_type_fn)(void *);
+            typedef unsigned long (*cf_get_type_fn)(void);
+            typedef void (*cf_rel_fn)(void *);
+
+            io_match_fn fn_match = (io_match_fn)dlsym(iok, "IOServiceMatching");
+            io_get_svcs_fn fn_svcs = (io_get_svcs_fn)dlsym(iok, "IOServiceGetMatchingServices");
+            io_next_fn fn_next = (io_next_fn)dlsym(iok, "IOIteratorNext");
+            io_rel_fn fn_iorel = (io_rel_fn)dlsym(iok, "IOObjectRelease");
+            io_prop_fn fn_prop = (io_prop_fn)dlsym(iok, "IORegistryEntryCreateCFProperty");
+            cf_str_fn fn_cfstr = (cf_str_fn)dlsym(cf, "CFStringCreateWithCString");
+            cf_cstr_fn fn_cstr = (cf_cstr_fn)dlsym(cf, "CFStringGetCString");
+            cf_num_fn fn_num = (cf_num_fn)dlsym(cf, "CFNumberGetValue");
+            cf_bool_fn fn_bool = (cf_bool_fn)dlsym(cf, "CFBooleanGetValue");
+            cf_type_fn fn_tid = (cf_type_fn)dlsym(cf, "CFGetTypeID");
+            cf_get_type_fn fn_str_tid = (cf_get_type_fn)dlsym(cf, "CFStringGetTypeID");
+            cf_get_type_fn fn_num_tid = (cf_get_type_fn)dlsym(cf, "CFNumberGetTypeID");
+            cf_get_type_fn fn_bool_tid = (cf_get_type_fn)dlsym(cf, "CFBooleanGetTypeID");
+            cf_rel_fn fn_cfrel = (cf_rel_fn)dlsym(cf, "CFRelease");
+            if (!fn_match || !fn_svcs || !fn_next || !fn_iorel || !fn_prop ||
+                !fn_cfstr || !fn_cstr || !fn_num || !fn_bool || !fn_tid || !fn_cfrel) {
+                send_str(cfd, "ERR dlsym(IOKit/CF) failed\nEXIT 1\n");
+                continue;
+            }
+            uint32_t iter = 0;
+            void *matching = fn_match("AppleAPFSVolume");
+            if (!matching || fn_svcs(0, matching, &iter) != 0) {
+                send_str(cfd, "ERR IOServiceGetMatchingServices(AppleAPFSVolume) failed\nEXIT 1\n");
+                continue;
+            }
+            void *k_bsd  = fn_cfstr(NULL, "BSD Name", 0x08000100u);
+            void *k_full = fn_cfstr(NULL, "FullName", 0x08000100u);
+            void *k_name = fn_cfstr(NULL, "Name", 0x08000100u);
+            void *k_role = fn_cfstr(NULL, "RoleValue", 0x08000100u);
+            void *k_enc  = fn_cfstr(NULL, "Encrypted", 0x08000100u);
+            void *k_used = fn_cfstr(NULL, "CapacityInUse", 0x08000100u);
+            unsigned long tid_str  = fn_str_tid ? fn_str_tid() : 0;
+            unsigned long tid_num  = fn_num_tid ? fn_num_tid() : 0;
+            unsigned long tid_bool = fn_bool_tid ? fn_bool_tid() : 0;
+
+            uint32_t svc;
+            while ((svc = fn_next(iter)) != 0) {
+                char bsd[64] = {0};
+                char name[256] = {0};
+                int64_t role = -1;
+                int encrypted = 1;
+                int64_t used = 0;
+
+                void *p = fn_prop(svc, k_bsd, NULL, 0);
+                if (p) {
+                    if (fn_tid(p) == tid_str) fn_cstr(p, bsd, sizeof(bsd), 0x08000100u);
+                    fn_cfrel(p);
+                }
+                p = fn_prop(svc, k_full, NULL, 0);
+                if (!p) p = fn_prop(svc, k_name, NULL, 0);
+                if (p) {
+                    if (fn_tid(p) == tid_str) fn_cstr(p, name, sizeof(name), 0x08000100u);
+                    fn_cfrel(p);
+                }
+                p = fn_prop(svc, k_role, NULL, 0);
+                if (p) {
+                    if (fn_tid(p) == tid_num) fn_num(p, 4 /* kCFNumberSInt64Type */, &role);
+                    fn_cfrel(p);
+                }
+                p = fn_prop(svc, k_enc, NULL, 0);
+                if (p) {
+                    if (fn_tid(p) == tid_bool) encrypted = fn_bool(p) ? 1 : 0;
+                    else if (fn_tid(p) == tid_num) { int64_t ev = 1; fn_num(p, 4, &ev); encrypted = ev ? 1 : 0; }
+                    fn_cfrel(p);
+                }
+                p = fn_prop(svc, k_used, NULL, 0);
+                if (p) {
+                    if (fn_tid(p) == tid_num) fn_num(p, 4, &used);
+                    fn_cfrel(p);
+                }
+                fn_iorel(svc);
+
+                if (bsd[0]) {
+                    /* Sanitize newlines/tabs in volume name */
+                    for (char *q = name; *q; q++) {
+                        if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
+                    }
+                    char out[512];
+                    snprintf(out, sizeof(out), "VOL\t%s\t%lld\t%d\t%lld\t%s\n",
+                             bsd, (long long)role, encrypted, (long long)used, name);
+                    send_str(cfd, out);
+                }
+            }
+            fn_iorel(iter);
+            if (k_bsd) fn_cfrel(k_bsd);
+            if (k_full) fn_cfrel(k_full);
+            if (k_name) fn_cfrel(k_name);
+            if (k_role) fn_cfrel(k_role);
+            if (k_enc) fn_cfrel(k_enc);
+            if (k_used) fn_cfrel(k_used);
+            send_str(cfd, "EXIT 0\n");
         } else if (strncmp(line, "MKVOL ", 6) == 0) {
             char *vol = line + 6;
             char *argv[] = {"/sbin/newfs_apfs", "-A", "-i", "-v", vol, "/dev/disk1", NULL};
             run_cmd_capture(cfd, argv);
+        } else if (strncmp(line, "RMVOL ", 6) == 0) {
+            const char *dev = line + 6;
+            /* Hard safety guard: only allow deleting non-stock slices /dev/disk1s<N> (N >= 8)
+             * with APFS role == 0 (None). Stock iPadOS volumes occupy disk1s1..disk1s7 and carry
+             * non-zero APFS roles (System/Preboot/xART/Hardware/Update/Data/VM). */
+            unsigned slice = 0;
+            char extra = '\0';
+            if (sscanf(dev, "/dev/disk1s%u%c", &slice, &extra) != 1 || slice < 8) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "REFUSED: RMVOL only allows /dev/disk1s<N> with N >= 8 (got '%s')\nEXIT 1\n", dev);
+                send_str(cfd, msg);
+                continue;
+            }
+            void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LAZY);
+            if (!apfs) {
+                send_str(cfd, "ERR dlopen(APFS.framework) failed\nEXIT 1\n");
+                continue;
+            }
+            typedef int (*apfs_role_fn)(const char *, uint16_t *, void *);
+            typedef int (*apfs_del_fn)(const char *);
+            apfs_role_fn fn_role = (apfs_role_fn)dlsym(apfs, "APFSVolumeRole");
+            apfs_del_fn fn_del = (apfs_del_fn)dlsym(apfs, "APFSVolumeDelete");
+            if (!fn_del) {
+                send_str(cfd, "ERR dlsym(APFSVolumeDelete) failed\nEXIT 1\n");
+                continue;
+            }
+            if (fn_role) {
+                uint16_t role = 0xFFFF;
+                int rrc = fn_role(dev, &role, NULL);
+                if (rrc != 0) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg), "ERR APFSVolumeRole(%s) failed: %d\nEXIT 1\n", dev, rrc);
+                    send_str(cfd, msg);
+                    continue;
+                }
+                if (role != 0) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             "REFUSED: %s has non-zero APFS role 0x%x (stock iPadOS volume)\nEXIT 1\n",
+                             dev, (unsigned)role);
+                    send_str(cfd, msg);
+                    continue;
+                }
+            }
+            int drc = fn_del(dev);
+            if (drc != 0) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "ERR APFSVolumeDelete(%s) failed: %d\nEXIT 1\n", dev, drc);
+                send_str(cfd, msg);
+            } else {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "OK RMVOL %s\nEXIT 0\n", dev);
+                send_str(cfd, msg);
+            }
         } else if (strncmp(line, "MOUNT ", 6) == 0) {
             char *sp = strchr(line + 6, ' ');
             if (!sp) { send_str(cfd, "ERR usage: MOUNT <dev> <dir>\n"); continue; }
@@ -636,6 +850,13 @@ static void handle_client(int cfd) {
             *sp = '\0';
             const char *path = line + 4;
             uint64_t sz = strtoull(sp + 1, NULL, 10);
+            char parent_buf[2560];
+            snprintf(parent_buf, sizeof(parent_buf), "%s", path);
+            char *pslash = strrchr(parent_buf, '/');
+            if (pslash && pslash > parent_buf) {
+                *pslash = '\0';
+                mkdirs(parent_buf, 0755);
+            }
             char tmp_path[2560];
             snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
             int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);

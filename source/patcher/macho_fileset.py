@@ -1,7 +1,7 @@
 """MH_FILESET Mach-O kernelcache reader, verifier, cave allocator, and binary patcher.
 
-Targets Apple Silicon / A12Z (arm64e) Darwin 27.x MH_FILESET kernelcaches
-(e.g. iPadOS 27.3 24C65 kernelcache.release.ipad8b).
+Targets Apple Silicon (arm64e) Darwin 27.x MH_FILESET kernelcaches
+(e.g. iPadOS kernelcache.release.ipad8b).
 """
 
 from __future__ import annotations
@@ -284,7 +284,7 @@ class FilesetKernel:
             for sname, s in entry.segments.items():
                 if sname in forbidden_names:
                     forbidden_ranges.append((s.vmaddr, s.vmaddr + s.vmsize))
-        # Scan com.apple.kernel.__TEXT_EXEC first; if none fits (e.g. A13 24C65),
+        # Scan com.apple.kernel.__TEXT_EXEC first; if none fits (e.g. tight __TEXT_EXEC),
         # fall back to outer MH_FILESET __TEXT_EXEC inter-kext page-alignment padding.
         candidates = [kseg] + [s for s in self.segments if s.name == "__TEXT_EXEC"]
         need = ((size + align - 1) // align) * align
@@ -294,6 +294,7 @@ class FilesetKernel:
             lo_va = seg.vmaddr
             fo = seg.fileoff
             fs = seg.filesize
+            best: tuple[int, int] | None = None  # (gap_size, cand_va)
             i = 0
             while i + need + 2 * guard <= fs:
                 if self.buf[fo + i : fo + i + 4] == b"\x00\x00\x00\x00":
@@ -303,22 +304,34 @@ class FilesetKernel:
                     run_lo = ((lo_va + i + guard + align - 1) // align) * align
                     run_hi = lo_va + j - guard
                     if run_hi - run_lo >= need:
-                        cand = run_lo
-                        while cand + need <= run_hi:
-                            overlap = False
-                            for alo, ahi in (*self._allocated_caves, *forbidden_ranges):
-                                if not (cand + need <= alo or cand >= ahi):
-                                    cand = ((ahi + align - 1) // align) * align
-                                    overlap = True
-                                    break
-                            if not overlap:
-                                if near_va is None or abs(cand - near_va) <= max_distance:
-                                    self._allocated_caves.append((cand, cand + need))
-                                    return cand
-                                break
+                        # Partition [run_lo, run_hi) into free sub-gaps around allocated/forbidden ranges
+                        # and pick Best-Fit (smallest sub-gap >= need) to avoid fragmenting larger runs.
+                        blockers = sorted(
+                            (max(run_lo, alo), min(run_hi, ahi))
+                            for alo, ahi in (*self._allocated_caves, *forbidden_ranges)
+                            if not (ahi <= run_lo or alo >= run_hi)
+                        )
+                        cur = run_lo
+                        gaps: list[tuple[int, int]] = []
+                        for blo, bhi in blockers:
+                            if blo > cur:
+                                gaps.append((cur, blo))
+                            cur = max(cur, ((bhi + align - 1) // align) * align)
+                        if cur < run_hi:
+                            gaps.append((cur, run_hi))
+                        for glo, ghi in gaps:
+                            cand = ((glo + align - 1) // align) * align
+                            avail = ghi - cand
+                            if avail >= need and (near_va is None or abs(cand - near_va) <= max_distance):
+                                if best is None or avail < best[0]:
+                                    best = (avail, cand)
                     i = j
                 else:
                     i += 4
+            if best is not None:
+                cand = best[1]
+                self._allocated_caves.append((cand, cand + need))
+                return cand
         raise RuntimeError(f"No executable cave of size {size:#x} found in __TEXT_EXEC")
 
     def allocate_data_cave(self, size: int, align: int = 16) -> int:

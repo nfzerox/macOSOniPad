@@ -1,4 +1,4 @@
-"""Pattern-verified binary patches for iPadOS 27.3 (24C65, Darwin 27.3.0, T8027) kernelcache.
+"""Pattern-verified binary patches for iPadOS arm64e kernelcache.
 
 Every patch locates its target dynamically via string/code anchors and strictly asserts the
 expected ARM64 instruction before writing, so mismatched builds fail loudly instead of corrupting
@@ -186,7 +186,7 @@ def patch_amfi_research_mode(fk: FilesetKernel) -> None:
 
 
 def patch_amfi_dyld_policy(fk: FilesetKernel) -> None:
-    """Return full Darwin 27.3 dyld policy allow mask (0x3ff) from AMFI op 0x5a.
+    """Return full Darwin dyld policy allow mask (0x3ff) from AMFI op 0x5a.
 
     Allows DYLD_INSERT_LIBRARIES=/usr/lib/libmacos_compat.dylib, custom shared cache,
     fallback paths, and library interposing on Apple platform binaries (launchd, WindowServer).
@@ -229,7 +229,7 @@ def patch_amfi_dyld_policy(fk: FilesetKernel) -> None:
                 va + 4,
                 0xD2807FE8,  # mov x8, #0x3ff
                 expected_insn=w1,
-                note="Return full Darwin 27.3 AMFI_DYLD_OUTPUT allow mask (0x3ff) for DYLD_INSERT_LIBRARIES",
+                note="Return full Darwin AMFI_DYLD_OUTPUT allow mask (0x3ff) for DYLD_INSERT_LIBRARIES",
             )
             return
     raise LookupError(f"Could not locate flag store inside amfi_dyld_policy @ {dyld_pol_va:#x}")
@@ -487,7 +487,7 @@ def patch_ppl_allow_map_jit(fk: FilesetKernel) -> None:
         #     (`0x...408` target of `b.lo`) so `node` can remap slices of itself via mach_vm_remap.
         if (
             not patched_main_remap
-            and w0 == 0xB942450A  # ldr w10, [x8, #0x244]
+            and (w0 & 0xFFC003FF) == 0xB940010A  # ldr w10, [x8, #0x244] (newer XNU) / [x8, #0x234] (older XNU)
             and w1 == 0x7100215F  # cmp w10, #8
             and (fk.read_u32(va + 8) & 0xFF00001F) == 0x54000003  # b.lo multi_seg
             and (fk.read_u32(va + 0x14) & 0xFF00001F) == 0x54000001  # b.ne panic (start)
@@ -540,32 +540,35 @@ def patch_vm_map_macos_jit(fk: FilesetKernel) -> None:
                 out.append(va)
         return out
 
-    # 1. Preserve VM_PROT_EXECUTE on non-MAP_JIT RWX mappings (`and w28, w28, #0xfffffffb` -> NOP)
+    # 1. Preserve VM_PROT_EXECUTE on non-MAP_JIT RWX mappings (`and wR, wR, #0xfffffffb` -> NOP)
     rwx_hits = _scan([
         (0xFFFFFFFF, 0x528000C8),  # mov w8, #6
-        (0xFFFFFFFF, 0x6A3C011F),  # bics wzr, w8, w28
+        (0xFFE0FFFF, 0x6A20011F),  # bics wzr, w8, wR (w28 on newer XNU, w25 on older XNU)
         (0xFF00001F, 0x54000001),  # b.ne
-        (0xFFF8001F, 0xB7300015),  # tbnz x21, #0x26
+        (0xFFE0001F, 0xB7200015),  # tbnz x21, #0x24..0x27 (0x26 on newer XNU, 0x25 on older XNU)
     ])
     if len(rwx_hits) != 1:
         raise LookupError(f"Expected 1 vm_map_enter RWX strip site, got {len(rwx_hits)}")
+    prot_reg = (fk.read_u32(rwx_hits[0] + 4) >> 16) & 0x1F
+    want_and = 0x121D7800 | (prot_reg << 5) | prot_reg  # and wR, wR, #0xfffffffb
     patched_rwx = False
     for off in range(0x10, 0x60, 4):
         va = rwx_hits[0] + off
-        if fk.read_u32(va) == 0x121D7B9C:  # and w28, w28, #0xfffffffb
+        if fk.read_u32(va) == want_and:
             fk.patch_u32(
                 "vm.map_enter_preserve_rwx",
                 va,
                 NOP,
-                expected_insn=0x121D7B9C,
+                expected_insn=want_and,
                 note="Do not strip VM_PROT_EXECUTE from non-MAP_JIT RWX mappings (macOS parity)",
             )
             patched_rwx = True
             break
     if not patched_rwx:
-        raise LookupError(f"Could not find `and w28, w28, #~4` after {rwx_hits[0]:#x}")
+        raise LookupError(f"Could not find `and w{prot_reg}, w{prot_reg}, #~4` after {rwx_hits[0]:#x}")
 
-    # 2. Permit MAP_JIT with PROT_NONE / any prot (`tbnz w9, #0, skip` -> unconditional `b skip`)
+    # 2. Permit MAP_JIT with PROT_NONE / any prot (`tbnz w9, #0, skip` -> unconditional `b skip`,
+    #    or on older iPadOS `tbz x21, #0x25, skip; cmp wR, #7; b.eq skip` -> `b skip`)
     prot_hits = _scan([
         (0xFFFFFFFF, 0x52800E09),  # mov w9, #0x70
         (0xFFFFFFFF, 0x6A28013F),  # bics wzr, w9, w8
@@ -573,42 +576,84 @@ def patch_vm_map_macos_jit(fk: FilesetKernel) -> None:
         (0xFFFFFFFF, 0x1A9F1529),  # csinc w9, w9, wzr, ne
         (0xFFF8001F, 0x37000009),  # tbnz w9, #0, skip
     ])
-    if len(prot_hits) != 1:
-        raise LookupError(f"Expected 1 vm_map MAP_JIT prot==7 check, got {len(prot_hits)}")
-    tbnz_va = prot_hits[0] + 16
-    w_tbnz = fk.read_u32(tbnz_va)
-    disp = (w_tbnz >> 5) & 0x3FFF
-    if disp & (1 << 13):
-        disp -= 1 << 14
-    skip_va = tbnz_va + (disp << 2)
-    fk.patch_u32(
-        "vm.map_jit_allow_any_prot",
-        tbnz_va,
-        fk.encode_b(tbnz_va, skip_va),
-        expected_insn=w_tbnz,
-        note="Allow MAP_JIT with PROT_NONE/partial prot (fixes V8 CodeRange EACCES in Electron/Node/Rosetta)",
-    )
+    if len(prot_hits) == 1:
+        tbnz_va = prot_hits[0] + 16
+        w_tbnz = fk.read_u32(tbnz_va)
+        disp = (w_tbnz >> 5) & 0x3FFF
+        if disp & (1 << 13):
+            disp -= 1 << 14
+        skip_va = tbnz_va + (disp << 2)
+        fk.patch_u32(
+            "vm.map_jit_allow_any_prot",
+            tbnz_va,
+            fk.encode_b(tbnz_va, skip_va),
+            expected_insn=w_tbnz,
+            note="Allow MAP_JIT with PROT_NONE/partial prot (fixes V8 CodeRange EACCES in Electron/Node/Rosetta)",
+        )
+    else:
+        # older iPadOS (A12): inline check inside vm_map_enter right after rwx_hits[0]
+        prot26_hits = []
+        want_cmp7 = 0x71001C1F | (prot_reg << 5)  # cmp wR, #7
+        for off in range(0x40, 0x200, 4):
+            va = rwx_hits[0] + off
+            w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+            if (w0 & 0xFFF8001F) == 0xB6280015 and w1 == want_cmp7 and (w2 & 0xFF00001F) == 0x54000000:
+                prot26_hits.append(va)
+        if len(prot26_hits) != 1:
+            raise LookupError(f"Expected 1 vm_map MAP_JIT prot==7 check, got {len(prot_hits)} (older XNU: {len(prot26_hits)})")
+        beq_va = prot26_hits[0] + 8
+        w_beq = fk.read_u32(beq_va)
+        disp19 = (w_beq >> 5) & 0x7FFFF
+        if disp19 & (1 << 18):
+            disp19 -= 1 << 19
+        skip_va = beq_va + (disp19 << 2)
+        fk.patch_u32(
+            "vm.map_jit_allow_any_prot",
+            beq_va,
+            fk.encode_b(beq_va, skip_va),
+            expected_insn=w_beq,
+            note="Allow MAP_JIT with PROT_NONE/partial prot on older XNU (fixes V8 CodeRange EACCES)",
+        )
 
-    # 3. Never permanently latch map->jit_entry_exists (`orr w9, w9, #0x40` -> NOP)
+    # 3. Never permanently latch map->jit_entry_exists (`orr w9, w9, #0x40` -> NOP,
+    #    or on older iPadOS `orr w8, w9, #0x100; str w8, [x22, #0xe8]` -> NOP store)
     latch_hits = _scan([
         (0xFFFFFFFF, 0xB940F809),  # ldr w9, [x0, #0xf8]
         (0xFFFFFFFF, 0x321A0129),  # orr w9, w9, #0x40
         (0xFFFFFFFF, 0xB900F809),  # str w9, [x0, #0xf8]
     ])
-    if len(latch_hits) != 1:
-        raise LookupError(f"Expected 1 map->jit_entry_exists latch site, got {len(latch_hits)}")
-    fk.patch_u32(
-        "vm.map_jit_allow_multiple",
-        latch_hits[0] + 4,
-        NOP,
-        expected_insn=0x321A0129,
-        note="Allow multiple MAP_JIT regions per process like macOS (do not latch map->jit_entry_exists)",
-    )
+    if len(latch_hits) == 1:
+        fk.patch_u32(
+            "vm.map_jit_allow_multiple",
+            latch_hits[0] + 4,
+            NOP,
+            expected_insn=0x321A0129,
+            note="Allow multiple MAP_JIT regions per process like macOS (do not latch map->jit_entry_exists)",
+        )
+    else:
+        latch26_hits = _scan([
+            (0xFFF8001F, 0xB6280015),  # tbz x21, #0x25, skip
+            (0xFFFFFFFF, 0xB940EAC9),  # ldr w9, [x22, #0xe8]
+            (0xFFF8001F, 0x37400009),  # tbnz w9, #8, skip
+            (0xFFFFFFFF, 0x320A0108),  # orr w8, w8, #0x400000
+            (0xFFFFFFFF, 0xB9003B88),  # str w8, [x28, #0x38]
+            (0xFFFFFFFF, 0x32180128),  # orr w8, w9, #0x100
+            (0xFFFFFFFF, 0xB900EAC8),  # str w8, [x22, #0xe8]
+        ])
+        if len(latch26_hits) != 1:
+            raise LookupError(f"Expected 1 map->jit_entry_exists latch site, got {len(latch_hits)} (older XNU: {len(latch26_hits)})")
+        fk.patch_u32(
+            "vm.map_jit_allow_multiple",
+            latch26_hits[0] + 24,
+            NOP,
+            expected_insn=0xB900EAC8,
+            note="Allow multiple MAP_JIT regions per process on older XNU (do not latch map->jit_entry_exists)",
+        )
 
     # 4. Preserve VM_PROT_EXECUTE in vm_map_protect callback (`and w20, w20, #0xfffffffb` -> NOP)
     #    Symmetric twin of #1 for mprotect(RWX) on non-MAP_JIT mappings under cs_enforcement_disable=1.
     prot_rwx_hits = _scan([
-        (0xFFFFFFFF, 0x120E0108),  # and w8, w8, #0x40000 (used_for_jit)
+        (0xFFFBFFFF, 0x120A0108),  # and w8, w8, #0x40000 (newer XNU) or #0x400000 (older XNU) (used_for_jit)
         (0xFFFFFFFF, 0x528000C9),  # mov w9, #6 (W|X)
         (0xFFFFFFFF, 0x0A340129),  # bic w9, w9, w20
         (0xFFFFFFFF, 0x7100013F),  # cmp w9, #0
@@ -733,7 +778,7 @@ def patch_ipc_control_port_options_macos(fk: FilesetKernel) -> None:
 
     iPadOS sets bit 5 (0x20, IPC_CONTROL_PORT_OPTIONS_PINNED_HARD) in ipc_control_port_options,
     causing EXC_GUARD / GUARD_TYPE_MACH_PORT (ILLEGAL_MOVE) SIGKILL on 3rd-party macOS apps
-    such as Firefox and Google Chrome Helper. macOS 27.3 ships with 0x0e (soft/non-fatal).
+    such as Firefox and Google Chrome Helper. macOS ships with 0x0e (soft/non-fatal).
     """
     seg = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
     hits: list[int] = []
@@ -834,7 +879,7 @@ def patch_amfi_launch_constraints(fk: FilesetKernel) -> None:
     xrefs = fk.find_adrp_add_xrefs(sva, amfi)
     if len(xrefs) != 1:
         raise LookupError(f"Expected 1 xref to ProcessAccessor string, got {len(xrefs)}")
-    # Walk back up to 0x400 to function prologue (`bti c; pacibsp; sub sp` on 24C65,
+    # Walk back up to 0x400 to function prologue (`bti c; pacibsp; sub sp` on newer XNU,
     # or `pacibsp; sub sp` without BTI on 23H131)
     for off in range(4, 0x400, 4):
         va = xrefs[0] - off
@@ -972,43 +1017,320 @@ def patch_amfi_vnode_check_signature(fk: FilesetKernel) -> None:
                             break
                 if not fatal_patched:
                     raise LookupError(f"Could not find mac_vnode_check_signature fatal cbz before {pxref:#x}")
-                # Accept pre-macOS-12 Developer ID apps carrying XML entitlements without a
-                # DER slot (e.g. Geekbench 5): redirect `cbz x8, err_no_der` right after
-                # `b empty_ent` (which calls `OSEntitlements::withIdentity(csblob_get_identity)`)
-                # so AMFI attaches a valid empty OSEntitlements instead of NULL.
-                xsva = fk.find_cstring(b"binary has XML entitlements but no DER slot is present.\x00", amfi)
-                xxrefs = fk.find_adrp_add_xrefs(xsva, amfi)
-                if len(xxrefs) != 1:
-                    raise LookupError(f"Expected 1 xref to XML-only entitlement error string, got {len(xxrefs)}")
-                xerr = xxrefs[0]
-                xml_patched = False
-                for xoff in range(0x10, 0x80, 4):
-                    xva = xerr - xoff
-                    xw0 = fk.read_u32(xva)
-                    xw_prev = fk.read_u32(xva - 4)
-                    if (xw0 & 0xFF00001F) == 0xB4000008 and (xw_prev & 0xFC000000) == 0x14000000:
-                        xi = (xw0 >> 5) & 0x7FFFF
-                        if xi & (1 << 18):
-                            xi -= 1 << 19
-                        xt = xva + xi * 4
-                        pi = xw_prev & 0x03FFFFFF
-                        if pi & (1 << 25):
-                            pi -= 1 << 26
-                        empty_va = (xva - 4) + pi * 4
-                        if xerr - 0x10 <= xt <= xerr and empty_va < xva:
-                            fk.patch_u32(
-                                "amfi.xml_only_entitlements_empty",
-                                xva,
-                                (xw0 & 0xFF00001F) | ((((empty_va - xva) // 4) & 0x7FFFF) << 5),
-                                expected_insn=xw0,
-                                note=f"Treat XML-only DER-less entitlements as empty OSEntitlements ({xva:#x} -> {empty_va:#x})",
-                            )
-                            xml_patched = True
-                            break
-                if not xml_patched:
-                    raise LookupError(f"Could not find XML-only entitlement cbz before {xerr:#x}")
                 return
     raise LookupError(f"Could not find vnode_check_signature accept branch after {start:#x}")
+
+
+def _find_kalloc_kfree_data(fk: FilesetKernel) -> tuple[int, int]:
+    """Locate XNU's `_kalloc_data` and `_kfree_data` dynamically via KHEAP_DATA_BUFFERS."""
+    k_exec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    ka_hits: list[tuple[int, int]] = []
+    for off in range(0, k_exec.filesize - 24, 4):
+        va = k_exec.vmaddr + off
+        if (
+            fk.read_u32(va) == 0xAA0003E8          # mov x8, x0
+            and fk.read_u32(va + 4) == 0x52820002  # mov w2, #0x1000
+            and fk.read_u32(va + 8) == 0x72A003A2  # movk w2, #0x1d, lsl #16
+            and fk.read_u32(va + 12) == 0x33000822 # bfxil w2, w1, #0, #3
+        ):
+            w_adrp = fk.read_u32(va + 16)
+            w_add = fk.read_u32(va + 20)
+            if (w_adrp & 0x9F00001F) == 0x90000000 and (w_add & 0xFFC003FF) == 0x91000000:
+                imm = (((w_adrp >> 5) & 0x7FFFF) << 2) | ((w_adrp >> 29) & 3)
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                heap_va = ((va + 16) & ~0xFFF) + (imm << 12) + ((w_add >> 10) & 0xFFF)
+                ka_hits.append((va, heap_va))
+    if len(ka_hits) != 1:
+        raise LookupError(f"Expected 1 kalloc_data anchor, got {len(ka_hits)}")
+    kalloc_data_va, kheap_data_va = ka_hits[0]
+    kf_hits: list[int] = []
+    for off in range(0, k_exec.filesize - 20, 4):
+        va = k_exec.vmaddr + off
+        if fk.read_u32(va) == 0xAA0103E2 and fk.read_u32(va + 4) == 0xAA0003E1:
+            w_adrp = fk.read_u32(va + 8)
+            w_add = fk.read_u32(va + 12)
+            if (w_adrp & 0x9F00001F) == 0x90000000 and (w_add & 0xFFC003FF) == 0x91000000:
+                imm = (((w_adrp >> 5) & 0x7FFFF) << 2) | ((w_adrp >> 29) & 3)
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                if ((va + 8) & ~0xFFF) + (imm << 12) + ((w_add >> 10) & 0xFFF) == kheap_data_va:
+                    kf_hits.append(va)
+    if len(kf_hits) != 1:
+        raise LookupError(f"Expected 1 kfree_data anchor for {kheap_data_va:#x}, got {len(kf_hits)}")
+    return kalloc_data_va, kf_hits[0]
+
+
+def patch_amfi_xml_entitlements_cave(fk: FilesetKernel, cave_dir: Path) -> None:
+    """Parse actual XML-only entitlements into CoreEntitlements DER in AMFI (1:1 macOS parity).
+
+    Legacy macOS apps (pre-DER Developer ID binaries) embed CSSLOT_ENTITLEMENTS (XML)
+    without CSSLOT_DER_ENTITLEMENTS (DER). Instead of failing or discarding their
+    entitlements, this replaces AMFI's dead XML-only error block with a call to
+    `xml_ent_cave.c::cave_xml_ent_to_ent()`, which compiles the XML plist into a
+    canonical CoreEntitlements DER CS_GenericBlob (0xfade7172), constructs a real
+    `OSEntitlements` object via `OSEntitlements::withEntitlements`, and attaches the
+    transmuted blob to `ro+0xe0` via `zalloc_ro_mut` so `invalidateEntitlements()`
+    frees it via `kfree_data`. Falls back cleanly to empty OSEntitlements on error.
+    """
+    amfi = "com.apple.driver.AppleMobileFileIntegrity"
+    amfi_te = fk.entries[amfi].segments["__TEXT_EXEC"]
+
+    xsva = fk.find_cstring(b"binary has XML entitlements but no DER slot is present.\x00", amfi)
+    xxrefs = fk.find_adrp_add_xrefs(xsva, amfi)
+    if len(xxrefs) != 1:
+        raise LookupError(f"Expected 1 xref to XML-only entitlement error string, got {len(xxrefs)}")
+    xerr = xxrefs[0]
+
+    fail_va = None
+    empty_va = None
+    for xoff in range(0x10, 0x80, 4):
+        xva = xerr - xoff
+        xw0 = fk.read_u32(xva)
+        xw_prev = fk.read_u32(xva - 4)
+        if (xw0 & 0xFF00001F) == 0xB4000008 and (xw_prev & 0xFC000000) == 0x14000000:
+            xt = _decode_cond_b_target(xva, xw0)
+            pi = xw_prev & 0x03FFFFFF
+            if pi & (1 << 25):
+                pi -= 1 << 26
+            eva = (xva - 4) + pi * 4
+            if xerr - 0x10 <= xt <= xerr and eva < xva:
+                fail_va = xt
+                empty_va = eva
+                break
+    if fail_va is None or empty_va is None:
+        raise LookupError(f"Could not find XML-only entitlement cbz before {xerr:#x}")
+
+    # Dynamically verify stack frame offsets of xml_ptr and xml_len from the first
+    # `add x1, sp, #off_ptr; add x2, sp, #off_len; mov x0, x20; bl csblob_get_entitlements`
+    # call before empty_va (followed by csblob_get_der_entitlements).
+    slot_calls: list[tuple[int, int]] = []
+    for va in range(empty_va - 0xB0, empty_va - 0x10, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        w2 = fk.read_u32(va + 8)
+        w3 = fk.read_u32(va + 12)
+        if (
+            (w0 & 0xFF8003FF) == 0x910003E1
+            and (w1 & 0xFF8003FF) == 0x910003E2
+            and w2 == 0xAA1403E0
+            and (w3 & 0xFC000000) == 0x94000000
+        ):
+            slot_calls.append(((w0 >> 10) & 0xFFF, (w1 >> 10) & 0xFFF))
+    if len(slot_calls) != 2 or slot_calls[0][0] != slot_calls[0][1] + 8 or (slot_calls[0][1] % 8) != 0:
+        raise LookupError(f"Unexpected xml/der slot stack offsets before {empty_va:#x}: {slot_calls}")
+    sp_len_off = slot_calls[0][1]
+
+    # Locate OSEntitlements::withEntitlements call & continuation (`mov x23, x0`)
+    with_ent_va = None
+    cont_va = None
+    for off in range(0x14, 0x70, 4):
+        va = fail_va + off
+        w = fk.read_u32(va)
+        if (
+            (w & 0xFC000000) == 0x94000000
+            and (fk.read_u32(va + 4) & 0xFF00001F) == 0xB4000000
+            and fk.read_u32(va + 8) == 0xAA0003F7
+        ):
+            with_ent_va = _extract_bl_target(w, va)
+            cont_va = va + 8
+            break
+    if with_ent_va is None or cont_va is None:
+        raise LookupError(f"Could not locate OSEntitlements::withEntitlements after {fail_va:#x}")
+
+    # Locate zalloc_ro_mut stub & AMFI read-only zone ID via OSEntitlements::invalidateEntitlements
+    ro_hits: list[tuple[int, int]] = []
+    for off in range(0, amfi_te.filesize - 0x40, 4):
+        va = amfi_te.vmaddr + off
+        if (
+            fk.read_u32(va) == 0x52801C02      # mov w2, #0xe0
+            and fk.read_u32(va + 4) == 0x52800104  # mov w4, #8
+            and (fk.read_u32(va + 8) & 0xFC000000) == 0x94000000
+        ):
+            zmut_stub = _extract_bl_target(fk.read_u32(va + 8), va + 8)
+            zone_id_va = None
+            for back in range(4, 0x40, 4):
+                wb = fk.read_u32(va - back)
+                wb1 = fk.read_u32(va - back + 4)
+                if (wb & 0x9F000000) == 0x90000000 and (wb1 & 0xFFC0001F) == 0x79400000:
+                    if (wb & 31) == ((wb1 >> 5) & 31):
+                        imm = (((wb >> 5) & 0x7FFFF) << 2) | ((wb >> 29) & 3)
+                        if imm & (1 << 20):
+                            imm -= 1 << 21
+                        zone_id_va = ((va - back) & ~0xFFF) + (imm << 12) + (((wb1 >> 10) & 0xFFF) << 1)
+                        break
+            if zone_id_va is not None:
+                ro_hits.append((zmut_stub, zone_id_va))
+    if len(ro_hits) != 1:
+        raise LookupError(f"Expected 1 OSEntitlements ro+0xe0 zalloc_ro_mut site, found {len(ro_hits)}")
+    zmut_stub_va, zone_id_va = ro_hits[0]
+
+    kalloc_data_va, kfree_data_va = _find_kalloc_kfree_data(fk)
+
+    xml_src = cave_dir / "xml_ent_cave.c"
+    xml_budget = 0x1C00
+    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    if bb is not None and "__TEXT_EXEC" in bb.segments:
+        # Place at +0x5000 of zero-rdep AppleConvergedIPCBBControl (after +0x4000 arm64_emu_ext)
+        # and register in _allocated_caves so kextport skips these pages cleanly.
+        xml_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x5000 + 15) & ~15
+        fk._allocated_caves.append((xml_va, xml_va + xml_budget))
+        xml_expected: bytes | None = None
+    else:
+        xml_va = fk.allocate_exec_cave(xml_budget, align=16, near_va=fail_va)
+        xml_expected = b"\x00" * xml_budget
+    xml_code, xml_syms, xml_bss = compile_cave(
+        xml_src,
+        code_va=xml_va,
+        data_va=0,
+        externals={
+            "k_kalloc_data": kalloc_data_va,
+            "k_kfree_data": kfree_data_va,
+            "amfi_with_entitlements": with_ent_va,
+            "k_zalloc_ro_mut": zmut_stub_va,
+            "amfi_ro_zone_id": zone_id_va,
+        },
+        extra_cflags=["-fno-builtin"],
+    )
+    if len(xml_code) > xml_budget or xml_bss != 0:
+        raise RuntimeError(f"xml_ent_cave exceeded budget: code={len(xml_code):#x}, bss={xml_bss:#x}")
+    fk.patch_bytes(
+        "cave.amfi_xml_ent_code",
+        xml_va,
+        xml_code,
+        expected=xml_expected[: len(xml_code)] if xml_expected is not None else None,
+        note=f"Compiled {xml_src.name} ({len(xml_code)} B code -> XML plist to CoreEntitlements DER)",
+    )
+
+    ldp_insn = 0xA94003E1 | (((sp_len_off // 8) & 0x7F) << 15)  # ldp x1, x0, [sp, #sp_len_off]
+    cbz_empty = 0xB4000000 | ((((empty_va - (fail_va + 8)) // 4) & 0x7FFFF) << 5)
+    fk.patch_u32(
+        "amfi.xml_ent_hook_0",
+        fail_va,
+        ldp_insn,
+        expected_insn=fk.read_u32(fail_va),
+        note=f"Load (xml_blob, xml_len) from [sp, #{sp_len_off:#x}]",
+    )
+    fk.patch_u32(
+        "amfi.xml_ent_hook_1",
+        fail_va + 4,
+        fk.encode_b(fail_va + 4, xml_syms["cave_xml_ent_to_ent"], link=True),
+        expected_insn=fk.read_u32(fail_va + 4),
+        note=f"Transmute XML-only entitlements to CoreEntitlements DER -> {xml_syms['cave_xml_ent_to_ent']:#x}",
+    )
+    fk.patch_u32(
+        "amfi.xml_ent_hook_2",
+        fail_va + 8,
+        cbz_empty,
+        expected_insn=fk.read_u32(fail_va + 8),
+        note=f"Fallback to empty OSEntitlements on malformed XML -> {empty_va:#x}",
+    )
+    fk.patch_u32(
+        "amfi.xml_ent_hook_3",
+        fail_va + 12,
+        fk.encode_b(fail_va + 12, cont_va),
+        expected_insn=fk.read_u32(fail_va + 12),
+        note=f"Continue AMFI identity attachment & store with parsed OSEntitlements -> {cont_va:#x}",
+    )
+
+    # Also allow OSEntitlements::adjustWithMonitor(monitor_ctx) to keep AMFI's
+    # transmuted XML->DER OSEntitlements when pmap_cs had no on-disk DER slot
+    # (monitor_ctx == NULL, ro->ctx != NULL) instead of panicking on
+    # "AMFI: inconsistency between instance and monitor context: 1 | 0".
+    inc_va = fk.find_cstring(b"inconsistency between instance and monitor context", amfi)
+    inc_xrefs = fk.find_adrp_add_xrefs(inc_va, amfi)
+    if len(inc_xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to adjustWithMonitor inconsistency panic, got {len(inc_xrefs)}")
+    inc_xr = inc_xrefs[0]
+    adj_va = None
+    ret_va = None
+    panic_va = None
+    for off in range(0x80, 0x140, 4):
+        va = inc_xr - off
+        # cmp x20, #0; cset w8, ne; cmp x21, #0; cset w9, ne; cmp w8, w9; b.ne panic_va
+        if (
+            fk.read_u32(va) == 0xF100029F
+            and fk.read_u32(va + 4) == 0x1A9F07E8
+            and fk.read_u32(va + 8) == 0xF10002BF
+            and fk.read_u32(va + 12) == 0x1A9F07E9
+            and fk.read_u32(va + 16) == 0x6B09011F
+            and (fk.read_u32(va + 20) & 0xFF00001F) == 0x54000001
+        ):
+            w_cbz_ret = fk.read_u32(va + 28)  # ldr x8, [x19, #0xd0]; cbz x8, ret_va
+            if (w_cbz_ret & 0xFF00001F) == 0xB4000008:
+                adj_va = va
+                panic_va = _decode_cond_b_target(va + 20, fk.read_u32(va + 20))
+                ret_va = _decode_cond_b_target(va + 28, w_cbz_ret)
+                break
+    if adj_va is None or ret_va is None or panic_va is None:
+        raise LookupError(f"Could not locate adjustWithMonitor ctx check before {inc_xr:#x}")
+    fk.patch_u32(
+        "amfi.adjust_monitor_allow_transmuted_0",
+        adj_va,
+        0xB4000014 | ((((ret_va - adj_va) // 4) & 0x7FFFF) << 5),  # cbz x20, ret_va
+        expected_insn=0xF100029F,
+        note=f"Keep transmuted XML->DER OSEntitlements when monitor_ctx is NULL ({adj_va:#x} -> {ret_va:#x})",
+    )
+    fk.patch_u32(
+        "amfi.adjust_monitor_allow_transmuted_1",
+        adj_va + 4,
+        0xB4000015 | ((((panic_va - (adj_va + 4)) // 4) & 0x7FFFF) << 5),  # cbz x21, panic_va
+        expected_insn=0x1A9F07E8,
+        note=f"Still panic if monitor_ctx != NULL while ro->ctx == NULL ({adj_va + 4:#x} -> {panic_va:#x})",
+    )
+    fk.patch_u32(
+        "amfi.adjust_monitor_allow_transmuted_2",
+        adj_va + 8,
+        fk.encode_b(adj_va + 8, adj_va + 32),  # b adopt_monitor_ctx
+        expected_insn=0xF10002BF,
+        note=f"Adopt monitor_ctx normally when both non-NULL ({adj_va + 8:#x} -> {adj_va + 32:#x})",
+    )
+
+
+def patch_pmap_cs_allow_xml_only_entitlements(fk: FilesetKernel) -> None:
+    """Allow legacy macOS binaries with XML entitlements (slot 5) and no DER slot (slot 7).
+
+    In `pmap_cs_cd_extract_entitlements`, when `CSSLOT_DER_ENTITLEMENTS` (slot 7,
+    magic `0xfade7172`) is absent (`x0 == NULL`) while `CSSLOT_ENTITLEMENTS` (slot 5,
+    magic `0xfade7171`) is present (`x22 != NULL`), iPadOS `pmap_cs` checks
+    `require_der_entitlements` and returns `0` (`SIGKILL` before AMFI or userland
+    runs), rejecting pre-DER macOS Developer ID binaries such as stock Geekbench 5
+    even when `amfi.xml_only_entitlements_empty` accepts them.
+
+    Redirecting the `cbz xXML, ret_ok` on the `der == NULL` path to `b ret_ok`
+    matches desktop macOS acceptance of legacy XML-only binaries while keeping
+    full DER validation intact whenever a DER slot is present.
+    """
+    te = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    hits: dict[tuple[int, int], int] = {}
+    for off in range(0, te.filesize - 0xC0, 4):
+        va = te.vmaddr + off
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        # mov wR, #0x7171; movk wR, #0xfade, lsl #16 (CSMAGIC_EMBEDDED_ENTITLEMENTS)
+        if (w0 & 0xFFFFFFE0) == 0x528E2E20 and (w1 & 0xFFFFFFE0) == 0x72BF5BC0 and (w0 & 31) == (w1 & 31):
+            for d in range(8, 0x50, 4):
+                if fk.read_u32(va + d) == 0x528000E2 and (fk.read_u32(va + d + 4) & 0xFC000000) == 0x94000000:
+                    cbz_va = va + d + 8
+                    w_cbz = fk.read_u32(cbz_va)
+                    if (w_cbz & 0xFF00001F) == 0xB4000000:  # cbz x0, no_der_va
+                        no_der_va = _decode_cond_b_target(cbz_va, w_cbz)
+                        w_nd0 = fk.read_u32(no_der_va)
+                        if (w_nd0 & 0xFF000000) == 0xB4000000:  # cbz xXML, ok_va
+                            ok_va = _decode_cond_b_target(no_der_va, w_nd0)
+                            if fk.read_u32(ok_va) == 0x52800020:  # mov w0, #1
+                                hits[(no_der_va, ok_va)] = w_nd0
+                                break
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 pmap_cs XML-only entitlement check, found {len(hits)}")
+    (no_der_va, ok_va), orig_insn = next(iter(hits.items()))
+    fk.patch_u32(
+        "pmap_cs.allow_xml_only_entitlements",
+        no_der_va,
+        fk.encode_b(no_der_va, ok_va),
+        expected_insn=orig_insn,
+        note=f"Accept legacy XML-only binaries without DER entitlement slot in pmap_cs ({no_der_va:#x} -> {ok_va:#x})",
+    )
 
 
 def patch_apfs_ssv_livefs(fk: FilesetKernel) -> None:
@@ -1231,6 +1553,16 @@ def patch_bsd_arm64e_preview_abi(fk: FilesetKernel) -> None:
             if imm19 & (1 << 18):
                 imm19 -= 1 << 19
             hits.append((va, w1, va + imm19 * 4))
+    if not hits:
+        # older iPadOS (A12) predates the iOS 27 EBADARCH PTRAUTH_VERSION gate in
+        # exec_mach_imgact and already accepts preview ABI in _ml_grade_binary
+        # (`tst w2, #0xf000000; mov w8, #0xb; cinc w8, w8, eq`).
+        has_grade_preview = any(
+            struct.unpack_from("<III", fk.buf, o) == (0x72080C5F, 0x52800168, 0x1A881508)
+            for o in range(k_exec.fileoff, k_exec.fileoff + k_exec.filesize - 12, 4)
+        )
+        if has_grade_preview:
+            return
     if len(hits) != 1:
         raise LookupError(f"Expected 1 arm64e PTRAUTH_VERSION EBADARCH gate, got {len(hits)}")
     va, w_beq, target = hits[0]
@@ -1323,8 +1655,8 @@ def patch_sandbox_disable_ios_platform(fk: FilesetKernel) -> None:
     # while all other ops return 0 (SB_RESULT_ALLOW).
 
     # Also skip evaluating per-process compiled macOS sandbox profiles in sb_evaluate().
-    # macOS 27.3 libsandbox.1.dylib compiles profiles using macOS operation indices that
-    # do not match iPadOS 24C69 Sandbox.kext, causing launchd to deny mach-lookup with
+    # macOS libsandbox.1.dylib compiles profiles using macOS operation indices that
+    # do not match iPadOS Sandbox.kext, causing launchd to deny mach-lookup with
     # error 159 (Sandbox restriction) for processes launched via xpcproxy.
     per_proc_patched = False
     for va in range(site + 4, site + 0x80, 4):
@@ -1469,11 +1801,11 @@ def patch_sandbox_execve_allow(fk: FilesetKernel) -> None:
     )
 
 
-def patch_vm_global_extended_va(fk: FilesetKernel) -> None:
-    """Grant extended-virtual-addressing (43-bit / 8 TiB jumbo VA) to all processes.
+def patch_vm_global_extended_va(fk: FilesetKernel, va47: bool = False) -> None:
+    """Grant extended-virtual-addressing (jumbo VA) to all processes.
 
-    macOS 27.3 libsystem_malloc (xzone_malloc) maps range groups at 0x71_8000_0000..0x80_0000_0000
-    (454..512 GiB). ipad8b 24C65 already runs hardware TCR_EL1.T0SZ=21 (43-bit = 8 TiB) and 128-entry
+    macOS libsystem_malloc (xzone_malloc) maps range groups at 0x71_8000_0000..0x80_0000_0000
+    (454..512 GiB). ipad8b already runs hardware TCR_EL1.T0SZ=21 (43-bit = 8 TiB) and 128-entry
     L1 pmap tables, gated solely by the extended-virtual-addressing entitlement check in exec_mach_imgact.
     """
     sva = fk.find_cstring(
@@ -1513,17 +1845,1885 @@ def patch_vm_global_extended_va(fk: FilesetKernel) -> None:
             set_limit_va = (va + 8) + (imm26 << 2)
             break
     if set_limit_va is not None:
+        # When 47-bit user VA (T0SZ=17, 16 KiB L1) is active, raise the native ARM64 extended-VA
+        # ceiling and its 8 TiB clamps to 112 TiB (0x7000_0000_0000, matching Apple Silicon macOS
+        # MACH_VM_MAX_ADDRESS) so libsystem_malloc's Nano Zone V2 at 0x6000_0000_0000 reserves
+        # cleanly (fixes `malloc: nano zone abandoned due to inability to reserve vm space` in
+        # Homebrew portable-ruby and older macOS SDK binaries). On 43-bit / 39-bit boards, keep
+        # the 2 TiB ceiling so JSC 128 GiB Gigacage still fits above the 385 GiB guard.
         for va in range(set_limit_va + 0x100, set_limit_va + 0x1A0, 4):
             w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
             if w0 == 0xB26217EA and w1 == 0xEB0A011F and w2 == 0xD2C0100B:
-                fk.patch_u32(
-                    "vm.extended_va_2tb",
-                    va + 8,
-                    0xD2C0400B,  # mov x11, #0x20000000000 (2 TiB)
-                    expected_insn=0xD2C0100B,
-                    note="Raise extended-VA ceiling 512 GiB -> 2 TiB so JSC 128 GiB Gigacage mmap fits above guard",
-                )
+                if va47:
+                    fk.patch_u32(
+                        "vm.extended_va_47bit",
+                        va + 8,
+                        0xD2CE000B,  # mov x11, #0x700000000000 (112 TiB = MACH_VM_MAX_ADDRESS)
+                        expected_insn=0xD2C0100B,
+                        note="Raise extended-VA ceiling 512 GiB -> 112 TiB (0x7000_0000_0000) for macOS Nano Zone V2 (0x6000_0000_0000)",
+                    )
+                    clamps = 0
+                    for cva in range(va - 0x80, va + 0x80, 4):
+                        cw = fk.read_u32(cva)
+                        if cw == 0xD2C1000A:  # movz x10, #0x800, lsl #32
+                            fk.patch_u32(
+                                f"vm.extended_va_47bit_clamp_{clamps}",
+                                cva,
+                                0xD2CE000A,  # movz x10, #0x7000, lsl #32
+                                expected_insn=cw,
+                                note="Widen _vm_map_set_max_addr 8 TiB clamp -> 112 TiB (0x7000_0000_0000)",
+                            )
+                            clamps += 1
+                        elif cw == 0xD2C1000B:  # movz x11, #0x800, lsl #32
+                            fk.patch_u32(
+                                f"vm.extended_va_47bit_clamp_{clamps}",
+                                cva,
+                                0xD2CE000B,  # movz x11, #0x7000, lsl #32
+                                expected_insn=cw,
+                                note="Widen _vm_map_set_max_addr 8 TiB clamp -> 112 TiB (0x7000_0000_0000)",
+                            )
+                            clamps += 1
+                    if clamps != 2:
+                        raise LookupError(f"Expected 2 8-TiB clamps around {va:#x}, got {clamps}")
+                else:
+                    fk.patch_u32(
+                        "vm.extended_va_2tb",
+                        va + 8,
+                        0xD2C0400B,  # mov x11, #0x20000000000 (2 TiB)
+                        expected_insn=0xD2C0100B,
+                        note="Raise extended-VA ceiling 512 GiB -> 2 TiB so JSC 128 GiB Gigacage mmap fits above guard",
+                    )
                 break
+
+
+def patch_vm_47bit_va(fk: FilesetKernel) -> bool:
+    """Upgrade user virtual address space from 43-bit (T0SZ=21, 1 KiB L1) to 47-bit (T0SZ=17, 16 KiB L1).
+
+    Matches A12Z Mac DTK (20D91, TCR_EL1=0x000800226511a511) and M1 macOS (47-bit / 128 TiB user VA)
+    while keeping native ARM64 processes at their existing 2 TiB vm_map ceiling so 43-bit ISA_MASK
+    narrowing in libobjc/libswiftCore stays 100% compatible. Required for Rosetta 2 (x86_64 runtime
+    at 0x7ff800000000 and x86_64 commpage at 0x7fffffe00000).
+    """
+    tx = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    ppl = fk.entries["com.apple.kernel"].segments["__PPLTEXT"]
+
+    # 1. TCR_EL1: T0SZ 21 (0xa515) -> 17 (0xa511) while keeping T1SZ=25 (0x6519) intact
+    tcr_hits: list[int] = []
+    tcr39_hits: list[int] = []
+    for off in range(0, tx.filesize - 8, 4):
+        va = tx.vmaddr + off
+        if fk.read_u32(va) == 0xF2ACA321:  # movk x1, #0x6519, lsl #16
+            w_lo = fk.read_u32(va + 4)
+            if w_lo == 0xF294A2A1:  # movk x1, #0xa515 (T0SZ=21, 43-bit VA: A12X/A12Z)
+                tcr_hits.append(va + 4)
+            elif w_lo == 0xF294A321:  # movk x1, #0xa519 (T0SZ=25, 39-bit VA: A12)
+                tcr39_hits.append(va + 4)
+    if not tcr_hits and len(tcr39_hits) == 1:
+        # 39-bit VA (T0SZ=25, 64B L1) A12 kernels do not use the 43-bit->47-bit Rosetta L1 upgrade
+        return False
+    if len(tcr_hits) != 1:
+        raise LookupError(f"Expected 1 TCR_EL1 movk x1,#0xa515 site, got {len(tcr_hits)}")
+    fk.patch_u32(
+        "vm.va47_tcr_t0sz",
+        tcr_hits[0],
+        0xF294A221,  # movk x1, #0xa511 (T0SZ=17 = 47-bit user VA)
+        expected_insn=0xF294A2A1,
+        note="Switch TCR_EL1.T0SZ 21 (43-bit) -> 17 (47-bit user VA, matching A12Z DTK)",
+    )
+
+    # 2. _pmap_create_options_internal & _pmap_destroy_internal: allocate/free full 16 KiB (2048-entry) L1 root tables
+    #    Locate _pmap_create_options_internal via `cmp w26, #1 ; mov w8, #0x4000 ; mov w9, #0x400 ; csel x23, x9, x8, ne`
+    pc_hits: list[int] = []
+    for off in range(0, ppl.filesize - 20, 4):
+        va = ppl.vmaddr + off
+        if (
+            fk.read_u32(va) == 0x7100075F      # cmp w26, #1
+            and fk.read_u32(va + 4) == 0x52880008   # mov w8, #0x4000
+            and fk.read_u32(va + 8) == 0x52808009   # mov w9, #0x400
+            and fk.read_u32(va + 12) == 0x9A881137  # csel x23, x9, x8, ne
+        ):
+            pc_hits.append(va)
+    if len(pc_hits) != 1:
+        raise LookupError(f"Expected 1 pmap_create_options_internal 1KB root-alloc anchor, got {len(pc_hits)}")
+    pc_va = pc_hits[0]
+    w_pc_bne = fk.read_u32(pc_va + 16)
+    if (w_pc_bne & 0xFF00001F) != 0x54000001:
+        raise AssertionError(f"Unexpected instruction after csel at {pc_va + 16:#x}: {w_pc_bne:#x}")
+    fk.patch_u32(
+        "vm.va47_pmap_create_size",
+        pc_va + 8,
+        0x52880009,  # mov w9, #0x4000
+        expected_insn=0x52808009,
+        note="pmap_create_options_internal: user L1 root size 1 KiB -> 16 KiB",
+    )
+    fk.patch_u32(
+        "vm.va47_pmap_create_freelist",
+        pc_va + 16,
+        NOP,
+        expected_insn=w_pc_bne,
+        note="pmap_create_options_internal: pop user L1 roots from 16 KiB free list",
+    )
+    # Zero all 2048 entries (0x800) instead of 128 (0x80): `cmp w26, #1 ; mov w9, #8 ; mov w10, #0x80`
+    bzero_va = None
+    for off in range(0x80, 0x120, 4):
+        va = pc_va + off
+        if (
+            fk.read_u32(va) == 0x7100075F      # cmp w26, #1
+            and fk.read_u32(va + 4) == 0x52800109   # mov w9, #8
+            and fk.read_u32(va + 8) == 0x5280100A   # mov w10, #0x80
+        ):
+            bzero_va = va + 8
+            break
+    if bzero_va is None:
+        raise LookupError(f"Could not find L1 zero-loop mov w10,#0x80 after {pc_va:#x}")
+    fk.patch_u32(
+        "vm.va47_pmap_create_bzero",
+        bzero_va,
+        0x5281000A,  # mov w10, #0x800 (2048 L1 entries = 16 KiB)
+        expected_insn=0x5280100A,
+        note="pmap_create_options_internal: zero all 2048 user L1 entries (16 KiB)",
+    )
+    # Skip 1 KiB sub-page slicing when allocating a fresh 16 KiB page: `cmp w26, #1 ; b.eq full_page_done`
+    slice_va = None
+    for off in range(0x280, 0x320, 4):
+        va = pc_va + off
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        if w0 == 0x7100075F and (w1 & 0xFF00001F) == 0x54000000:
+            disp = (w1 >> 5) & 0x7FFFF
+            if disp & (1 << 18):
+                disp -= 1 << 19
+            tgt = (va + 4) + (disp << 2)
+            # Target starts with `lsr x8, x23, #0xa` (0xD34AFEE8)
+            if fk.read_u32(tgt) == 0xD34AFEE8:
+                slice_va = (va + 4, w1, tgt)
+                break
+    if slice_va is None:
+        raise LookupError(f"Could not find 1 KiB sub-page slice skip branch after {pc_va:#x}")
+    fk.patch_u32(
+        "vm.va47_pmap_create_noslice",
+        slice_va[0],
+        fk.encode_b(slice_va[0], slice_va[2]),
+        expected_insn=slice_va[1],
+        note=f"pmap_create_options_internal: keep full 16 KiB L1 page without slicing -> {slice_va[2]:#x}",
+    )
+
+    # _pmap_destroy_internal: `cmp w20, #1 ; mov w8, #0x400 ; mov w9, #0x4000 ; csel x20, x9, x8, eq ; b.ne`
+    pd_hits: list[int] = []
+    for off in range(0, ppl.filesize - 20, 4):
+        va = ppl.vmaddr + off
+        if (
+            fk.read_u32(va) == 0x7100069F      # cmp w20, #1
+            and fk.read_u32(va + 4) == 0x52808008   # mov w8, #0x400
+            and fk.read_u32(va + 8) == 0x52880009   # mov w9, #0x4000
+            and fk.read_u32(va + 12) == 0x9A880134  # csel x20, x9, x8, eq
+        ):
+            pd_hits.append(va)
+    if len(pd_hits) != 1:
+        raise LookupError(f"Expected 1 pmap_destroy_internal 1KB root-free anchor, got {len(pd_hits)}")
+    pd_va = pd_hits[0]
+    w_pd_bne = fk.read_u32(pd_va + 16)
+    if (w_pd_bne & 0xFF00001F) != 0x54000001:
+        raise AssertionError(f"Unexpected instruction after pmap_destroy csel at {pd_va + 16:#x}: {w_pd_bne:#x}")
+    fk.patch_u32(
+        "vm.va47_pmap_destroy_size",
+        pd_va + 4,
+        0x52880008,  # mov w8, #0x4000
+        expected_insn=0x52808008,
+        note="pmap_destroy_internal: user L1 root size 1 KiB -> 16 KiB",
+    )
+    fk.patch_u32(
+        "vm.va47_pmap_destroy_freelist",
+        pd_va + 16,
+        NOP,
+        expected_insn=w_pd_bne,
+        note="pmap_destroy_internal: return user L1 roots to 16 KiB free list",
+    )
+
+    # 3. PPL L1 VA index masks: `movz xR, #0x7f0, lsl #32` -> `movz xR, #0x7ff0, lsl #32`
+    #    PPL 43-bit max VA:     `orr xR, xzr, #0x7ffffffffff` -> `orr xR, xzr, #0x7fffffffffff`
+    #    PPL L1 byte-off mask:  `and x10, x8, #0x3f8` -> `and x10, x8, #0x3ff8`
+    n_l1mask = 0
+    n_maxva = 0
+    n_offmask = 0
+    for off in range(0, ppl.filesize, 4):
+        va = ppl.vmaddr + off
+        w = fk.read_u32(va)
+        if (w & 0xFFFFFFE0) == 0xD2C0FE00:  # movz xR, #0x7f0, lsl #32 (0x7f000000000)
+            rd = w & 0x1F
+            fk.patch_u32(
+                f"vm.va47_ppl_l1_mask_{n_l1mask}",
+                va,
+                0xD2CFFE00 | rd,  # movz xR, #0x7ff0, lsl #32 (0x7ff000000000)
+                expected_insn=w,
+                note="Widen PPL L1 index mask 0x7f000000000 -> 0x7ff000000000 (47-bit)",
+            )
+            n_l1mask += 1
+        elif (w & 0xFFFFFFE0) == 0xB240ABE0:  # orr xR, xzr, #0x7ffffffffff (43-bit max)
+            rd = w & 0x1F
+            fk.patch_u32(
+                f"vm.va47_ppl_max_va_{n_maxva}",
+                va,
+                0xB240BBE0 | rd,  # orr xR, xzr, #0x7fffffffffff (47-bit max)
+                expected_insn=w,
+                note="Widen PPL user VA mask 0x7ffffffffff -> 0x7fffffffffff (47-bit)",
+            )
+            n_maxva += 1
+        elif w == 0x927D190A:  # and x10, x8, #0x3f8 (128 L1 entries * 8)
+            fk.patch_u32(
+                f"vm.va47_ppl_l1_offmask_{n_offmask}",
+                va,
+                0x927D290A,  # and x10, x8, #0x3ff8 (2048 L1 entries * 8)
+                expected_insn=w,
+                note="Widen PPL L1 byte-offset mask 0x3f8 -> 0x3ff8 (47-bit)",
+            )
+            n_offmask += 1
+    if n_l1mask < 15 or n_maxva < 2 or n_offmask != 1:
+        raise LookupError(
+            f"Unexpected PPL 47-bit mask counts: l1_mask={n_l1mask} max_va={n_maxva} offmask={n_offmask}"
+        )
+
+    # 4. _pmap_create_options_internal `{pmap->min, pmap->max}` literal in __TEXT:
+    #    `adrp x8, page ; ldr q0, [x8, #off] ; str q0, [x19, #0x10]` -> {0, 0x80000000000} -> {0, 0x800000000000}
+    pmap_max_va = None
+    for off in range(-0x100, 0, 4):
+        va = pc_va + off
+        w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+        if (w0 & 0x9F00001F) == 0x90000008 and (w1 & 0xFFC003FF) == 0x3DC00100 and w2 == 0x3D800660:
+            immlo = (w0 >> 29) & 3
+            immhi = (w0 >> 5) & 0x7FFFF
+            imm = (immhi << 2) | immlo
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            page = (va & ~0xFFF) + (imm << 12)
+            qoff = ((w1 >> 10) & 0xFFF) << 4
+            lit_va = page + qoff
+            if fk.read_u64(lit_va) == 0 and fk.read_u64(lit_va + 8) == 0x0000080000000000:
+                pmap_max_va = lit_va + 8
+                break
+    if pmap_max_va is None:
+        raise LookupError("Could not find _pmap_create_options_internal {min, max} literal {0, 0x80000000000}")
+    fk.patch_bytes(
+        "vm.va47_pmap_max_const",
+        pmap_max_va,
+        struct.pack("<Q", 0x0000800000000000),
+        expected=struct.pack("<Q", 0x0000080000000000),
+        note="Widen pmap->max init constant 0x80000000000 (8 TiB) -> 0x800000000000 (128 TiB, 47-bit)",
+    )
+
+    # 5. Non-PPL __TEXT_EXEC pmap L1 VA index masks: `movz xR, #0x7f0, lsl #32` -> `#0x7ff0, lsl #32`
+    n_tx_l1mask = 0
+    for off in range(0, tx.filesize, 4):
+        va = tx.vmaddr + off
+        w = fk.read_u32(va)
+        if (w & 0xFFFFFFE0) == 0xD2C0FE00:  # movz xR, #0x7f0, lsl #32 (0x7f000000000)
+            rd = w & 0x1F
+            fk.patch_u32(
+                f"vm.va47_tx_l1_mask_{n_tx_l1mask}",
+                va,
+                0xD2CFFE00 | rd,  # movz xR, #0x7ff0, lsl #32 (0x7ff000000000)
+                expected_insn=w,
+                note="Widen non-PPL pmap L1 index mask 0x7f000000000 -> 0x7ff000000000 (47-bit)",
+            )
+            n_tx_l1mask += 1
+    if n_tx_l1mask < 6:
+        raise LookupError(f"Expected >= 6 __TEXT_EXEC pmap L1 mask sites, got {n_tx_l1mask}")
+
+    # 6. native_pt_attr.pta_max_address in __DATA_CONST: 0x000007ffffffffff -> 0x00007fffffffffff
+    dc = fk.entries["com.apple.kernel"].segments["__DATA_CONST"]
+    pt_pat = struct.pack("<QQQQ", 0x4000, 0x4000, 0x0E, 0x000007FFFFFFFFFF)
+    pt_hits: list[int] = []
+    pos = dc.fileoff
+    end = dc.fileoff + dc.filesize
+    while True:
+        idx = fk.buf.find(pt_pat, pos, end)
+        if idx < 0:
+            break
+        pt_hits.append(dc.vmaddr + (idx - dc.fileoff) + 24)
+        pos = idx + 8
+    if len(pt_hits) != 1:
+        raise LookupError(f"Expected 1 native_pt_attr pta_max_address 0x7ffffffffff in __DATA_CONST, got {len(pt_hits)}")
+    fk.patch_bytes(
+        "vm.va47_native_pt_attr_max_va",
+        pt_hits[0],
+        struct.pack("<Q", 0x00007FFFFFFFFFFF),
+        expected=struct.pack("<Q", 0x000007FFFFFFFFFF),
+        note="Widen native_pt_attr.pta_max_address 0x7ffffffffff -> 0x7fffffffffff (47-bit)",
+    )
+
+    # 5. machdep.virtual_address_size sysctl handler: mov w8, #0x2b (43) -> mov w8, #0x2f (47)
+    vas_hits: list[int] = []
+    for off in range(0, tx.filesize - 28, 4):
+        va = tx.vmaddr + off
+        if (
+            fk.read_u32(va) == 0xAA0303E0      # mov x0, x3
+            and fk.read_u32(va + 4) == 0x52800568   # mov w8, #0x2b (43)
+            and fk.read_u32(va + 8) == 0xB81FC3A8   # stur w8, [x29, #-4]
+            and fk.read_u32(va + 24) == 0xD28D04F1  # mov x17, #0x6827 (oldfunc PAC)
+        ):
+            vas_hits.append(va + 4)
+    if len(vas_hits) != 1:
+        raise LookupError(f"Expected 1 machdep.virtual_address_size mov w8,#0x2b site, got {len(vas_hits)}")
+    fk.patch_u32(
+        "vm.va47_virtual_address_size",
+        vas_hits[0],
+        0x528005E8,  # mov w8, #0x2f (47)
+        expected_insn=0x52800568,
+        note="Report machdep.virtual_address_size = 47",
+    )
+    return True
+
+
+def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
+    """Install Rosetta 2 (x86_64) kernel exec & runtime support on top of 47-bit user VA.
+
+    Compiles `kernel_caves/rosetta_cave.c` and hooks:
+      1. `_ml_grade_binary` -> accept CPU_TYPE_X86_64 (grade 1)
+      2. `_exec_mach_imgact` -> accept CPU_TYPE_X86_64 as 64-bit
+      3. `_load_machfile` -> 47-bit vm_map (0x7fffffe00000), lazy x86_64 commpage, sysctl.proc_translated
+      4. `_load_unixthread` -> accept x86_THREAD_STATE64 (flavor 4, count 42)
+      5. `_load_dylinker` + `_parse_machfile` -> allow & load /usr/libexec/rosetta/runtime
+      6. `_exec_mach_imgact` (post dyld_info) -> P_LTRANSLATED, open main/dyld fds, push Rosetta stack words
+      7. `_mach_trap_table[108]` -> thread_set_x86_64_compat_trap (KERN_SUCCESS no-op on ARMv8.3-A)
+    """
+    import json
+    import os
+    from .config import resolve_symmap_path
+
+    sym_p = resolve_symmap_path(fk.source_path)
+    if not sym_p.is_file():
+        from .symmap import build_symbol_map
+        if not fk.source_path:
+            raise FileNotFoundError(f"patch_rosetta requires symmap at {sym_p}")
+        sm = build_symbol_map(fk.source_path, verbose=True)
+        sym_p.parent.mkdir(parents=True, exist_ok=True)
+        sym_p.write_text(json.dumps(sm))
+    else:
+        sm = json.loads(sym_p.read_text())
+    syms = sm.get("symbols", sm)
+
+    req = [
+        "_ml_grade_binary", "_exec_mach_imgact", "_load_machfile", "_parse_machfile",
+        "_load_dylinker", "_load_unixthread", "_vm_map_create_with_page_shift",
+        "_pmap_create_options", "_ml_static_ptovirt", "_vm_map_fork",
+        "_vm_shared_region_enter", "_IORWLockWrite", "_IORWLockRead", "_lck_rw_done",
+        "_pmap_enter_options_addr", "_sptm_kvtophys", "_kalloc_data", "_strcmp",
+        "_exec_prefault_data", "_falloc_withinit", "_VNOP_OPEN", "_vnode_ref_ext",
+        "_vnode_lookup", "_vnode_put", "_lck_mtx_lock", "_lck_mtx_unlock",
+        "_procfdtbl_releasefd", "_fp_drop", "_copyin", "_copyout", "_current_proc",
+        "_proc_is_translated", "_sysctl_register_oid", "_sysctl_handle_int",
+        "_sysctl_handle_quad", "_printf", "_vnops", "_sysctl__sysctl_children",
+        "_sysctl__kern_children", "_sysctl__hw_children", "_sysctl__hw_optional_children",
+        "_max_mem", "_mach_trap_table",
+        "_commpage_populate", "_pmap_remove_options_internal",
+    ]
+    missing = [k for k in req if k not in syms]
+    if missing:
+        raise LookupError(f"patch_rosetta missing symbols in symmap: {missing}")
+
+    # 1. Locate arm64_commpage_ptr slot in _commpage_populate (`adrp x21 ; str x19, [x21, #imm]`)
+    cp_va = syms["_commpage_populate"]
+    arm64_commpage_ptr_va = None
+    for off in range(0x20, 0x60, 4):
+        va = cp_va + off
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        if (w0 & 0x9F00001F) == 0x90000015 and (w1 & 0xFFC003FF) == 0xF90002B3:  # adrp x21 ; str x19, [x21, #off]
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            page = (va & ~0xFFF) + (imm << 12)
+            arm64_commpage_ptr_va = page + (((w1 >> 10) & 0xFFF) * 8)
+            break
+    if arm64_commpage_ptr_va is None:
+        raise LookupError(f"Could not locate arm64_commpage_ptr in _commpage_populate @ {cp_va:#x}")
+
+    # 2. Locate exact hook sites dynamically by instruction verification
+    ml_grade_va = syms["_ml_grade_binary"]
+    if fk.read_u32(ml_grade_va) != 0x52800188:  # mov w8, #0xc
+        raise AssertionError(f"Unexpected _ml_grade_binary prologue @ {ml_grade_va:#x}: {fk.read_u32(ml_grade_va):#x}")
+
+    # _exec_mach_imgact: `mov w20, #0xc ; movk w20, #0x100, lsl #16 ; ldr w8, [x24, #4] ; cmp w8, w20`
+    em_va = syms["_exec_mach_imgact"]
+    em_cpu_va = None
+    em_prefault_bl_va = None
+    prefault_va = syms["_exec_prefault_data"]
+    for off in range(0, 0xF00, 4):
+        va = em_va + off
+        w = fk.read_u32(va)
+        if (
+            em_cpu_va is None
+            and w == 0x52800194
+            and fk.read_u32(va + 4) == 0x72A02014
+            and fk.read_u32(va + 12) == 0x6B14011F  # cmp w8, w20
+        ):
+            em_cpu_va = va + 12
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if va + (imm << 2) == prefault_va:
+                em_prefault_bl_va = va
+    if em_cpu_va is None or em_prefault_bl_va is None:
+        raise LookupError(f"Could not locate _exec_mach_imgact hooks (cpu={em_cpu_va}, prefault={em_prefault_bl_va})")
+
+    # _load_machfile: `bl _pmap_create_options` and `bl _vm_map_create_with_page_shift`
+    lm_va = syms["_load_machfile"]
+    pmap_create_va = syms["_pmap_create_options"]
+    vm_create_va = syms["_vm_map_create_with_page_shift"]
+    lm_pmapcreate_bl_va = None
+    lm_vmcreate_bl_va = None
+    for off in range(0, 0x300, 4):
+        va = lm_va + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            tgt = va + (imm << 2)
+            if tgt == pmap_create_va and lm_pmapcreate_bl_va is None:
+                lm_pmapcreate_bl_va = va
+            elif tgt == vm_create_va and lm_vmcreate_bl_va is None:
+                lm_vmcreate_bl_va = va
+    if lm_pmapcreate_bl_va is None or lm_vmcreate_bl_va is None:
+        raise LookupError(f"Could not locate _load_machfile hooks (pmap_create={lm_pmapcreate_bl_va}, vm_create={lm_vmcreate_bl_va})")
+
+    # _vm_map_fork: `bl _pmap_create_options`
+    vf_va = syms["_vm_map_fork"]
+    vf_pmapcreate_bl_va = None
+    for off in range(0, 0x200, 4):
+        va = vf_va + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if va + (imm << 2) == pmap_create_va:
+                vf_pmapcreate_bl_va = va
+                break
+    if vf_pmapcreate_bl_va is None:
+        raise LookupError(f"Could not locate bl _pmap_create_options in _vm_map_fork @ {vf_va:#x}")
+
+    # _vm_shared_region_enter: CPU_TYPE_X86_64 base/size switch + dynamic target_page_shift
+    sre_va = syms["_vm_shared_region_enter"]
+    sre_cputype_bne_va = None
+    sre_cputype_reject_va = None
+    sre_create_va = None
+    sre_pshift_vas: list[int] = []
+    for off in range(0x600, 0xD00, 4):
+        va = sre_va + off
+        w0, w1, w2, w3 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8), fk.read_u32(va + 12)
+        if (
+            sre_cputype_bne_va is None
+            and w0 == 0x52800188                          # mov w8, #0xc
+            and w1 == 0x72A02008                          # movk w8, #0x100, lsl #16
+            and w2 == 0x6B08029F                          # cmp w20, w8
+            and (w3 & 0xFF00001F) == 0x54000001           # b.ne reject
+        ):
+            disp = (w3 >> 5) & 0x7FFFF
+            if disp & (1 << 18):
+                disp -= 1 << 19
+            # Verify it's the create block (preceded by cbz w25)
+            if (fk.read_u32(va - 4) & 0xFF00001F) == 0x34000019:
+                sre_cputype_bne_va = va + 12
+                sre_cputype_reject_va = (va + 12) + (disp << 2)
+        if (
+            sre_create_va is None
+            and w0 == 0xB81903BF                          # stur wzr, [x29, #-0x70]
+            and w1 == 0x321902C2                          # orr w2, w22, #0x80
+        ):
+            sre_create_va = va
+        if (
+            w0 == 0x528001C3                              # mov w3, #0xe
+            and w1 == 0x52800004                          # mov w4, #0
+            and (w2 & 0xFC000000) == 0x94000000
+        ):
+            imm = w2 & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if (va + 8) + (imm << 2) == vm_create_va:
+                sre_pshift_vas.append(va)
+    if sre_cputype_bne_va is None or sre_create_va is None or len(sre_pshift_vas) != 2:
+        raise LookupError(
+            f"Could not locate _vm_shared_region_enter hooks (bne={sre_cputype_bne_va}, create={sre_create_va}, pshifts={len(sre_pshift_vas)})"
+        )
+
+    # Locate PPL handler table via pmap_create_options_internal (`mov w8, #-0xc6 ; and w8, w2, w8`)
+    ppl_seg = fk.entries["com.apple.kernel"].segments["__PPLTEXT"]
+    dc_seg = fk.entries["com.apple.kernel"].segments["__DATA_CONST"]
+    ppl_create_va = None
+    for off in range(0, ppl_seg.filesize - 8, 4):
+        va = ppl_seg.vmaddr + off
+        if fk.read_u32(va) == 0x128018A8 and fk.read_u32(va + 4) == 0x0A080048:
+            for back in range(4, 0x50, 4):
+                if fk.read_u32(va - back) == 0xD503237F:  # pacibsp
+                    ppl_create_va = va - back
+                    break
+            if ppl_create_va is not None:
+                break
+    if ppl_create_va is None:
+        raise LookupError("Could not locate PPL pmap_create_options_internal")
+    want_lo32 = (ppl_create_va - fk.base_va) & 0xFFFFFFFF
+    ppl_table_va = None
+    for off in range(0, dc_seg.filesize - 80 * 8, 8):
+        va = dc_seg.vmaddr + off
+        if (fk.read_u64(va + 8 * 8) & 0xFFFFFFFF) == want_lo32:
+            # Verify PPL[0] and PPL[10] also land in __PPLTEXT
+            h0 = fk.base_va + (fk.read_u64(va) & 0xFFFFFFFF)
+            h10 = fk.base_va + (fk.read_u64(va + 10 * 8) & 0xFFFFFFFF)
+            if (ppl_seg.vmaddr <= h0 < ppl_seg.vmaddr + ppl_seg.filesize and
+                    ppl_seg.vmaddr <= h10 < ppl_seg.vmaddr + ppl_seg.filesize):
+                ppl_table_va = va
+                break
+    if ppl_table_va is None:
+        raise LookupError("Could not locate ppl_handler_table in __DATA_CONST")
+
+    def ppl_handler(idx: int) -> int:
+        return fk.base_va + (fk.read_u64(ppl_table_va + idx * 8) & 0xFFFFFFFF)
+
+    # Locate pmap_vtophys from PPL[12] (pmap_find_pa_internal: `bl _IORWLockRead ; mov x0,x20 ; mov x1,x21 ; bl pmap_vtophys`)
+    ppl_find_pa_va = ppl_handler(12)
+    pmap_vtophys_va = None
+    rw_read_va = syms["_IORWLockRead"]
+    for off in range(0, 0x80, 4):
+        va = ppl_find_pa_va + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if va + (imm << 2) == rw_read_va:
+                w_bl = fk.read_u32(va + 12)
+                imm2 = w_bl & 0x03FFFFFF
+                if imm2 & (1 << 25):
+                    imm2 -= 1 << 26
+                pmap_vtophys_va = (va + 12) + (imm2 << 2)
+                break
+    if pmap_vtophys_va is None or fk.read_u32(pmap_vtophys_va) != 0xF9400808:  # ldr x8, [x0, #0x10]
+        raise LookupError(f"Could not locate pmap_vtophys from PPL[12] ({pmap_vtophys_va})")
+
+    # _parse_machfile: `bl _load_dylinker`
+    pm_va = syms["_parse_machfile"]
+    # _parse_machfile:
+    #   (a) skip `(header->cputype ^ cpu_type()) & 0xffffff == 0` guard (`tst w8, #0xffffff ; b.eq ok`)
+    #       so _ml_grade_binary right below validates cputype cleanly (arm64, arm64e, and x86_64)
+    #   (b) allow static PIE arm64 MH_EXECUTE without MH_DYLDLINK (`/usr/libexec/rosetta/runtime` has
+    #       filetype=MH_EXECUTE, flags=MH_PIE|MH_NOUNDEFS) by NOPing `b.ne reject` after `cmp w19, #0x01000007`
+    #   (c) allow MH_DYLINKER at depth == 1 (x86_64 /usr/lib/dyld) AND depth == 2
+    #       by changing `cmp w10, #2 ; b.ne reject` -> `b.lo reject` (depth >= 3 is already rejected at entry)
+    #   (d) `bl _load_dylinker` -> `cave_load_dylinker_or_rosetta`
+    pm_cputype_beq_va = None
+    pm_static_bne_va = None
+    pm_dylink_bne_va = None
+    for off in range(0x80, 0x200, 4):
+        va = pm_va + off
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        if w0 == 0x72005D1F and (w1 & 0xFF00001F) == 0x54000000:  # tst w8, #0xffffff ; b.eq ok
+            pm_cputype_beq_va = va + 4
+        if (
+            w0 == 0x528000E8                          # mov w8, #7
+            and w1 == 0x72A02008                      # movk w8, #0x100, lsl #16 (CPU_TYPE_X86_64)
+            and fk.read_u32(va + 8) == 0x6B08027F     # cmp w19, w8
+            and (fk.read_u32(va + 12) & 0xFF00001F) == 0x54000001  # b.ne reject
+        ):
+            pm_static_bne_va = va + 12
+        if w0 == 0x7100095F and (w1 & 0xFF00001F) == 0x54000001:  # cmp w10, #2 ; b.ne reject
+            pm_dylink_bne_va = va + 4
+    if pm_cputype_beq_va is None or pm_static_bne_va is None or pm_dylink_bne_va is None:
+        raise LookupError(
+            f"Could not locate _parse_machfile guards (cputype={pm_cputype_beq_va}, static={pm_static_bne_va}, dylink={pm_dylink_bne_va})"
+        )
+
+    ld_va = syms["_load_dylinker"]
+    pm_ld_bl_va = None
+    for off in range(0, 0x1000, 4):
+        va = pm_va + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if va + (imm << 2) == ld_va:
+                pm_ld_bl_va = va
+                break
+    if pm_ld_bl_va is None:
+        raise LookupError(f"Could not locate bl _load_dylinker in _parse_machfile @ {pm_va:#x}")
+
+    # _load_dylinker:
+    #   (a) `bl _strcmp` against "/usr/lib/dyld"
+    #   (b) `ldr w8, [sp, #0x3c] ; bfxil w26, w8, #0, #0x18` (don't clobber requested x86_64 arch with host arm64!)
+    strcmp_va = syms["_strcmp"]
+    ld_strcmp_bl_va = None
+    ld_bfxil_va = None
+    for off in range(0, 0x340, 4):
+        va = ld_va + off
+        w = fk.read_u32(va)
+        if off < 0x120 and (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if va + (imm << 2) == strcmp_va:
+                ld_strcmp_bl_va = va
+        if w == 0xB9403FE8 and fk.read_u32(va + 4) == 0x33005D1A:  # ldr w8,[sp,#0x3c] ; bfxil w26,w8,#0,#0x18
+            ld_bfxil_va = va + 4
+    if ld_strcmp_bl_va is None or ld_bfxil_va is None:
+        raise LookupError(
+            f"Could not locate _load_dylinker hooks (strcmp={ld_strcmp_bl_va}, bfxil={ld_bfxil_va})"
+        )
+
+    # _load_unixthread:
+    #   Loop 1 (SP): `cmp w9, #6 ; b.eq ... ; cmp w9, #1 ; b.ne reject` + `add x15, x13, #8`
+    #   Loop 2 (PC): `cmp w14, #6 ; b.eq ... ; cmp w14, #1 ; b.ne reject` + `add x15, x12, #8`
+    lu_va = syms["_load_unixthread"]
+    lu_cmp1_va = None
+    lu_next_va = None
+    lu_pc_cmp1_va = None
+    lu_pc_next_va = None
+    for off in range(0x40, 0x240, 4):
+        va = lu_va + off
+        w0 = fk.read_u32(va)
+        if off < 0x120:
+            if w0 == 0x7100193F and fk.read_u32(va + 8) == 0x7100053F:  # cmp w9,#6 ; ... ; cmp w9,#1
+                lu_cmp1_va = va + 8
+            if w0 == 0x910021AF:  # add x15, x13, #8
+                lu_next_va = va
+        else:
+            if w0 == 0x710019DF and fk.read_u32(va + 8) == 0x710005DF:  # cmp w14,#6 ; ... ; cmp w14,#1
+                lu_pc_cmp1_va = va + 8
+            if w0 == 0x9100218F:  # add x15, x12, #8
+                lu_pc_next_va = va
+    if None in (lu_cmp1_va, lu_next_va, lu_pc_cmp1_va, lu_pc_next_va):
+        raise LookupError(
+            f"Could not locate _load_unixthread hooks (cmp1={lu_cmp1_va}, next={lu_next_va}, "
+            f"pc_cmp1={lu_pc_cmp1_va}, pc_next={lu_pc_next_va})"
+        )
+
+    # Locate the sole `bl _pmap_destroy_internal` call inside `_pmap_destroy`
+    # (`pacibsp ; stp x20,x19,[sp,#-0x20]! ; stp x29,x30,[sp,#0x10] ; add x29,sp,#0x10 ; ldr x19,[x0,#0x20] ; bl <tramp> ; mov x20,x0`)
+    tx = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    pd_bl_hits: list[tuple[int, int]] = []
+    for off in range(0, tx.filesize - 28, 4):
+        va = tx.vmaddr + off
+        if (
+            fk.read_u32(va) == 0xD503237F      # pacibsp
+            and fk.read_u32(va + 4) == 0xA9BE4FF4   # stp x20, x19, [sp, #-0x20]!
+            and fk.read_u32(va + 8) == 0xA9017BFD   # stp x29, x30, [sp, #0x10]
+            and fk.read_u32(va + 12) == 0x910043FD  # add x29, sp, #0x10
+            and fk.read_u32(va + 16) == 0xF9401013  # ldr x19, [x0, #0x20]
+            and fk.read_u32(va + 24) == 0xAA0003F4  # mov x20, x0
+        ):
+            w_bl = fk.read_u32(va + 20)
+            if (w_bl & 0xFC000000) == 0x94000000:
+                imm = w_bl & 0x03FFFFFF
+                if imm & 0x02000000:
+                    imm -= 0x04000000
+                tgt = (va + 20) + (imm << 2)
+                pd_bl_hits.append((va + 20, tgt))
+    if len(pd_bl_hits) != 1:
+        raise LookupError(f"Expected 1 _pmap_destroy -> _pmap_destroy_internal call, got {len(pd_bl_hits)}")
+    pd_bl_va, pmap_destroy_internal_va = pd_bl_hits[0]
+
+    # Locate AMFI _policy_syscall prologue via `sub w16, w1, #0x5a ; cmp w16, #0xf`
+    amfi_ent = fk.entries.get("com.apple.driver.AppleMobileFileIntegrity")
+    amfi_pro_va = None
+    if amfi_ent is not None and "__TEXT_EXEC" in amfi_ent.segments:
+        amfi_tx = amfi_ent.segments["__TEXT_EXEC"]
+        amfi_hits: list[int] = []
+        for off in range(0, amfi_tx.filesize - 8, 4):
+            va = amfi_tx.vmaddr + off
+            if fk.read_u32(va) == 0x51016830 and fk.read_u32(va + 4) == 0x71003E1F:
+                for back in range(4, 0x80, 4):
+                    if fk.read_u32(va - back) == 0xD503237F:  # pacibsp
+                        amfi_hits.append(va - back)
+                        break
+        if len(amfi_hits) == 1:
+            amfi_pro_va = amfi_hits[0]
+    if amfi_pro_va is None:
+        raise LookupError("Could not locate AMFI _policy_syscall prologue for oahd syscall 0x5c")
+
+    # Locate sleh_synchronous_data_abort's user & kernel-copyout calls to vm_fault_internal
+    # (for temporary one-shot 8-fault 4 KiB MMU diagnostic; zero overhead for 16 KiB).
+    sleh_vf_bl_vas: list[int] = []
+    vm_fault_internal_va: int | None = None
+    for off in range(0, tx.filesize - 40, 4):
+        va = tx.vmaddr + off
+        if (
+            fk.read_u32(va) == 0x52800048       # movz w8, #0x2
+            and fk.read_u32(va + 4) == 0xB90033E8  # str w8, [sp, #0x30]
+            and fk.read_u32(va + 8) == 0xF90003FF  # str xzr, [sp]
+            and fk.read_u32(va + 28) == 0x52800003 # movz w3, #0
+            and fk.read_u32(va + 32) == 0xD2800004 # movz x4, #0
+            and fk.read_u32(va + 36) == 0xD2800005 # movz x5, #0
+            and fk.read_u32(va + 40) == 0xD2800006 # movz x6, #0
+        ):
+            w_bl = fk.read_u32(va + 44)
+            if (w_bl & 0xFC000000) == 0x94000000:
+                imm = w_bl & 0x03FFFFFF
+                if imm & 0x02000000:
+                    imm -= 0x04000000
+                vm_fault_internal_va = (va + 44) + (imm << 2)
+                sleh_vf_bl_vas.append(va + 44)
+                # Also find the sibling kernel-copyout call within +0x1000
+                for scan in range(0x100, 0x1000, 4):
+                    sva = va + 44 + scan
+                    if (
+                        fk.read_u32(sva) == 0x52800003
+                        and fk.read_u32(sva + 4) == 0xD2800004
+                        and fk.read_u32(sva + 8) == 0xD2800005
+                        and fk.read_u32(sva + 12) == 0xD2800006
+                    ):
+                        sw = fk.read_u32(sva + 16)
+                        if (sw & 0xFC000000) == 0x94000000:
+                            simm = sw & 0x03FFFFFF
+                            if simm & 0x02000000:
+                                simm -= 0x04000000
+                            if (sva + 16) + (simm << 2) == vm_fault_internal_va:
+                                sleh_vf_bl_vas.append(sva + 16)
+                break
+    if vm_fault_internal_va is None or len(sleh_vf_bl_vas) != 2:
+        raise LookupError(f"Could not locate sleh vm_fault_internal sites: vf={vm_fault_internal_va}, sites={sleh_vf_bl_vas}")
+
+    # Dynamically extract uthread->uu_dupfd offset from _open1's ENODEV -> _dupfdopen call
+    open1_va = syms["_open1"]
+    dupfd_va = syms["_dupfdopen"]
+    uu_dupfd_off = None
+    for off in range(0, 0x1200, 4):
+        va = open1_va + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            if va + (imm << 2) == dupfd_va:
+                for back in range(4, 0x30, 4):
+                    bw = fk.read_u32(va - back)
+                    if (bw & 0xFFC0001F) == 0xB9400002:  # ldr w2, [xN, #imm]
+                        uu_dupfd_off = ((bw >> 10) & 0xFFF) * 4
+                        break
+                break
+    if uu_dupfd_off is None:
+        raise LookupError("Could not extract uthread->uu_dupfd offset from _open1")
+
+    # Dynamically extract &_dev_root and &devfs_mutex from _devfs_sinit
+    def _decode_adrp_add(va: int) -> int:
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        immlo = (w0 >> 29) & 3
+        immhi = (w0 >> 5) & 0x7FFFF
+        imm = (immhi << 2) | immlo
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        return ((va & ~0xFFF) + (imm << 12)) + ((w1 >> 10) & 0xFFF)
+
+    sinit_va = syms["_devfs_sinit"]
+    devfs_mutex_va = None
+    dev_root_ptr_va = None
+    for off in range(0, 0x70, 4):
+        va = sinit_va + off
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        if (w0 & 0x9F000000) == 0x90000000 and (w1 & 0xFFC00000) == 0x91000000:
+            rd0 = w0 & 0x1F
+            if rd0 == ((w1 >> 5) & 0x1F):
+                if rd0 == 20 and devfs_mutex_va is None:
+                    # _devfs_sinit loads &devfs_mutex.lck_mtx_data (+8) into x20 for inline casa;
+                    # lck_mtx_lock/unlock expect &devfs_mutex (8 bytes earlier).
+                    devfs_mutex_va = _decode_adrp_add(va) - 8
+                elif rd0 == 6 and dev_root_ptr_va is None:
+                    dev_root_ptr_va = _decode_adrp_add(va)
+    if devfs_mutex_va is None or dev_root_ptr_va is None:
+        raise LookupError(f"Could not extract devfs_mutex/dev_root from _devfs_sinit ({devfs_mutex_va}, {dev_root_ptr_va})")
+
+    # Locate _parse_machfile's 2 `bl _load_segment` sites and _load_segment's `cmp w11, #0xc`
+    load_seg_va = syms["_load_segment"]
+    map_seg_va = syms["_map_segment"]
+    pm_va_sym = syms["_parse_machfile"]
+    pm_load_seg_bl_vas: list[int] = []
+    for off in range(0, 0x1600, 4):
+        va = pm_va_sym + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            if va + (imm << 2) == load_seg_va:
+                pm_load_seg_bl_vas.append(va)
+    if len(pm_load_seg_bl_vas) != 2:
+        raise LookupError(f"Expected 2 _parse_machfile -> _load_segment calls, got {len(pm_load_seg_bl_vas)}")
+    ls_align_cmp_va = None
+    for off in range(0x40, 0x90, 4):
+        va = load_seg_va + off
+        if fk.read_u32(va) == 0x7100317F and fk.read_u32(va + 4) == 0x1A9F07E9:  # cmp w11, #0xc ; cset w9, ne
+            ls_align_cmp_va = va
+            break
+    if ls_align_cmp_va is None:
+        raise LookupError("Could not locate `cmp w11, #0xc ; cset w9, ne` in _load_segment")
+
+    # 2h. Locate _ipc_validate_kmsg_header_from_user policy unpack (`lsr x23, x20, #0x28`
+    #     immediately preceding `mov x17, #0xa51f; blraa x8, x17` policy callback).
+    k_texec_ipc = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    ipc_fo = fk.va_to_off(k_texec_ipc.vmaddr)
+    ipc_val_hits: list[int] = []
+    for off in range(0, k_texec_ipc.filesize - 0x24, 4):
+        if struct.unpack_from("<I", fk.buf, ipc_fo + off)[0] == 0xD368FE97:  # lsr x23, x20, #0x28
+            win = struct.unpack_from("<8I", fk.buf, ipc_fo + off + 4)
+            for k_i in range(len(win) - 1):
+                if win[k_i] == 0xD294A3F1 and win[k_i + 1] == 0xD73F0911:  # mov x17, #0xa51f; blraa x8, x17
+                    ipc_val_hits.append(k_texec_ipc.vmaddr + off)
+                    break
+    if len(ipc_val_hits) != 1:
+        raise LookupError(f"Expected 1 _ipc_validate_kmsg_header_from_user policy unpack site, got {len(ipc_val_hits)}")
+    ipc_val_lsr_va = ipc_val_hits[0]
+
+    # 3. Allocate exec + data caves and compile rosetta_cave.c
+    cave_src = cave_dir / "rosetta_cave.c"
+    code_budget = 0x2600
+    data_budget = 0x400
+    try:
+        code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=em_va)
+        expected_code = b"\x00" * code_budget
+    except RuntimeError:
+        # In non-kextport mode (when legacy sandbox_ext_cave occupies 0xa20c5b0),
+        # reclaim a 4 KiB-aligned exec slot from zero-rdep cellular baseband kext
+        # AppleConvergedIPCBBControl (already reclaimed in kextport mode).
+        bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+        if bb is None or "__TEXT_EXEC" not in bb.segments:
+            raise
+        bb_seg = bb.segments["__TEXT_EXEC"]
+        code_va = None
+        for off in range(0x100, bb_seg.vmsize - code_budget, 0x100):
+            cand = (bb_seg.vmaddr + off + 15) & ~15
+            if not any(lo < cand + code_budget and cand < hi for lo, hi in fk._allocated_caves):
+                code_va = cand
+                break
+        if code_va is None:
+            raise RuntimeError(f"No free {code_budget:#x}-byte slot in AppleConvergedIPCBBControl for rosetta_cave")
+        fk._allocated_caves.append((code_va, code_va + code_budget))
+        expected_code = None
+    data_va = fk.allocate_data_cave(data_budget, align=16)
+
+    ro_code, ro_syms, ro_bss = compile_cave(
+        cave_src,
+        code_va=code_va,
+        data_va=data_va,
+        externals={
+            "pmap_create_options": pmap_create_va,
+            "vm_map_create_with_page_shift": vm_create_va,
+            "pmap_enter_options_addr": syms["_pmap_enter_options_addr"],
+            "pmap_remove_options_internal": syms["_pmap_remove_options_internal"],
+            "pmap_destroy_internal": pmap_destroy_internal_va,
+            "sptm_kvtophys": syms["_sptm_kvtophys"],
+            "kalloc_data": syms["_kalloc_data"],
+            "kfree_data": syms["_kfree_data"],
+            "k_strcmp": strcmp_va,
+            "load_dylinker": ld_va,
+            "load_segment_orig": load_seg_va,
+            "exec_prefault_data": prefault_va,
+            "falloc_withinit": syms["_falloc_withinit"],
+            "vnop_open": syms["_VNOP_OPEN"],
+            "vnode_ref_ext": syms["_vnode_ref_ext"],
+            "vnode_lookup": syms["_vnode_lookup"],
+            "vnode_put": syms["_vnode_put"],
+            "vn_rdwr_64": syms["_vn_rdwr_64"],
+            "kauth_cred_get": syms["_kauth_cred_get"],
+            "fp_getfvp": syms["_fp_getfvp"],
+            "file_drop": syms["_file_drop"],
+            "current_task": syms["_current_task"],
+            "get_task_map": syms["_get_task_map"],
+            "mach_vm_allocate": syms["_mach_vm_allocate"],
+            "mach_vm_protect": syms["_mach_vm_protect"],
+            "vm_map_switch_with_sec_override": syms["_vm_map_switch_with_sec_override"],
+            "vm_map_switch_back": syms["_vm_map_switch_back"],
+            "cdevsw_add": syms["_cdevsw_add"],
+            "devfs_make_node": syms["_devfs_make_node"],
+            "dev_add_entry": syms["_dev_add_entry"],
+            "devfs_propogate": syms["_devfs_propogate"],
+            "current_thread": syms["_current_thread"],
+            "orig_mmap": syms["_mmap"],
+            "orig_mprotect": syms["_mprotect"],
+            "orig_mach_vm_allocate_trap": syms["__kernelrpc_mach_vm_allocate_trap"],
+            "lck_mtx_lock": syms["_lck_mtx_lock"],
+            "lck_mtx_unlock": syms["_lck_mtx_unlock"],
+            "procfdtbl_releasefd": syms["_procfdtbl_releasefd"],
+            "fp_drop": syms["_fp_drop"],
+            "copyin": syms["_copyin"],
+            "copyout": syms["_copyout"],
+            "current_proc": syms["_current_proc"],
+            "proc_is_translated": syms["_proc_is_translated"],
+            "sysctl_register_oid": syms["_sysctl_register_oid"],
+            "sysctl_register_oid_locked": syms["_sysctl_register_oid_locked"],
+            "sysctl_handle_int": syms["_sysctl_handle_int"],
+            "sysctl_handle_quad": syms["_sysctl_handle_quad"],
+            "sysctl_handle_string": syms["_sysctl_handle_string"],
+            "k_printf": syms["_printf"],
+            "vm_fault_internal_orig": vm_fault_internal_va,
+            "pmap_vtophys_fn": pmap_vtophys_va,
+            "k_arm64_commpage_ptr": arm64_commpage_ptr_va,
+            "k_vnops": syms["_vnops"],
+            "k_sysctl_sysctl_children": syms["_sysctl__sysctl_children"],
+            "k_sysctl_kern_children": syms["_sysctl__kern_children"],
+            "k_sysctl_hw_children": syms["_sysctl__hw_children"],
+            "k_sysctl_hw_opt_children": syms["_sysctl__hw_optional_children"],
+            "k_max_mem": syms["_max_mem"],
+            "k_random_cdevsw": syms["_random_cdevsw"],
+            "k_dev_root_ptr": dev_root_ptr_va,
+            "k_devfs_mutex": devfs_mutex_va,
+            "k_cave_base_sym": code_va,
+            "k_uu_dupfd_off_sym": code_va + uu_dupfd_off,
+            "ml_grade_binary_resume": ml_grade_va + 4,
+            "exec_imgact_cputype_resume": em_cpu_va + 4,
+            "load_unixthread_arm_resume": lu_cmp1_va + 4,
+            "load_unixthread_next_resume": lu_next_va,
+            "load_unixthread_pc_arm_resume": lu_pc_cmp1_va + 4,
+            "load_unixthread_pc_next_resume": lu_pc_next_va,
+            "amfi_policy_syscall_resume": amfi_pro_va + 4,
+            "sysctl_register_oid_early_resume": syms["_sysctl_register_oid_early"] + 4,
+            "sr_enter_arm64_resume": sre_cputype_bne_va + 4,
+            "sr_enter_x86_64_create": sre_create_va,
+            "sr_enter_x86_64_reject": sre_cputype_reject_va,
+            "load_segment_align_resume": ls_align_cmp_va + 4,
+            "map_segment_resume": map_seg_va + 4,
+            "ipc_validate_kmsg_resume": ipc_val_lsr_va + 4,
+        },
+    )
+    if len(ro_code) > code_budget or ro_bss > data_budget:
+        raise RuntimeError(f"rosetta_cave exceeded budget: code={len(ro_code):#x}/{code_budget:#x}, bss={ro_bss:#x}/{data_budget:#x}")
+
+    fk.patch_bytes(
+        "rosetta.cave_code",
+        code_va,
+        ro_code,
+        expected=(b"\x00" * len(ro_code)) if expected_code is not None else bytes(fk.buf[fk.va_to_off(code_va):fk.va_to_off(code_va) + len(ro_code)]),
+        note=f"Compiled rosetta_cave.c ({len(ro_code)} B code @ {code_va:#x}, {ro_bss} B bss @ {data_va:#x})",
+    )
+    fk.patch_u32(
+        "rosetta.ml_grade_binary",
+        ml_grade_va,
+        fk.encode_b(ml_grade_va, ro_syms["cave_ml_grade_binary"]),
+        expected_insn=0x52800188,
+        note="Accept CPU_TYPE_X86_64 (grade 1) in _ml_grade_binary",
+    )
+    fk.patch_u32(
+        "rosetta.exec_imgact_cputype",
+        em_cpu_va,
+        fk.encode_b(em_cpu_va, ro_syms["cave_exec_imgact_cputype_check"]),
+        expected_insn=0x6B14011F,
+        note="Treat CPU_TYPE_X86_64 as 64-bit addr/data in _exec_mach_imgact",
+    )
+    fk.patch_u32(
+        "rosetta.load_machfile_pmap_create",
+        lm_pmapcreate_bl_va,
+        fk.encode_b(lm_pmapcreate_bl_va, ro_syms["cave_load_machfile_pmap_create_tramp"]) | 0x80000000,
+        expected_insn=fk.read_u32(lm_pmapcreate_bl_va),
+        note="Set PMAP_CREATE_FORCE_4K_PAGES (0x10) on CPU_TYPE_X86_64 exec in _load_machfile",
+    )
+    fk.patch_u32(
+        "rosetta.vm_map_fork_pmap_create",
+        vf_pmapcreate_bl_va,
+        fk.encode_b(vf_pmapcreate_bl_va, ro_syms["cave_vm_map_fork_pmap_create_tramp"]) | 0x80000000,
+        expected_insn=fk.read_u32(vf_pmapcreate_bl_va),
+        note="Propagate PMAP_CREATE_FORCE_4K_PAGES across fork() in _vm_map_fork",
+    )
+    fk.patch_u32(
+        "rosetta.sr_enter_x86_64",
+        sre_cputype_bne_va,
+        fk.encode_b(sre_cputype_bne_va, ro_syms["cave_sr_enter_x86_64"]),
+        expected_insn=fk.read_u32(sre_cputype_bne_va),
+        note="Support CPU_TYPE_X86_64 shared region (0x7ff800000000, 32 GiB) in _vm_shared_region_enter",
+    )
+    for idx_ps, ps_va in enumerate(sre_pshift_vas):
+        fk.patch_u32(
+            f"rosetta.sr_enter_page_shift_{idx_ps}",
+            ps_va,
+            0xB85503A3,  # ldur w3, [x29, #-0xb0] (target_page_shift)
+            expected_insn=0x528001C3,  # mov w3, #0xe
+            note="Pass dynamic target_page_shift (12 for 4 KiB x86_64, 14 for arm64) to shared region submaps",
+        )
+    fk.patch_u32(
+        "rosetta.load_machfile_vm_map",
+        lm_vmcreate_bl_va,
+        fk.encode_b(lm_vmcreate_bl_va, ro_syms["cave_rosetta_vm_map_create_tramp"]) | 0x80000000,
+        expected_insn=fk.read_u32(lm_vmcreate_bl_va),
+        note="47-bit 4 KiB x86_64 vm_map + RO x86_64 commpage (0x7fffffe00000) + sysctl.proc_translated",
+    )
+    fk.patch_u32(
+        "rosetta.pmap_destroy_commpage",
+        pd_bl_va,
+        fk.encode_b(pd_bl_va, ro_syms["cave_pmap_destroy_internal"]) | 0x80000000,
+        expected_insn=fk.read_u32(pd_bl_va),
+        note="Unmap x86_64 commpage (0x7fffffe00000) before PPL _pmap_destroy_internal",
+    )
+    fk.patch_u32(
+        "rosetta.load_unixthread_x86",
+        lu_cmp1_va,
+        fk.encode_b(lu_cmp1_va, ro_syms["cave_load_unixthread_x86"]),
+        expected_insn=0x7100053F,
+        note="Accept x86_THREAD_STATE64 (flavor 4, count 42) SP loop in _load_unixthread",
+    )
+    fk.patch_u32(
+        "rosetta.load_unixthread_x86_pc",
+        lu_pc_cmp1_va,
+        fk.encode_b(lu_pc_cmp1_va, ro_syms["cave_load_unixthread_x86_pc"]),
+        expected_insn=0x710005DF,
+        note="Accept x86_THREAD_STATE64 (flavor 4, count 42) PC loop in _load_unixthread",
+    )
+    fk.patch_u32(
+        "rosetta.amfi_oahd_key_hash",
+        amfi_pro_va,
+        fk.encode_b(amfi_pro_va, ro_syms["cave_amfi_policy_syscall_tramp"]),
+        expected_insn=0xD503237F,
+        note="Handle AMFI _policy_syscall 0x5c (oahd key hash) & 0x5d (oahd-helper AOT sign) in rosetta_cave",
+    )
+    for idx_vf, vf_bl_va in enumerate(sleh_vf_bl_vas):
+        fk.patch_u32(
+            f"rosetta.sleh_4k_vm_fault_diag_{idx_vf}",
+            vf_bl_va,
+            fk.encode_b(vf_bl_va, ro_syms["cave_rosetta_vm_fault_diag_tramp"]) | 0x80000000,
+            expected_insn=fk.read_u32(vf_bl_va),
+            note="One-shot 8-fault 4 KiB MMU diagnostic in sleh_synchronous_data_abort (zero overhead for 16K)",
+        )
+    for idx_ls, ls_bl_va in enumerate(pm_load_seg_bl_vas):
+        fk.patch_u32(
+            f"rosetta.parse_machfile_load_segment_{idx_ls}",
+            ls_bl_va,
+            fk.encode_b(ls_bl_va, ro_syms["cave_load_segment_wrap"]) | 0x80000000,
+            expected_insn=fk.read_u32(ls_bl_va),
+            note="Track (map, vp) for software 4 KiB x86_64 segment loading on 16 KiB-only silicon",
+        )
+    fk.patch_u32(
+        "rosetta.load_segment_4k_align",
+        ls_align_cmp_va,
+        fk.encode_b(ls_align_cmp_va, ro_syms["cave_load_segment_align_check"]),
+        expected_insn=0x7100317F,
+        note="Allow 4 KiB segment alignment in _load_segment for x86_64 vm_maps on 16 KiB-only silicon",
+    )
+    fk.patch_u32(
+        "rosetta.map_segment_4k",
+        map_seg_va,
+        fk.encode_b(map_seg_va, ro_syms["cave_map_segment_tramp"]),
+        expected_insn=0xD503237F,
+        note="Copy-backed 4 KiB Mach-O segment mapping in _map_segment for x86_64 on 16 KiB-only silicon",
+    )
+    # Hook sysent[197] (_mmap) and sysent[74] (_mprotect) for 4 KiB Rosetta mappings on 16 KiB-only silicon
+    sysent_va, _ = _find_bsd_syscall_table(fk)
+    for sc_nr, sym_name in [(197, "cave_rosetta_mmap"), (74, "cave_rosetta_mprotect")]:
+        ent_va = sysent_va + sc_nr * 24
+        raw_q = fk.read_u64(ent_va)
+        if (raw_q >> 63) != 1:
+            raise AssertionError(f"Expected authenticated chained fixup at sysent[{sc_nr}] ({ent_va:#x})")
+        new_rel = ro_syms[sym_name] - fk.base_va
+        new_q = (raw_q & ~0x3FFFFFFF) | new_rel
+        fk.patch_bytes(
+            f"rosetta.sysent_{sc_nr}",
+            ent_va,
+            struct.pack("<Q", new_q),
+            expected=struct.pack("<Q", raw_q),
+            note=f"Retarget sysent[{sc_nr}] -> {sym_name} (2-insn bypass for native/hw4k; 4 KiB support on 16 KiB silicon)",
+        )
+    sro_early_va = syms["_sysctl_register_oid_early"]
+    fk.patch_u32(
+        "rosetta.sysctl_hw_mutable_anchors",
+        sro_early_va,
+        fk.encode_b(sro_early_va, ro_syms["cave_sysctl_register_oid_early_tramp"]),
+        expected_insn=0xB9401408,  # ldr w8, [x0, #0x14]
+        note="Install __anchor__(_hw) & __anchor__(_hw_optional) mutable sysctl lists at STARTUP_RANK_LAST",
+    )
+
+    # Retarget hw.machine (CTL_HW=6, HW_MACHINE=1) handler to return "arm64" natively
+    # and "x86_64" under Rosetta 2 (matching macOS; iPadOS XNU returns "iPad8,9").
+    hw_ch_va = syms["_sysctl__hw_children"]
+    k_dc = fk.entries["com.apple.kernel"].segments["__DATA_CONST"]
+    hw_machine_oid_va = None
+    for off in range(0, k_dc.filesize - 0x58, 8):
+        cand_va = k_dc.vmaddr + off
+        raw_p = fk.read_u64(cand_va)
+        if raw_p == 0:
+            continue
+        p_va = (fk.base_va + (raw_p & 0x3FFFFFFF)) if ((raw_p >> 63) & 1) else raw_p
+        if p_va != hw_ch_va:
+            continue
+        oid_num = struct.unpack_from("<i", fk.buf, fk.va_to_off(cand_va + 0x10))[0]
+        if oid_num != 1:
+            continue
+        raw_nm = fk.read_u64(cand_va + 0x28)
+        nm_va = (fk.base_va + (raw_nm & 0x3FFFFFFF)) if ((raw_nm >> 63) & 1) else (fk.base_va + (raw_nm & 0x3FFFFFFF))
+        try:
+            nm_off = fk.va_to_off(nm_va)
+            if fk.buf[nm_off:nm_off + 8] == b"machine\x00":
+                hw_machine_oid_va = cand_va
+                break
+        except KeyError:
+            continue
+    if hw_machine_oid_va is None:
+        raise LookupError("Could not locate static hw.machine sysctl_oid under _sysctl__hw_children")
+    hw_mach_hdl_slot = hw_machine_oid_va + 0x30
+    orig_hdl_q = fk.read_u64(hw_mach_hdl_slot)
+    if (orig_hdl_q >> 63) != 1:
+        raise AssertionError(f"Expected authenticated chained fixup at hw.machine oid_handler ({hw_mach_hdl_slot:#x})")
+    new_hdl_rel = ro_syms["cave_sysctl_hw_machine"] - fk.base_va
+    if not (0 <= new_hdl_rel < (1 << 30)):
+        raise ValueError(f"cave_sysctl_hw_machine offset {new_hdl_rel:#x} exceeds 30-bit fixup range")
+    new_hdl_q = (orig_hdl_q & ~0x3FFFFFFF) | new_hdl_rel
+    fk.patch_bytes(
+        "rosetta.sysctl_hw_machine",
+        hw_mach_hdl_slot,
+        struct.pack("<Q", new_hdl_q),
+        expected=struct.pack("<Q", orig_hdl_q),
+        note=f"Retarget hw.machine (uname -m) -> cave_sysctl_hw_machine ({ro_syms['cave_sysctl_hw_machine']:#x}: arm64 / x86_64)",
+    )
+    w_pm_beq = fk.read_u32(pm_cputype_beq_va)
+    disp_beq = (w_pm_beq >> 5) & 0x7FFFF
+    if disp_beq & (1 << 18):
+        disp_beq -= 1 << 19
+    fk.patch_u32(
+        "rosetta.parse_machfile_cputype",
+        pm_cputype_beq_va,
+        fk.encode_b(pm_cputype_beq_va, pm_cputype_beq_va + (disp_beq << 2)),
+        expected_insn=w_pm_beq,
+        note="Delegate _parse_machfile cputype validation to _ml_grade_binary (accepts x86_64 + arm64)",
+    )
+    fk.patch_u32(
+        "rosetta.parse_machfile_static_arm64",
+        pm_static_bne_va,
+        NOP,
+        expected_insn=fk.read_u32(pm_static_bne_va),
+        note="Allow static PIE arm64 MH_EXECUTE without MH_DYLDLINK (/usr/libexec/rosetta/runtime)",
+    )
+    w_pm_bne = fk.read_u32(pm_dylink_bne_va)
+    fk.patch_u32(
+        "rosetta.parse_machfile_dylinker_depth",
+        pm_dylink_bne_va,
+        (w_pm_bne & ~0xF) | 0x3,  # b.ne -> b.lo (allow depth == 1 and depth == 2 for Rosetta runtime)
+        expected_insn=w_pm_bne,
+        note="Allow MH_DYLINKER at depth 1 (/usr/lib/dyld) and depth 2 (/usr/libexec/rosetta/runtime)",
+    )
+    fk.patch_u32(
+        "rosetta.load_dylinker_keep_arch",
+        ld_bfxil_va,
+        NOP,
+        expected_insn=0x33005D1A,
+        note="Keep requested arch (x86_64 vs arm64) in _load_dylinker instead of forcing host arm64",
+    )
+    fk.patch_u32(
+        "rosetta.load_dylinker_path",
+        ld_strcmp_bl_va,
+        fk.encode_b(ld_strcmp_bl_va, ro_syms["cave_load_dylinker_strcmp"]) | 0x80000000,
+        expected_insn=fk.read_u32(ld_strcmp_bl_va),
+        note="Allow /usr/libexec/rosetta/runtime in _load_dylinker",
+    )
+    fk.patch_u32(
+        "rosetta.parse_machfile_load",
+        pm_ld_bl_va,
+        fk.encode_b(pm_ld_bl_va, ro_syms["cave_load_dylinker_or_rosetta"]) | 0x80000000,
+        expected_insn=fk.read_u32(pm_ld_bl_va),
+        note="Load /usr/libexec/rosetta/runtime after x86_64 dyld in _parse_machfile",
+    )
+    fk.patch_u32(
+        "rosetta.exec_post_dyld",
+        em_prefault_bl_va,
+        fk.encode_b(em_prefault_bl_va, ro_syms["cave_exec_post_dyld_tramp"]) | 0x80000000,
+        expected_insn=fk.read_u32(em_prefault_bl_va),
+        note="Set P_LTRANSLATED, open main/dyld fds, and push Rosetta stack words in _exec_mach_imgact",
+    )
+
+    # 4. Mach trap #-108 (_thread_set_x86_64_compat_trap): KERN_SUCCESS (0) no-op on ARMv8.3-A
+    mtt_108 = syms["_mach_trap_table"] + 108 * 24
+    orig_hdr = fk.read_u64(mtt_108)
+    orig_fn = fk.read_u64(mtt_108 + 8)
+    new_fn = (orig_fn & ~0x3FFFFFFF) | ((ro_syms["cave_thread_set_x86_64_compat_trap"] - fk.base_va) & 0x3FFFFFFF)
+    fk.patch_bytes(
+        "rosetta.mach_trap_108_hdr",
+        mtt_108,
+        struct.pack("<Q", 0x0000000000010101),  # arg_count=1, u32_words=1, munge_flag=1
+        expected=struct.pack("<Q", orig_hdr),
+        note="Configure Mach trap #-108 (thread_set_x86_64_compat_trap) arg metadata",
+    )
+    fk.patch_bytes(
+        "rosetta.mach_trap_108_fn",
+        mtt_108 + 8,
+        struct.pack("<Q", new_fn),
+        expected=struct.pack("<Q", orig_fn),
+        note=f"Wire Mach trap #-108 -> cave_thread_set_x86_64_compat_trap ({ro_syms['cave_thread_set_x86_64_compat_trap']:#x})",
+    )
+
+    # 4b. Mach trap #-10 (__kernelrpc_mach_vm_allocate_trap): handle 4 KiB-aligned VM_FLAGS_FIXED
+    #     for translated tasks on 16 KiB-only silicon (prevents AOT reservation collision).
+    mtt_10 = syms["_mach_trap_table"] + 10 * 24
+    orig_fn_10 = fk.read_u64(mtt_10 + 8)
+    new_fn_10 = (orig_fn_10 & ~0x3FFFFFFF) | ((ro_syms["cave_rosetta_mach_vm_allocate_trap"] - fk.base_va) & 0x3FFFFFFF)
+    fk.patch_bytes(
+        "rosetta.mach_trap_10_fn",
+        mtt_10 + 8,
+        struct.pack("<Q", new_fn_10),
+        expected=struct.pack("<Q", orig_fn_10),
+        note=f"Wire Mach trap #-10 -> cave_rosetta_mach_vm_allocate_trap ({ro_syms['cave_rosetta_mach_vm_allocate_trap']:#x})",
+    )
+
+    # 4c. Preserve EL0 x18 across syscalls/interrupts/exceptions (matching macOS CONFIG_ROSETTA):
+    #     iPadOS exception_return_unint already saves x18 via `stp x18, x19, [x0, #0x98]`,
+    #     but restores only `ldr x19, [x0, #0xa0]`. Patch to `ldp x18, x19, [x0, #0x98]` (0xa949cc12).
+    k_texec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    x18_hits: list[int] = []
+    tex_fo = fk.va_to_off(k_texec.vmaddr)
+    for off in range(0, min(k_texec.filesize, 0x20000) - 12, 4):
+        w0, w1, w2 = struct.unpack_from("<III", fk.buf, tex_fo + off)
+        if w0 == 0xA947BC0E and w1 == 0xF9405013 and w2 == 0xA94AD414:
+            x18_hits.append(k_texec.vmaddr + off + 4)
+    if len(x18_hits) != 1:
+        raise LookupError(f"Expected 1 EL0 exception_return x19 restore site, got {len(x18_hits)}")
+    fk.patch_u32(
+        "rosetta.preserve_el0_x18",
+        x18_hits[0],
+        0xA949CC12,  # ldp x18, x19, [x0, #0x98]
+        expected_insn=0xF9405013,  # ldr x19, [x0, #0xa0]
+        note="Preserve EL0 x18 (Rosetta thread context register) across syscalls/exceptions (matching macOS)",
+    )
+    fk.patch_u32(
+        "rosetta.ipc_validate_kmsg_policy",
+        ipc_val_lsr_va,
+        fk.encode_b(ipc_val_lsr_va, ro_syms["cave_ipc_validate_kmsg_policy"]),
+        expected_insn=0xD368FE97,  # lsr x23, x20, #0x28
+        note="Match macOS IPC_POLICY_TRANSLATED (0x40) in _ipc_validate_kmsg_header_from_user (prevents KOBJECT_REPLY_PORT_SEMANTICS EXC_GUARD in Rosetta)",
+    )
+
+    # 5. Install real 4 KiB hardware TTBR0_EL1 page tables in __PPLTEXT trailing slack
+    patch_pmap_4k(fk, cave_dir, syms, ppl_table_va, arm64_commpage_ptr_va, pmap_vtophys_va)
+
+
+def patch_pmap_4k(
+    fk: FilesetKernel,
+    cave_dir: Path,
+    syms: dict[str, int],
+    ppl_table_va: int,
+    arm64_commpage_ptr_va: int,
+    pmap_vtophys_va: int,
+) -> None:
+    """Install 4 KiB hardware TTBR0_EL1 page tables in __PPLTEXT slack for Rosetta 2.
+
+    Compiles `kernel_caves/pmap_4k_cave.c` (0 bytes of .bss) into the trailing zero-padded
+    executable slack of `com.apple.kernel.__PPLTEXT` and hooks PPL pmap operations strictly
+    when `pmap->is_4k` (`[pmap + 0xca]`) is non-zero.
+    """
+    ppl = fk.entries["com.apple.kernel"].segments["__PPLTEXT"]
+
+    def ppl_h(idx: int) -> int:
+        return fk.base_va + (fk.read_u64(ppl_table_va + idx * 8) & 0xFFFFFFFF)
+
+    def decode_bl(va: int) -> int:
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) not in (0x94000000, 0x14000000):
+            raise AssertionError(f"Expected b/bl at {va:#x}, got {w:#x}")
+        imm = w & 0x03FFFFFF
+        if imm & 0x02000000:
+            imm -= 0x04000000
+        return va + (imm << 2)
+
+    def decode_adrp_ldr_or_add(va: int) -> int:
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        if (w0 & 0x9F000000) != 0x90000000:
+            raise AssertionError(f"Expected adrp at {va:#x}, got {w0:#x}")
+        imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        page = (va & ~0xFFF) + (imm << 12)
+        if (w1 & 0xFFC00000) == 0xF9400000:  # ldr xR, [xN, #imm*8]
+            return page + (((w1 >> 10) & 0xFFF) * 8)
+        if (w1 & 0xFFC00000) == 0x91000000:  # add xR, xN, #imm
+            return page + ((w1 >> 10) & 0xFFF)
+        raise AssertionError(f"Expected ldr/add after adrp at {va + 4:#x}, got {w1:#x}")
+
+    h_fast_fault = ppl_h(0)
+    h_wiring = ppl_h(7)
+    h_create = ppl_h(8)
+    h_destroy = ppl_h(9)
+    h_enter = ppl_h(10)
+    h_commpage = ppl_h(13)
+    h_is_empty = ppl_h(14)
+    h_nest = ppl_h(17)
+    h_page_prot = ppl_h(18)
+    h_protect = ppl_h(19)
+    h_query_info = ppl_h(20)
+    h_query_res = ppl_h(21)
+    h_remove = ppl_h(23)
+    h_switch = ppl_h(28)
+    h_unnest = ppl_h(32)
+
+    # 1. Discover internal hooks inside pmap_create_options_internal (PPL[8])
+    create_mask_va = None
+    create_set4k_va = None
+    ppl_write_begin_va = None
+    ppl_write_end_va = None
+    for off in range(0, 0x160, 4):
+        va = h_create + off
+        w = fk.read_u32(va)
+        if w == 0x128018A8 and fk.read_u32(va + 4) == 0x0A080048:
+            create_mask_va = va
+        if w == 0x39032668:  # strb w8, [x19, #0xc9]
+            create_set4k_va = va
+        if w == 0xB9000297:  # str w23, [x20]
+            ppl_write_begin_va = decode_bl(va - 4)
+            ppl_write_end_va = decode_bl(va + 12)
+    if None in (create_mask_va, create_set4k_va, ppl_write_begin_va, ppl_write_end_va):
+        raise LookupError(f"pmap_4k: missing pmap_create anchors ({create_mask_va}, {create_set4k_va}, {ppl_write_begin_va}, {ppl_write_end_va})")
+
+    # 2. Discover pmap_switch_user_ttb hook, set_ttbr0, and k_invalid_ttep_ptr in PPL[28]
+    switch_hook_va = None
+    set_ttbr0_va = None
+    invalid_ttep_ptr_va = None
+    for off in range(0x200, 0x380, 4):
+        va = h_switch + off
+        if (
+            fk.read_u32(va) == 0xF9400408            # ldr x8, [x0, #8]
+            and fk.read_u32(va + 8) == 0x79417809    # ldrh w9, [x0, #0xbc]
+            and fk.read_u32(va + 12) == 0xAA09C100   # orr x0, x8, x9, lsl #48
+        ):
+            switch_hook_va = va
+            set_ttbr0_va = decode_bl(va + 16)
+            invalid_ttep_ptr_va = decode_adrp_ldr_or_add(va + 24)
+            break
+    if None in (switch_hook_va, set_ttbr0_va, invalid_ttep_ptr_va):
+        raise LookupError("pmap_4k: missing pmap_switch_user_ttb anchors")
+
+    # 3. Discover hooks & globals inside pmap_enter_options_internal (PPL[10])
+    enter_offmask_va = None
+    enter_walk_va = None
+    enter_walk_found_va = None
+    enter_walk_miss_va = None
+    enter_expand_bl_va = None
+    pmap_expand_va = None
+    enter_l3idx_va = None
+    kvtophys_va = None
+    pmap_remove_range_va = None
+    vm_first_phys_ptr_va = None
+    vm_last_phys_ptr_va = None
+    pv_head_table_ptr_va = None
+    pp_attr_table_ptr_va = None
+    for off in range(0, 0x700, 4):
+        va = h_enter + off
+        w = fk.read_u32(va)
+        if enter_offmask_va is None and w == 0xF9405908 and fk.read_u32(va + 4) == 0xEA13011F:
+            enter_offmask_va = va
+        if (
+            enter_walk_va is None
+            and w == 0x39432688                      # ldrb w8, [x20, #0xc9]
+            and fk.read_u32(va + 4) == 0x7100051F    # cmp w8, #1
+        ):
+            enter_walk_va = va
+            for s in range(0x20, 0x60, 4):
+                w_cb = fk.read_u32(va + s)
+                if (w_cb & 0xFF00001F) == 0xB5000000:  # cbnz x0, found
+                    disp = (w_cb >> 5) & 0x7FFFF
+                    if disp & (1 << 18):
+                        disp -= 1 << 19
+                    enter_walk_found_va = (va + s) + (disp << 2)
+                    enter_walk_miss_va = va + s + 4
+                    break
+        if enter_expand_bl_va is None and w == 0x52800063 and (fk.read_u32(va + 4) & 0xFC000000) == 0x94000000:
+            enter_expand_bl_va = va + 4
+            pmap_expand_va = decode_bl(va + 4)
+        if enter_l3idx_va is None and w == 0xD34E6268:  # ubfx x8, x19, #0xe, #0xb
+            enter_l3idx_va = va
+        if kvtophys_va is None and w == 0xAA1B03E0 and (fk.read_u32(va + 4) & 0xFC000000) == 0x94000000:
+            kvtophys_va = decode_bl(va + 4)
+        if pmap_remove_range_va is None and w == 0x91002363 and fk.read_u32(va + 4) == 0xAA1403E0:
+            pmap_remove_range_va = decode_bl(va + 16)
+        if (
+            vm_first_phys_ptr_va is None
+            and off > 0x500
+            and (w & 0x9F000000) == 0x90000000
+            and (fk.read_u32(va + 4) & 0xFFC00000) == 0xF9400000
+            and (fk.read_u32(va + 8) & 0x9F000000) == 0x90000000
+            and (fk.read_u32(va + 12) & 0xFFC00000) == 0xF9400000
+            and fk.read_u32(va + 16) == 0xEB1602E9   # subs x9, x23, x22
+            and fk.read_u32(va + 20) == 0xFA4822E2   # ccmp x23, x8, #2, hs
+        ):
+            vm_first_phys_ptr_va = decode_adrp_ldr_or_add(va)
+            vm_last_phys_ptr_va = decode_adrp_ldr_or_add(va + 8)
+        if (
+            pp_attr_table_ptr_va is None
+            and vm_first_phys_ptr_va is not None
+            and (w & 0x9F000000) == 0x90000000
+            and (fk.read_u32(va + 4) & 0xFFC00000) == 0xF9400000
+            and fk.read_u32(va + 8) == 0xD34DFD08    # lsr x8, x8, #0xd
+        ):
+            pp_attr_table_ptr_va = decode_adrp_ldr_or_add(va)
+        if (
+            pv_head_table_ptr_va is None
+            and pp_attr_table_ptr_va is not None
+            and (w & 0x9F000000) == 0x90000000
+            and (fk.read_u32(va + 4) & 0xFFC00000) == 0xF9400000
+            and (fk.read_u32(va + 8) & 0xFFFF0000) == 0xD34E0000  # ubfx x*, x*, #0xe, ...
+        ):
+            pv_head_table_ptr_va = decode_adrp_ldr_or_add(va)
+    if None in (
+        enter_offmask_va, enter_walk_va, enter_walk_found_va, enter_walk_miss_va,
+        enter_expand_bl_va, pmap_expand_va, enter_l3idx_va, kvtophys_va,
+        pmap_remove_range_va, vm_first_phys_ptr_va, vm_last_phys_ptr_va,
+        pv_head_table_ptr_va, pp_attr_table_ptr_va,
+    ):
+        raise LookupError(
+            f"pmap_4k: missing pmap_enter anchors (offmask={enter_offmask_va}, walk={enter_walk_va}, "
+            f"expand={pmap_expand_va}, l3={enter_l3idx_va}, kv={kvtophys_va}, rm={pmap_remove_range_va}, "
+            f"phys=({vm_first_phys_ptr_va},{vm_last_phys_ptr_va}), pv={pv_head_table_ptr_va}, pp={pp_attr_table_ptr_va})"
+        )
+
+    # 4. Discover pmap_tt_allocate & pmap_tt_init from pmap_expand
+    pmap_tt_alloc_va = None
+    pmap_tt_init_va = None
+    for off in range(0xE0, 0x260, 4):
+        va = pmap_expand_va + off
+        w = fk.read_u32(va)
+        if pmap_tt_alloc_va is None and w == 0xD10163A1 and fk.read_u32(va + 4) == 0xAA1403E0:
+            pmap_tt_alloc_va = decode_bl(va + 16)
+        if pmap_tt_init_va is None and w == 0x52800004 and (fk.read_u32(va + 4) & 0xFC000000) == 0x94000000:
+            pmap_tt_init_va = decode_bl(va + 4)
+    if None in (pmap_tt_alloc_va, pmap_tt_init_va):
+        raise LookupError(f"pmap_4k: missing pmap_expand helpers ({pmap_tt_alloc_va}, {pmap_tt_init_va})")
+
+    # 5. Discover pmap_remove_range_options & TLBI hook from pmap_remove_range
+    pmap_remove_range_opts_va = None
+    rm_tlbi_va = None
+    rm_tlbi_done_va = None
+    for off in range(0, 0xF0, 4):
+        va = pmap_remove_range_va + off
+        w = fk.read_u32(va)
+        if pmap_remove_range_opts_va is None and (w & 0xFC000000) == 0x94000000:
+            pmap_remove_range_opts_va = decode_bl(va)
+        if rm_tlbi_va is None and w == 0x394326AB:  # ldrb w11, [x21, #0xc9]
+            rm_tlbi_va = va
+        if rm_tlbi_done_va is None and w == 0xD5033FDF:  # isb
+            rm_tlbi_done_va = va + 4
+    if None in (pmap_remove_range_opts_va, rm_tlbi_va, rm_tlbi_done_va):
+        raise LookupError("pmap_4k: missing pmap_remove_range anchors")
+
+    # 6. Discover pmap_tt_deallocate from PPL[23] (pmap_remove_options_internal)
+    pmap_tt_dealloc_va = None
+    for off in range(0x200, 0x320, 4):
+        va = h_remove + off
+        if fk.read_u32(va) == 0x52800045 and (fk.read_u32(va + 4) & 0xFC000000) == 0x94000000:  # mov w5,#2 ; bl
+            wrapper_va = decode_bl(va + 4)
+            # Find tail `b pmap_tt_deallocate` right after `brk #0xc471` inside wrapper
+            for woff in range(0x60, 0xE0, 4):
+                wva = wrapper_va + woff
+                if fk.read_u32(wva) == 0xD4388E20 and (fk.read_u32(wva + 4) & 0xFC000000) == 0x14000000:
+                    pmap_tt_dealloc_va = decode_bl(wva + 4)
+                    break
+            break
+    if pmap_tt_dealloc_va is None:
+        raise LookupError("pmap_4k: could not locate pmap_tt_deallocate")
+
+    # 7. Discover pmap_destroy hook (after atomic refcount 1->0) in PPL[9]
+    destroy_hook_va = None
+    for off in range(0xA0, 0x140, 4):
+        va = h_destroy + off
+        if fk.read_u32(va) == 0x39431268 and fk.read_u32(va + 4) == 0x7200011F:  # ldrb w8,[x19,#0xc4]; tst w8,#1
+            destroy_hook_va = va
+            break
+    if destroy_hook_va is None:
+        raise LookupError("pmap_4k: could not locate pmap_destroy commpage-unmap anchor")
+
+    # 8. Discover pmap_page_protect TLBI hook in PPL[18]
+    pp_tlbi_va = None
+    pp_tlbi_done_va = None
+    for off in range(0x800, 0xD00, 4):
+        va = h_page_prot + off
+        if fk.read_u32(va) == 0x3943250C and fk.read_u32(va + 4) == 0x7941790D:  # ldrb w12,[x8,#0xc9]; ldrh w13,[x8,#0xbc]
+            pp_tlbi_va = va
+            for s in range(0x70, 0xC0, 4):
+                if (fk.read_u32(va + s) & 0xFFFFFFE0) == 0xD50883A0:  # tlbi vale1is, xR
+                    # done is right after the loop's b.lo
+                    pp_tlbi_done_va = va + s + 16
+                    break
+            break
+    if None in (pp_tlbi_va, pp_tlbi_done_va):
+        raise LookupError("pmap_4k: could not locate pmap_page_protect TLBI anchor")
+
+    # 8b. Locate pmap_cs_authorize_cd_entry legacy CodeDirectory hooks (v=0x20000..0x20300,
+    #     e.g. Apple-signed /Library/Apple/usr/libexec/oah/libRosettaRuntime at v=0x20100).
+    cd_ver_va = cd_bad_ver_va = cd_ver_gt206_va = cd_too_short_va = cd_ver_ok_va = None
+    cd_team_va = cd_team_skip_va = cd_limit64_va = cd_limit64_skip_va = None
+    cd_execseg_va = cd_execseg_skip_va = None
+    for off in range(0, ppl.filesize - 0x600, 4):
+        va = ppl.vmaddr + off
+        if fk.read_u32(va) == 0x529BDF4A and fk.read_u32(va + 4) == 0x72A0418A:  # CSMAGIC_CODEDIRECTORY
+            for s in range(0x40, 0x180, 4):
+                vva = va + s
+                if (
+                    fk.read_u32(vva) == 0x52809FE8      # mov w8, #0x4ff
+                    and fk.read_u32(vva + 4) == 0x72A00048  # movk w8, #2, lsl #16
+                    and fk.read_u32(vva + 8) == 0x11040508  # add w8, w8, #0x101
+                    and fk.read_u32(vva + 12) == 0x6B08039F  # cmp w28, w8
+                ):
+                    w_bls = fk.read_u32(vva + 16)
+                    disp_bls = (w_bls >> 5) & 0x7FFFF
+                    if disp_bls & (1 << 18):
+                        disp_bls -= 1 << 19
+                    bad_va = (vva + 16) + disp_bls * 4
+                    w_blo = fk.read_u32(vva + 28)
+                    disp_blo = (w_blo >> 5) & 0x7FFFF
+                    if disp_blo & (1 << 18):
+                        disp_blo -= 1 << 19
+                    short_va = (vva + 28) + disp_blo * 4
+                    if (
+                        fk.read_u32(bad_va) == 0x52800060       # mov w0, #3
+                        and fk.read_u32(short_va) == 0x52800020  # mov w0, #1
+                        and fk.read_u32(vva + 32) == 0x39409728  # ldrb w8, [x25, #0x25]
+                    ):
+                        cd_ver_va = vva
+                        cd_bad_ver_va = bad_va
+                        cd_ver_gt206_va = vva + 20
+                        cd_too_short_va = short_va
+                        cd_ver_ok_va = vva + 32
+                        for t in range(0x200, 0x600, 4):
+                            tva = va + t
+                            tw = fk.read_u32(tva)
+                            if cd_team_va is None and tw == 0xB9403328:  # ldr w8, [x25, #0x30]
+                                w_cbz = fk.read_u32(tva + 4)
+                                if (w_cbz & 0xFF00001F) == 0x34000008:  # cbz w8, skip
+                                    d_cbz = (w_cbz >> 5) & 0x7FFFF
+                                    if d_cbz & (1 << 18):
+                                        d_cbz -= 1 << 19
+                                    cd_team_va = tva
+                                    cd_team_skip_va = (tva + 4) + d_cbz * 4
+                            elif cd_limit64_va is None and tw == 0xF9401F29:  # ldr x9, [x25, #0x38]
+                                cd_limit64_va = tva
+                                for u in range(8, 0x80, 4):
+                                    if (fk.read_u32(tva + u) & 0xFF00001F) == 0xB5000009:  # cbnz x9, ...
+                                        cd_limit64_skip_va = tva + u
+                                        break
+                            elif cd_execseg_va is None and tw == 0xA9442F2A:  # ldp x10, x11, [x25, #0x40]
+                                cd_execseg_va = tva
+                                for u in range(8, 0x60, 4):
+                                    if fk.read_u32(tva + u) == 0x390682A8:  # strb w8, [x21, #0x1a0]
+                                        cd_execseg_skip_va = tva + u + 4
+                                        break
+                        break
+            if cd_ver_va is not None:
+                break
+    if None in (
+        cd_ver_va, cd_bad_ver_va, cd_ver_gt206_va, cd_too_short_va, cd_ver_ok_va,
+        cd_team_va, cd_team_skip_va, cd_limit64_va, cd_limit64_skip_va,
+        cd_execseg_va, cd_execseg_skip_va,
+    ):
+        raise LookupError("pmap_4k: could not locate pmap_cs_authorize_cd_entry legacy CD anchors")
+
+    # 9. Allocate executable cave in __PPLTEXT trailing zero slack (0x3520 B available)
+    tail = ppl.filesize
+    while tail > 0 and fk.buf[ppl.fileoff + tail - 1] == 0:
+        tail -= 1
+    ppl_cave_off = (tail + 15) & ~15
+    ppl_cave_va = ppl.vmaddr + ppl_cave_off
+    ppl_cave_budget = ppl.vmsize - ppl_cave_off
+    if ppl_cave_budget < 0x1800:
+        raise RuntimeError(f"Insufficient __PPLTEXT slack for pmap_4k_cave: {ppl_cave_budget:#x} B")
+    raw_slack = fk.buf[ppl.fileoff + ppl_cave_off : ppl.fileoff + ppl.vmsize]
+    if any(b != 0 for b in raw_slack):
+        raise RuntimeError(f"__PPLTEXT slack at {ppl_cave_va:#x} is not zero-padded")
+
+    p4k_code, p4k_syms, p4k_bss = compile_cave(
+        cave_dir / "pmap_4k_cave.c",
+        code_va=ppl_cave_va,
+        data_va=ppl_cave_va + ppl_cave_budget,  # must have 0 bss
+        externals={
+            "ml_static_ptovirt": syms["_ml_static_ptovirt"],
+            "kvtophys": kvtophys_va,
+            "lck_rw_lock_exclusive": syms["_IORWLockWrite"],
+            "lck_rw_lock_shared": syms["_IORWLockRead"],
+            "lck_rw_done": syms["_lck_rw_done"],
+            "pmap_tt_allocate": pmap_tt_alloc_va,
+            "pmap_tt_init": pmap_tt_init_va,
+            "pmap_tt_deallocate": pmap_tt_dealloc_va,
+            "pmap_remove_range_options": pmap_remove_range_opts_va,
+            "pmap_enter_options_internal_orig": h_enter,
+            "pmap_expand_orig": pmap_expand_va,
+            "ppl_write_begin": ppl_write_begin_va,
+            "ppl_write_end": ppl_write_end_va,
+            "set_ttbr0": set_ttbr0_va,
+            "k_invalid_ttep_ptr": invalid_ttep_ptr_va,
+            "k_arm64_commpage_ptr": arm64_commpage_ptr_va,
+            "k_vm_first_phys_ptr": vm_first_phys_ptr_va,
+            "k_vm_last_phys_ptr": vm_last_phys_ptr_va,
+            "k_pp_attr_table_ptr": pp_attr_table_ptr_va,
+            "k_pv_head_table_ptr": pv_head_table_ptr_va,
+            "pmap_create_set_4k_resume": create_set4k_va + 4,
+            "pmap_enter_offmask_resume": enter_offmask_va + 4,
+            "pmap_enter_walk_resume": enter_walk_va + 4,
+            "pmap_enter_walk_found": enter_walk_found_va,
+            "pmap_enter_walk_miss": enter_walk_miss_va,
+            "pmap_enter_l3idx_resume": enter_l3idx_va + 4,
+            "pmap_remove_range_tlbi_resume": rm_tlbi_va + 4,
+            "pmap_remove_range_tlbi_done": rm_tlbi_done_va,
+            "pmap_page_protect_tlbi_resume": pp_tlbi_va + 4,
+            "pmap_page_protect_tlbi_done": pp_tlbi_done_va,
+            "pmap_remove_orig_resume": h_remove + 4,
+            "pmap_protect_orig_resume": h_protect + 4,
+            "pmap_destroy_orig_resume": destroy_hook_va + 4,
+            "pmap_insert_commpage_orig_resume": h_commpage + 4,
+            "pmap_is_empty_orig_resume": h_is_empty + 4,
+            "pmap_query_page_info_orig_resume": h_query_info + 4,
+            "pmap_query_resident_orig_resume": h_query_res + 4,
+            "pmap_change_wiring_orig_resume": h_wiring + 4,
+            "arm_force_fast_fault_orig_resume": h_fast_fault + 4,
+            "pmap_nest_orig_resume": h_nest + 4,
+            "pmap_unnest_orig_resume": h_unnest + 4,
+            "pmap_cs_cd_ver_ok": cd_ver_ok_va,
+            "pmap_cs_cd_ver_gt206": cd_ver_gt206_va,
+            "pmap_cs_cd_too_short": cd_too_short_va,
+            "pmap_cs_cd_bad_ver": cd_bad_ver_va,
+            "pmap_cs_cd_team_resume": cd_team_va + 4,
+            "pmap_cs_cd_team_skip": cd_team_skip_va,
+            "pmap_cs_cd_limit64_resume": cd_limit64_va + 4,
+            "pmap_cs_cd_limit64_skip": cd_limit64_skip_va,
+            "pmap_cs_cd_execseg_resume": cd_execseg_va + 4,
+            "pmap_cs_cd_execseg_skip": cd_execseg_skip_va,
+        },
+    )
+    if p4k_bss != 0:
+        raise RuntimeError(f"pmap_4k_cave.c must be stateless (0 BSS), got {p4k_bss} B")
+    if len(p4k_code) > ppl_cave_budget:
+        raise RuntimeError(f"pmap_4k_cave exceeded __PPLTEXT slack: {len(p4k_code):#x}/{ppl_cave_budget:#x}")
+
+    fk.patch_bytes(
+        "pmap4k.ppl_cave_code",
+        ppl_cave_va,
+        p4k_code,
+        expected=b"\x00" * len(p4k_code),
+        note=f"Compiled pmap_4k_cave.c ({len(p4k_code)} B) in __PPLTEXT slack @ {ppl_cave_va:#x}",
+    )
+
+    # 10. Install PPL hooks (all strictly gated on pmap->is_4k)
+    fk.patch_u32(
+        "pmap4k.create_accept_flag",
+        create_mask_va,
+        0x12801AA8,  # mov w8, #-0xd6 (allow PMAP_CREATE_FORCE_4K_PAGES = 0x10)
+        expected_insn=0x128018A8,
+        note="Allow PMAP_CREATE_FORCE_4K_PAGES (0x10) in pmap_create_options_internal",
+    )
+    fk.patch_u32(
+        "pmap4k.create_set_is_4k",
+        create_set4k_va,
+        fk.encode_b(create_set4k_va, p4k_syms["cave_pmap_create_set_4k"]),
+        expected_insn=0x39032668,
+        note="Set pmap->is_4k at [pmap+0xca] in pmap_create_options_internal",
+    )
+    fk.patch_u32(
+        "pmap4k.switch_user_ttb",
+        switch_hook_va,
+        fk.encode_b(switch_hook_va, p4k_syms["cave_pmap_switch_user_ttb"]),
+        expected_insn=0xF9400408,
+        note="Switch TCR_EL1.TG0 (0b00 <-> 0b10) with break-before-make on 4K <-> 16K context switch",
+    )
+    fk.patch_u32(
+        "pmap4k.enter_offmask",
+        enter_offmask_va,
+        fk.encode_b(enter_offmask_va, p4k_syms["cave_pmap_enter_offmask"]),
+        expected_insn=0xF9405908,
+        note="Accept 4 KiB-aligned VA & PA in pmap_enter_options_internal when pmap->is_4k",
+    )
+    fk.patch_u32(
+        "pmap4k.enter_walk",
+        enter_walk_va,
+        fk.encode_b(enter_walk_va, p4k_syms["cave_pmap_enter_walk"]),
+        expected_insn=0x39432688,
+        note="4-level L0->L1->L2->L3 walk in pmap_enter_options_internal when pmap->is_4k",
+    )
+    fk.patch_u32(
+        "pmap4k.enter_expand",
+        enter_expand_bl_va,
+        fk.encode_b(enter_expand_bl_va, p4k_syms["cave_pmap_enter_expand"]) | 0x80000000,
+        expected_insn=fk.read_u32(enter_expand_bl_va),
+        note="4-level L1/L2/L3 table expansion in pmap_enter_options_internal when pmap->is_4k",
+    )
+    fk.patch_u32(
+        "pmap4k.enter_l3idx",
+        enter_l3idx_va,
+        fk.encode_b(enter_l3idx_va, p4k_syms["cave_pmap_enter_l3idx"]),
+        expected_insn=0xD34E6268,
+        note="Use 4 KiB L3 index (va>>12)&0x1ff in pmap_enter_options_internal when pmap->is_4k",
+    )
+    fk.patch_u32(
+        "pmap4k.remove_range_tlbi",
+        rm_tlbi_va,
+        fk.encode_b(rm_tlbi_va, p4k_syms["cave_pmap_remove_range_tlbi"]),
+        expected_insn=0x394326AB,
+        note="Flush ASID on 4 KiB pmap_remove_range TLB invalidation",
+    )
+    fk.patch_u32(
+        "pmap4k.page_protect_tlbi",
+        pp_tlbi_va,
+        fk.encode_b(pp_tlbi_va, p4k_syms["cave_pmap_page_protect_tlbi"]),
+        expected_insn=0x3943250C,
+        note="Flush ASID on 4 KiB pmap_page_protect_options_internal TLB invalidation",
+    )
+    fk.patch_u32(
+        "pmap4k.destroy_pre",
+        destroy_hook_va,
+        fk.encode_b(destroy_hook_va, p4k_syms["cave_pmap_destroy_tramp"]),
+        expected_insn=0x39431268,
+        note="Tear down 4-level L1/L2/L3 tables on final pmap_destroy_internal",
+    )
+    # Locate write_pte() (in com.apple.kernel.__TEXT_EXEC, called by pmap_enter_options_internal)
+    # and its 16 KiB-masked TLBI block so we can flush exact 4 KiB subpages for pmap->is_4k.
+    write_pte_va = None
+    for off in range(0, ppl.filesize - 32, 4):
+        va = ppl.vmaddr + off
+        if fk.read_u32(va) == 0x92806388 and (fk.read_u32(va + 28) & 0xFC000000) == 0x94000000:
+            write_pte_va = decode_bl(va + 28)
+            break
+    if write_pte_va is None:
+        raise LookupError("pmap_4k: could not locate write_pte() call from pmap_enter_options_internal")
+    write_pte_tlbi_va = None
+    write_pte_dsb_va = None
+    for off in range(0x20, 0xA0, 4):
+        va = write_pte_va + off
+        if fk.read_u32(va) == 0x3943240D and fk.read_u32(va + 4) == 0x7941780E:
+            write_pte_tlbi_va = va
+            for s in range(0x20, 0x90, 4):
+                if fk.read_u32(va + s) == 0xD5033B9F:  # dsb ish
+                    write_pte_dsb_va = va + s
+                    break
+            break
+    if None in (write_pte_tlbi_va, write_pte_dsb_va):
+        raise LookupError(f"pmap_4k: could not locate write_pte TLBI site ({write_pte_tlbi_va}, {write_pte_dsb_va})")
+
+    # pmap_vtophys & write_pte run in BOTH normal kernel mode and PPL, so their 4 KiB
+    # caves MUST live in com.apple.kernel.__TEXT_EXEC (w6=0, dual kernel+PPL RX).
+    vtophys_budget = 0x100
+    vtophys_cave_va = fk.allocate_exec_cave(vtophys_budget, align=16, near_va=pmap_vtophys_va)
+    ke_te = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    if not (ke_te.vmaddr <= vtophys_cave_va < ke_te.vmaddr + ke_te.vmsize):
+        raise RuntimeError(f"pmap_vtophys_4k_cave allocated outside com.apple.kernel.__TEXT_EXEC: {vtophys_cave_va:#x}")
+
+    # Allow runtime TCR_EL1.TG0 switching (16 KiB <-> 4 KiB) by clearing bit 2
+    # (VMSA_LOCK_EL1_TCR_EL1 = 0x4) in VMSA_LOCK_EL1 (s3_4_c15_c1_2): 0x15 -> 0x11,
+    # matching Apple Silicon macOS (which keeps VBAR_EL1 / TTBR1_EL1 / SCTLR_EL1 locked
+    # while leaving TCR_EL1 writable for Rosetta 2 4 KiB page-granule switching).
+    vmsa_hits: list[tuple[int, int]] = []
+    for off in range(0, ke_te.filesize, 4):
+        va = ke_te.vmaddr + off
+        w = fk.read_u32(va)
+        if (w & 0xFFFFFFE0) == 0xD51CF140:  # msr s3_4_c15_c1_2, xR
+            reg = w & 0x1F
+            for back in range(4, 20, 4):
+                pw = fk.read_u32(va - back)
+                # movz xR/wR, #imm16 (sf=1 or 0, hw=0) with bit 2 (0x4) set in imm16
+                if (pw & 0x7FE0001F) == (0x52800000 | reg):
+                    imm16 = (pw >> 5) & 0xFFFF
+                    if imm16 & 0x4:
+                        vmsa_hits.append((va - back, pw))
+                        break
+    if len(vmsa_hits) != 1:
+        raise LookupError(f"pmap_4k: expected 1 VMSA_LOCK_EL1 TCR lock site, got {len(vmsa_hits)}")
+    vmsa_va, vmsa_orig = vmsa_hits[0]
+    fk.patch_u32(
+        "pmap4k.vmsa_lock_allow_tcr",
+        vmsa_va,
+        vmsa_orig & ~(0x4 << 5),
+        expected_insn=vmsa_orig,
+        note="Clear VMSA_LOCK_EL1.TCR_EL1 lock bit (0x15 -> 0x11, matching macOS) for Rosetta 4 KiB TG0 switching",
+    )
+    vt_code, vt_syms, vt_bss = compile_cave(
+        cave_dir / "pmap_vtophys_4k_cave.c",
+        code_va=vtophys_cave_va,
+        data_va=vtophys_cave_va + vtophys_budget,
+        externals={
+            "ml_static_ptovirt": syms["_ml_static_ptovirt"],
+            "pmap_vtophys_resume": pmap_vtophys_va + 4,
+            "write_pte_tlbi_resume": write_pte_tlbi_va + 4,
+            "write_pte_tlbi_done": write_pte_dsb_va,
+        },
+    )
+    if vt_bss != 0 or len(vt_code) > vtophys_budget:
+        raise RuntimeError(f"pmap_vtophys_4k_cave exceeded budget: code={len(vt_code):#x}, bss={vt_bss:#x}")
+    fk.patch_bytes(
+        "pmap4k.vtophys_cave_code",
+        vtophys_cave_va,
+        vt_code,
+        expected=b"\x00" * len(vt_code),
+        note=f"Compiled pmap_vtophys_4k_cave.c ({len(vt_code)} B) in com.apple.kernel.__TEXT_EXEC @ {vtophys_cave_va:#x}",
+    )
+    fk.patch_u32(
+        "pmap4k.vtophys",
+        pmap_vtophys_va,
+        fk.encode_b(pmap_vtophys_va, vt_syms["cave_pmap4k_vtophys_tramp"]),
+        expected_insn=0xF9400808,
+        note="4-level 4 KiB page-table walk in pmap_vtophys (in com.apple.kernel.__TEXT_EXEC for kernel+PPL RX)",
+    )
+    fk.patch_u32(
+        "pmap4k.write_pte_tlbi",
+        write_pte_tlbi_va,
+        fk.encode_b(write_pte_tlbi_va, vt_syms["cave_write_pte_tlbi_tramp"]),
+        expected_insn=0x3943240D,
+        note="Flush exact 4 KiB VA+ASID in write_pte() when pmap->is_4k (fixes stale 4 KiB subpage TLB)",
+    )
+    for pname, hva, sym in [
+        ("pmap4k.remove", h_remove, "cave_pmap_remove_tramp"),
+        ("pmap4k.protect", h_protect, "cave_pmap_protect_tramp"),
+        ("pmap4k.insert_commpage", h_commpage, "cave_pmap_insert_commpage_tramp"),
+        ("pmap4k.is_empty", h_is_empty, "cave_pmap_is_empty_tramp"),
+        ("pmap4k.query_page_info", h_query_info, "cave_pmap_query_page_info_tramp"),
+        ("pmap4k.query_resident", h_query_res, "cave_pmap_query_resident_tramp"),
+        ("pmap4k.change_wiring", h_wiring, "cave_pmap_change_wiring_tramp"),
+        ("pmap4k.arm_force_fast_fault", h_fast_fault, "cave_arm_force_fast_fault_tramp"),
+        ("pmap4k.nest", h_nest, "cave_pmap_nest_tramp"),
+        ("pmap4k.unnest", h_unnest, "cave_pmap_unnest_tramp"),
+    ]:
+        fk.patch_u32(
+            pname,
+            hva,
+            fk.encode_b(hva, p4k_syms[sym]),
+            expected_insn=0xD503237F,
+            note=f"Dispatch 4 KiB pmap to {sym} (native 16 KiB falls through in 2 insns)",
+        )
+
+    # 11. Allow 4 KiB-aligned vaddr/vsize/offset in pmap_cs_associate_internal_options
+    #     (matching macOS ARM64_16K_PAGES + Rosetta 4K; avoids PMAP_CS unaligned panic on x86_64 exec).
+    assoc_str_va = fk.find_cstring(b"pmap_cs_associate_internal_options\x00", "com.apple.kernel")
+    cs_assoc_tst_va = None
+    for off in range(0, ppl.filesize - 8, 4):
+        va = ppl.vmaddr + off
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        if (w0 & 0x9F000000) == 0x90000000 and (w1 & 0xFFC00000) == 0x91000000:
+            rd0 = w0 & 0x1F
+            rn1 = (w1 >> 5) & 0x1F
+            if rd0 == rn1:
+                immlo = (w0 >> 29) & 0x3
+                immhi = (w0 >> 5) & 0x7FFFF
+                imm = (immhi << 2) | immlo
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                page = (va & ~0xFFF) + (imm << 12)
+                if page + ((w1 >> 10) & 0xFFF) == assoc_str_va:
+                    for scan in range(8, 0x48, 4):
+                        tst_va = va + scan
+                        tw = fk.read_u32(tst_va)
+                        # tst xN, #0x3fff  (ands xzr, xN, #0x3fff -> imms=13, immr=0, N=1)
+                        if (tw & 0xFFFFFC1F) == 0xF240341F:
+                            cs_assoc_tst_va = tst_va
+                            break
+                    break
+    if cs_assoc_tst_va is None:
+        raise LookupError("Could not locate `tst xN, #0x3fff` in pmap_cs_associate_internal_options")
+    old_tst = fk.read_u32(cs_assoc_tst_va)
+    new_tst = (old_tst & ~0x0000FC00) | (11 << 10)  # tst xN, #0xfff (4 KiB page mask)
+    fk.patch_u32(
+        "pmap4k.cs_associate_4k_align",
+        cs_assoc_tst_va,
+        new_tst,
+        expected_insn=old_tst,
+        note="Accept 4 KiB-aligned vaddr/vsize/offset in pmap_cs_associate_internal_options",
+    )
+
+    # 12. Support legacy macOS CodeDirectory versions (v=0x20000..0x20300, e.g. Apple-signed
+    #     libRosettaRuntime at v=0x20100) in PPL pmap_cs_authorize_cd_entry.
+    for pname, hva, sym, exp, note in [
+        ("pmap4k.cs_cd_version", cd_ver_va, "cave_pmap_cs_cd_version", 0x52809FE8,
+         "Accept CodeDirectory v=0x20000..0x20300 with exact min header size in pmap_cs_authorize_cd_entry"),
+        ("pmap4k.cs_cd_team", cd_team_va, "cave_pmap_cs_cd_team", 0xB9403328,
+         "Skip teamOffset [cd+0x30] for CodeDirectory v < 0x20200 in pmap_cs_authorize_cd_entry"),
+        ("pmap4k.cs_cd_limit64", cd_limit64_va, "cave_pmap_cs_cd_limit64", 0xF9401F29,
+         "Skip codeLimit64 [cd+0x38] for CodeDirectory v < 0x20300 in pmap_cs_authorize_cd_entry"),
+        ("pmap4k.cs_cd_execseg", cd_execseg_va, "cave_pmap_cs_cd_execseg", 0xA9442F2A,
+         "Skip execSeg [cd+0x40..0x57] for CodeDirectory v < 0x20400 in pmap_cs_authorize_cd_entry"),
+    ]:
+        fk.patch_u32(pname, hva, fk.encode_b(hva, p4k_syms[sym]), expected_insn=exp, note=note)
 
 
 def patch_nosys_no_sigsys(fk: FilesetKernel, sc_map: dict[int, int]) -> None:
@@ -1532,7 +3732,7 @@ def patch_nosys_no_sigsys(fk: FilesetKernel, sc_map: dict[int, int]) -> None:
     Prevents macOS-only syscalls (identitysvc #293, sendfile #337, SysV IPC #251..265)
     from raising fatal SIGSYS; libmacos_compat.dylib handles sendfile/SysV in userspace.
     """
-    nosys_va = sc_map[293]  # identitysvc -> nosys in iPadOS 27.3
+    nosys_va = sc_map[293]  # identitysvc -> nosys in iPadOS
     # Verify `mov w4, #0xc (SIGSYS) ; mov x5, #0 ; bl psignal_with_reason ; mov w0, #0x4e (ENOSYS)`
     for off in range(0, 0x40, 4):
         va = nosys_va + off
@@ -1643,7 +3843,7 @@ def _find_apfs_fstab_sites(fk: FilesetKernel) -> dict[str, int]:
     hook_va = role_adrp + 20
 
     # Walk forward from hook_va for ready exit:
-    #   24C65: `ldr w26, [sp, #0x2c] ; add x0, x28, #0x80`
+    #   newer XNU: `ldr w26, [sp, #0x2c] ; add x0, x28, #0x80`
     #   23H131: `bl snprintf ; add x0, x28, #0x80 ; bl strlen`
     ready_va = None
     for off in range(0x80, 0x180, 4):
@@ -2443,7 +4643,7 @@ def patch_audit_and_csrctl_cave(
     corpse_site = _find_corpse_allowed_pid_bl(fk)
 
     code_budget = 0x2FC0
-    data_budget = 0x2300
+    data_budget = 0x1C00
     code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=sc_map[428])
     k_exec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
     if not (k_exec.vmaddr <= code_va and code_va + code_budget <= k_exec.vmaddr + k_exec.vmsize):
@@ -2484,12 +4684,42 @@ def patch_audit_and_csrctl_cave(
                     imm = wb & 0x03FFFFFF
                     if imm & (1 << 25):
                         imm -= 1 << 26
-                    avd_wrap_b_va = wrap_va + 12
-                    avd_create_va = avd_wrap_b_va + imm * 4
+                    avd_wrap_b_va = wrap_va + 4
+                    avd_create_va = (wrap_va + 12) + imm * 4
 
     # Compile xnu_parity_cave.c first (cave_csrctl, cave_proc_read_task_asid, cave_avd_create_decoder, cave_sendfile) so
     # macos_compat_cave.c stays comfortably inside the 12 KB gap.
     parity_src = cave_src.parent / "xnu_parity_cave.c"
+    # Locate _task_policy_set `cmp w1, #1 ; b.ne epilogue` right after `cmp w1, #9 ; b.gt ; sub w9, w1, #8 ; cmp w9, #2 ; b.hs`
+    tps_cat_va = None
+    tps_epi_va = None
+    tx_k = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    for off in range(0, tx_k.filesize - 20, 4):
+        va = tx_k.vmaddr + off
+        if (
+            fk.read_u32(va) == 0x7100243F      # cmp w1, #9
+            and (fk.read_u32(va + 4) & 0xFF00001F) == 0x5400000C  # b.gt
+            and fk.read_u32(va + 8) == 0x51002029   # sub w9, w1, #8
+            and fk.read_u32(va + 12) == 0x7100093F  # cmp w9, #2
+            and (fk.read_u32(va + 16) & 0xFF00001F) == 0x54000002  # b.hs
+        ):
+            w_bhs = fk.read_u32(va + 16)
+            disp = (w_bhs >> 5) & 0x7FFFF
+            if disp & (1 << 18):
+                disp -= 1 << 19
+            cat_va = (va + 16) + (disp << 2)
+            w_cmp1 = fk.read_u32(cat_va)
+            w_bne = fk.read_u32(cat_va + 4)
+            if w_cmp1 == 0x7100043F and (w_bne & 0xFF00001F) == 0x54000001:
+                edisp = (w_bne >> 5) & 0x7FFFF
+                if edisp & (1 << 18):
+                    edisp -= 1 << 19
+                tps_cat_va = cat_va
+                tps_epi_va = (cat_va + 4) + (edisp << 2)
+                break
+    if tps_cat_va is None or tps_epi_va is None:
+        raise LookupError("Could not locate _task_policy_set TASK_SUPPRESSION_POLICY hook site")
+
     parity_budget = 0x700
     parity_va = fk.allocate_exec_cave(parity_budget, align=16, near_va=code_va)
     parity_code, parity_syms, parity_bss = compile_cave(
@@ -2503,6 +4733,8 @@ def patch_audit_and_csrctl_cave(
             "dofileread": io_syms["dofileread_va"],
             "dofilewrite": io_syms["dofilewrite_va"],
             "k_avd_create_decoder": avd_create_va,
+            "task_policy_set_cat_resume": tps_cat_va + 8,
+            "task_policy_set_epilogue": tps_epi_va,
         },
     )
     if len(parity_code) > parity_budget or parity_bss != 0:
@@ -2514,20 +4746,27 @@ def patch_audit_and_csrctl_cave(
         expected=b"\x00" * len(parity_code),
         note=f"Compiled {parity_src.name} ({len(parity_code)} B code @ {parity_va:#x})",
     )
+    fk.patch_u32(
+        "mach.task_policy_set_suppression",
+        tps_cat_va,
+        fk.encode_b(tps_cat_va, parity_syms["cave_task_policy_set_compat"]),
+        expected_insn=0x7100043F,
+        note=f"Accept macOS TASK_SUPPRESSION/QOS_POLICY flavors (3,4,5,7) -> {parity_syms['cave_task_policy_set_compat']:#x}",
+    )
     if avd_sm_va is not None and avd_wrap_b_va is not None:
         fk.patch_bytes(
             "media.avd_create_decoder_sizes",
             avd_sm_va + 8,
-            struct.pack("<4I", 0, 464, 0, 200),
+            struct.pack("<4I", 0, 0xFFFFFFFF, 0, 0xFFFFFFFF),
             expected=struct.pack("<4I", 0, 456, 0, 192),
-            note="Widen AppleAVDUserClient::sMethods[0] (456/192 -> 464/200) for macOS VTDecoderXPCService",
+            note="Allow both native iPadOS (456/192) and macOS (464/200) AppleAVDUserClient::sMethods[0] sizes",
         )
         fk.patch_u32(
             "media.avd_create_decoder_shim",
             avd_wrap_b_va,
             fk.encode_b(avd_wrap_b_va, parity_syms["cave_avd_create_decoder"]),
-            expected_insn=fk.read_u32(avd_wrap_b_va),
-            note=f"Translate macOS AppleAVD createDecoder in/out (+8B) -> {parity_syms['cave_avd_create_decoder']:#x}",
+            expected_insn=0xF9401841,
+            note=f"Dual-ABI AppleAVD createDecoder (456/192 passthrough, 464/200 translate) -> {parity_syms['cave_avd_create_decoder']:#x}",
         )
 
     # Locate _ml_phys_write_data for STLUR* MAP_JIT write fallback (AT S1E0W + physmap store)
@@ -2580,12 +4819,12 @@ def patch_audit_and_csrctl_cave(
         "ipc_port_copyout_send": ipc_copyout_send_va,
         "ipc_kobject_copyin": ipc_kobj_copyin_va,
         "ipc_port_release_send": ipc_release_send_va,
-        "pspa_validate_3": pspa["val_3_va"],
-        "pspa_validate_next": pspa["val_next_va"],
-        "pspa_validate_err": pspa["val_err_va"],
-        "pspa_apply_3": pspa["app_3_va"],
-        "pspa_apply_next": pspa["app_next_va"],
-        "pspa_apply_err": pspa["app_err_va"],
+        "pspa_validate_3": pspa["val_3_va"] if pspa else code_va,
+        "pspa_validate_next": pspa["val_next_va"] if pspa else code_va,
+        "pspa_validate_err": pspa["val_err_va"] if pspa else code_va,
+        "pspa_apply_3": pspa["app_3_va"] if pspa else code_va,
+        "pspa_apply_next": pspa["app_next_va"] if pspa else code_va,
+        "pspa_apply_err": pspa["app_err_va"] if pspa else code_va,
         "k_get_threadtask": proc_helpers["get_threadtask_va"],
         "k_get_bsdtask_info": proc_helpers["get_bsdtask_info_va"],
         "k_kernel_task_ptr": proc_helpers["kernel_task_ptr_va"],
@@ -2742,8 +4981,6 @@ def patch_audit_and_csrctl_cave(
         sb_ext_budget = 0x600
         sb_ext_data_budget = 0x820
         sb_ext_va = fk.allocate_exec_cave(sb_ext_budget, align=16, near_va=code_va)
-        if not (k_exec.vmaddr <= sb_ext_va and sb_ext_va + sb_ext_budget <= k_exec.vmaddr + k_exec.vmsize):
-            raise RuntimeError(f"Sandbox ext cave {sb_ext_va:#x} fell outside com.apple.kernel.__TEXT_EXEC")
         sb_ext_data_va = fk.allocate_data_cave(sb_ext_data_budget, align=16)
         sb_ext_code, sb_ext_syms, sb_ext_bss = compile_cave(
             sb_ext_src,
@@ -2827,45 +5064,11 @@ def patch_audit_and_csrctl_cave(
     # 6c. In-kernel System V message queues (#258-261, #418-419) & legacy IPC
     #     multiplexers (#251 semsys, #252 msgsys) in sysv_msg_cave.c.
     if sc_map.get(258) == sc_map.get(0):
-        ka_hits: list[tuple[int, int]] = []
-        for off in range(0, k_exec.filesize - 24, 4):
-            va = k_exec.vmaddr + off
-            if (
-                fk.read_u32(va) == 0xAA0003E8       # mov x8, x0
-                and fk.read_u32(va + 4) == 0x52820002  # mov w2, #0x1000
-                and fk.read_u32(va + 8) == 0x72A003A2  # movk w2, #0x1d, lsl #16
-                and fk.read_u32(va + 12) == 0x33000822 # bfxil w2, w1, #0, #3
-            ):
-                w_adrp = fk.read_u32(va + 16)
-                w_add = fk.read_u32(va + 20)
-                if (w_adrp & 0x9F00001F) == 0x90000000 and (w_add & 0xFFC003FF) == 0x91000000:
-                    imm = (((w_adrp >> 5) & 0x7FFFF) << 2) | ((w_adrp >> 29) & 3)
-                    if imm & (1 << 20):
-                        imm -= 1 << 21
-                    heap_va = ((va + 16) & ~0xFFF) + (imm << 12) + ((w_add >> 10) & 0xFFF)
-                    ka_hits.append((va, heap_va))
-        if len(ka_hits) != 1:
-            raise LookupError(f"Expected 1 kalloc_data anchor, got {len(ka_hits)}")
-        kalloc_data_va, kheap_data_va = ka_hits[0]
-        kf_hits: list[int] = []
-        for off in range(0, k_exec.filesize - 20, 4):
-            va = k_exec.vmaddr + off
-            if fk.read_u32(va) == 0xAA0103E2 and fk.read_u32(va + 4) == 0xAA0003E1:
-                w_adrp = fk.read_u32(va + 8)
-                w_add = fk.read_u32(va + 12)
-                if (w_adrp & 0x9F00001F) == 0x90000000 and (w_add & 0xFFC003FF) == 0x91000000:
-                    imm = (((w_adrp >> 5) & 0x7FFFF) << 2) | ((w_adrp >> 29) & 3)
-                    if imm & (1 << 20):
-                        imm -= 1 << 21
-                    if ((va + 8) & ~0xFFF) + (imm << 12) + ((w_add >> 10) & 0xFFF) == kheap_data_va:
-                        kf_hits.append(va)
-        if len(kf_hits) != 1:
-            raise LookupError(f"Expected 1 kfree_data anchor for {kheap_data_va:#x}, got {len(kf_hits)}")
-        kfree_data_va = kf_hits[0]
+        kalloc_data_va, kfree_data_va = _find_kalloc_kfree_data(fk)
 
         msg_src = cave_src.parent / "sysv_msg_cave.c"
-        msg_budget = 0x900
-        msg_data_budget = 0x900
+        msg_budget = 0xa00
+        msg_data_budget = 0xa00
         msg_va = fk.allocate_exec_cave(msg_budget, align=16, near_va=code_va)
         msg_data_va = fk.allocate_data_cave(msg_data_budget, align=16)
         msg_code, msg_syms, msg_bss = compile_cave(
@@ -2879,6 +5082,7 @@ def patch_audit_and_csrctl_cave(
                 "bsd_wakeup": io_syms["wakeup_va"],
                 "k_kalloc_data": kalloc_data_va,
                 "k_kfree_data": kfree_data_va,
+                "k_proc_ucred": proc_ucred_va,
                 "cave_semctl": syms["cave_semctl"],
                 "cave_semget": syms["cave_semget"],
                 "cave_semop": syms["cave_semop"],
@@ -2925,12 +5129,21 @@ def patch_audit_and_csrctl_cave(
     )
 
     # 9. EL0 ARMv8.4/v8.5/v8.6 instruction emulator (FEAT_DIT, FEAT_SB, FEAT_ECV, FlagM, LRCPC2)
-    #    + companion cave (FEAT_FRINTTS: FRINT32Z/X, FRINT64Z/X) + rate-limited UART logger
+    #    + companion caves (FEAT_FRINTTS, FEAT_SHA512, FEAT_FHM) + rate-limited UART logger
     ext_src = cave_src.parent / "arm64_emu_ext_cave.c"
-    ext_budget = 0x800
-    ext_va = fk.allocate_exec_cave(ext_budget, align=16, near_va=code_va)
-    if not (k_exec.vmaddr <= ext_va and ext_va + ext_budget <= k_exec.vmaddr + k_exec.vmsize):
-        raise RuntimeError(f"Ext emu cave {ext_va:#x} fell outside com.apple.kernel.__TEXT_EXEC")
+    ext_budget = 0x6C0
+    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    if bb is not None and "__TEXT_EXEC" in bb.segments:
+        # Place at +0x4000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
+        # (416 KiB ROX; +0x100 rosetta, +0x1000 sysv_shm, +0x2000 arm64_emu_fhm + DotProd,
+        # +0x3000 volfs, +0x4000 arm64_emu_ext) and register in _allocated_caves so kextport
+        # skips these pages cleanly while freeing com.apple.kernel.__TEXT_EXEC slack.
+        ext_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x4000 + 15) & ~15
+        fk._allocated_caves.append((ext_va, ext_va + ext_budget))
+        ext_expected: bytes | None = None
+    else:
+        ext_va = fk.allocate_exec_cave(ext_budget, align=16, near_va=code_va)
+        ext_expected = b"\x00" * ext_budget
     ext_code, ext_syms, ext_bss = compile_cave(
         ext_src,
         code_va=ext_va,
@@ -2949,15 +5162,49 @@ def patch_audit_and_csrctl_cave(
         "cave.arm64_emu_ext_code",
         ext_va,
         ext_code,
-        expected=b"\x00" * len(ext_code),
-        note=f"Compiled {ext_src.name} ({len(ext_code)} B code, FEAT_FRINTTS, FEAT_SHA512, FEAT_LRCPC2)",
+        expected=ext_expected[: len(ext_code)] if ext_expected is not None else None,
+        note=f"Compiled {ext_src.name} ({len(ext_code)} B code, FEAT_FRINTTS/SHA512/LRCPC2)",
+    )
+    fhm_src = cave_src.parent / "arm64_emu_fhm_cave.c"
+    fhm_budget = 0x3000
+    if bb is not None and "__TEXT_EXEC" in bb.segments:
+        # Place at +0x7000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
+        # (416 KiB ROX; +0x100 rosetta, +0x1000 sysv_shm, +0x3000 volfs, +0x4000
+        # arm64_emu_ext, +0x5000 xml_ent, +0x7000..+0x9fff arm64_emu_fhm + NEON DotProd)
+        # and register in _allocated_caves so kextport skips these pages cleanly.
+        fhm_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x7000 + 15) & ~15
+        fk._allocated_caves.append((fhm_va, fhm_va + fhm_budget))
+        fhm_expected: bytes | None = None
+    else:
+        fhm_va = fk.allocate_exec_cave(fhm_budget, align=16, near_va=code_va)
+        fhm_expected = b"\x00" * fhm_budget
+    fhm_code, fhm_syms, fhm_bss = compile_cave(
+        fhm_src,
+        code_va=fhm_va,
+        data_va=data_va + bss_sz,
+        externals={
+            "copyin": copyin_va,
+            "ml_sign_thread_state": externals["ml_sign_thread_state"],
+            "sleh_undef_prev_trampoline": ext_syms["arm64_emu_ext_trampoline"],
+            "sleh_sync_clean_exit": externals["sleh_sync_clean_exit"],
+        },
+        extra_cflags=["-O2"],
+    )
+    if len(fhm_code) > fhm_budget or fhm_bss != 0:
+        raise RuntimeError(f"FHM emu cave exceeded budget: code={len(fhm_code):#x}, bss={fhm_bss:#x}")
+    fk.patch_bytes(
+        "cave.arm64_emu_fhm_code",
+        fhm_va,
+        fhm_code,
+        expected=fhm_expected[: len(fhm_code)] if fhm_expected is not None else None,
+        note=f"Compiled {fhm_src.name} ({len(fhm_code)} B code, FEAT_FHM)",
     )
     fk.patch_u32(
         "arm64.emulate_armv84_ec0",
         sleh["undef_bl_va"],
-        fk.encode_b(sleh["undef_bl_va"], ext_syms["arm64_emu_ext_trampoline"], link=True),
+        fk.encode_b(sleh["undef_bl_va"], fhm_syms["arm64_emu_fhm_trampoline"], link=True),
         expected_insn=fk.read_u32(sleh["undef_bl_va"]),
-        note=f"Emulate ARMv8.4/v8.5/v8.6 EL0 EC=0x00 traps (ext -> main) -> {ext_syms['arm64_emu_ext_trampoline']:#x}",
+        note=f"Emulate ARMv8.4/v8.5/v8.6 EL0 EC=0x00 traps (fhm -> ext -> main) -> {fhm_syms['arm64_emu_fhm_trampoline']:#x}",
     )
     fk.patch_u32(
         "arm64.emulate_armv84_ec18",
@@ -2966,13 +5213,17 @@ def patch_audit_and_csrctl_cave(
         expected_insn=0xF9408660,  # ldr x0, [x19, #0x108]
         note=f"Emulate ARMv8.4/v8.5/v8.6 EL0 EC=0x18 MSR/MRS traps + log unhandled SIGILL -> {syms['sleh_msr_trap_trampoline']:#x}",
     )
-    fk.patch_u32(
-        "diag.sleh_sigtrap_log",
-        sleh["brk_bl_va"],
-        fk.encode_b(sleh["brk_bl_va"], syms["sleh_brk_diag_trampoline"], link=True),
-        expected_insn=fk.read_u32(sleh["brk_bl_va"]),
-        note=f"Log early EL0 SIGTRAP PC/LR/ESR to UART -> {syms['sleh_brk_diag_trampoline']:#x}",
-    )
+    import os
+
+    diag_hooks = os.environ.get("MACOSONIPAD_DIAG_HOOKS", "0") == "1"
+    if diag_hooks:
+        fk.patch_u32(
+            "diag.sleh_sigtrap_log",
+            sleh["brk_bl_va"],
+            fk.encode_b(sleh["brk_bl_va"], syms["sleh_brk_diag_trampoline"], link=True),
+            expected_insn=fk.read_u32(sleh["brk_bl_va"]),
+            note=f"Log early EL0 SIGTRAP PC/LR/ESR to UART -> {syms['sleh_brk_diag_trampoline']:#x}",
+        )
 
     # 10. Block userspace RB_PANIC (0x0800) in sys_reboot (#55) so daemons cannot halt the live kernel
     fk.patch_u32(
@@ -3016,20 +5267,21 @@ def patch_audit_and_csrctl_cave(
     )
 
     # 14. Support PSPA_AU_SESSION (port_type == 2) in exec_handle_port_actions (launchctl asuser / posix_spawnattr_setauditsessionport_np)
-    fk.patch_u32(
-        "bsd.pspa_validate_au_session",
-        pspa["val_cmp_va"],
-        fk.encode_b(pspa["val_cmp_va"], syms["pspa_validate_2_trampoline"]),
-        expected_insn=0x71000D9F,  # cmp w12, #3
-        note=f"Allow PSPA_AU_SESSION (2) in exec_handle_port_actions validate loop -> {syms['pspa_validate_2_trampoline']:#x}",
-    )
-    fk.patch_u32(
-        "bsd.pspa_apply_au_session",
-        pspa["app_cmp_va"],
-        fk.encode_b(pspa["app_cmp_va"], syms["pspa_apply_2_trampoline"]),
-        expected_insn=0x71000D1F,  # cmp w8, #3
-        note=f"Apply PSPA_AU_SESSION (2) audit session join in exec_handle_port_actions -> {syms['pspa_apply_2_trampoline']:#x}",
-    )
+    if pspa is not None:
+        fk.patch_u32(
+            "bsd.pspa_validate_au_session",
+            pspa["val_cmp_va"],
+            fk.encode_b(pspa["val_cmp_va"], syms["pspa_validate_2_trampoline"]),
+            expected_insn=0x71000D9F,  # cmp w12, #3
+            note=f"Allow PSPA_AU_SESSION (2) in exec_handle_port_actions validate loop -> {syms['pspa_validate_2_trampoline']:#x}",
+        )
+        fk.patch_u32(
+            "bsd.pspa_apply_au_session",
+            pspa["app_cmp_va"],
+            fk.encode_b(pspa["app_cmp_va"], syms["pspa_apply_2_trampoline"]),
+            expected_insn=0x71000D1F,  # cmp w8, #3
+            note=f"Apply PSPA_AU_SESSION (2) audit session join in exec_handle_port_actions -> {syms['pspa_apply_2_trampoline']:#x}",
+        )
 
     # 15. Resolve AppleSEPKeyStore session keybag handle (-3) via BSM auid (device bag 0 for root/daemons)
     #     instead of iOS education persona_id (skipped when AppleVPKeyStore replaces AppleSEPKeyStore).
@@ -3069,7 +5321,7 @@ def patch_audit_and_csrctl_cave(
             note=f"Branch directly to extConfigurePower epilogue @ {ioacc_sites['epilogue_va']:#x} (post-call moved into wrapper)",
         )
 
-    if corpse_site is not None:
+    if diag_hooks and corpse_site is not None:
         fk.patch_u32(
             "diag.corpse_pc_log",
             corpse_site["bl_va"],
@@ -3129,29 +5381,70 @@ def patch_amfi_allow_adhoc(fk: FilesetKernel) -> None:
             if imm14 & (1 << 13):
                 imm14 -= 1 << 14
             if va + imm14 * 4 == bail_block:
+                # In bail_block (`IOLog(...); mov w23, #0; mov w19, #0; b exit`), set w19 = 1
+                # and branch directly to `mov w23, #0` (skipping the misleading "bailing out" IOLog)
+                # so AMFI takes the normal valid-signature completion path quietly.
+                w19_va = None
+                for bva in range(bail_block, bail_block + 0x30, 4):
+                    if fk.read_u32(bva) == 0x52800013:  # mov w19, #0
+                        w19_va = bva
+                        break
+                if w19_va is not None:
+                    target_va = (w19_va - 4) if fk.read_u32(w19_va - 4) == 0x52800017 else bail_block
+                    fk.patch_u32(
+                        "amfi.adhoc_skip_amfid",
+                        va,
+                        fk.encode_b(va, target_va),
+                        expected_insn=w_tbz,
+                        note=f"Skip amfid IPC & misleading bail log for ad-hoc signed binaries -> {target_va:#x}",
+                    )
+                    fk.patch_u32(
+                        "amfi.adhoc_accept_w19",
+                        w19_va,
+                        0x52800033,  # mov w19, #1
+                        expected_insn=0x52800013,
+                        note=f"Mark ad-hoc binary valid (w19=1) on kernel-side policy path @ {w19_va:#x}",
+                    )
+                    adhoc_skip_patched = True
+                    break
+                # older iPadOS (A12): bail_block branches to a tail-merged IOLog + `mov w24, #1; cbz x27, null_va`
+                # where `w24 == 0` takes the CS_VALID accept path (`cbz w24, valid_va`) and `w22 = (x27 == NULL)`.
+                tail_b_va = bail_block + 0x10
+                w_tail_b = fk.read_u32(tail_b_va)
+                if (w_tail_b & 0xFC000000) != 0x14000000:
+                    raise LookupError(f"Could not find `mov w19, #0` or tail branch inside AMFI bail_block {bail_block:#x}")
+                imm26 = w_tail_b & 0x03FFFFFF
+                if imm26 & (1 << 25):
+                    imm26 -= 1 << 26
+                tail_va = tail_b_va + (imm26 << 2)
+                done_va = None
+                for tva in range(tail_va, tail_va + 0x60, 4):
+                    if fk.read_u32(tva) == 0x52800038 and (fk.read_u32(tva + 4) & 0xFF00001F) == 0xB400001B:
+                        w_cbz = fk.read_u32(tva + 4)
+                        d19 = (w_cbz >> 5) & 0x7FFFF
+                        if d19 & (1 << 18):
+                            d19 -= 1 << 19
+                        null_va = (tva + 4) + (d19 << 2)
+                        if fk.read_u32(null_va) == 0x52800036 and (fk.read_u32(null_va + 4) & 0xFC000000) == 0x14000000:
+                            w_done_b = fk.read_u32(null_va + 4)
+                            d26 = w_done_b & 0x03FFFFFF
+                            if d26 & (1 << 25):
+                                d26 -= 1 << 26
+                            done_va = (null_va + 4) + (d26 << 2)
+                            break
+                if done_va is None:
+                    raise LookupError(f"Could not resolve older XNU AMFI completion block from tail {tail_va:#x}")
                 fk.patch_u32(
                     "amfi.adhoc_skip_amfid",
                     va,
                     fk.encode_b(va, bail_block),
                     expected_insn=w_tbz,
-                    note=f"Skip amfid IPC for ad-hoc signed binaries -> {bail_block:#x}",
+                    note=f"Skip amfid IPC for ad-hoc signed binaries (older XNU) -> {bail_block:#x}",
                 )
-                # In bail_block (`mov w23, #0; mov w19, #0; b exit`), set w19 = 1 so AMFI takes
-                # the normal valid-signature completion path instead of failing code signature validation.
-                w19_patched = False
-                for bva in range(bail_block, bail_block + 0x30, 4):
-                    if fk.read_u32(bva) == 0x52800013:  # mov w19, #0
-                        fk.patch_u32(
-                            "amfi.adhoc_accept_w19",
-                            bva,
-                            0x52800033,  # mov w19, #1
-                            expected_insn=0x52800013,
-                            note=f"Mark ad-hoc binary valid (w19=1) on kernel-side policy path @ {bva:#x}",
-                        )
-                        w19_patched = True
-                        break
-                if not w19_patched:
-                    raise LookupError(f"Could not find `mov w19, #0` inside AMFI bail_block {bail_block:#x}")
+                fk.patch_u32("amfi.adhoc_accept_0", bail_block + 0, 0x52800018, expected_insn=fk.read_u32(bail_block + 0), note="mov w24, #0 (valid)")
+                fk.patch_u32("amfi.adhoc_accept_1", bail_block + 4, 0xF100037F, expected_insn=fk.read_u32(bail_block + 4), note="cmp x27, #0")
+                fk.patch_u32("amfi.adhoc_accept_2", bail_block + 8, 0x1A9F17F6, expected_insn=fk.read_u32(bail_block + 8), note="cset w22, eq")
+                fk.patch_u32("amfi.adhoc_accept_3", bail_block + 12, fk.encode_b(bail_block + 12, done_va), expected_insn=fk.read_u32(bail_block + 12), note=f"b completion {done_va:#x}")
                 adhoc_skip_patched = True
                 break
     if not adhoc_skip_patched:
@@ -3330,6 +5623,10 @@ def patch_disable_child_panic_on_crash(fk: FilesetKernel) -> None:
             rt = w0 & 0x1F
             if (w1 & 0xFFF8001F) == (0x36000000 | rt):  # tbz wRt, #0, ...
                 guard_hits.append((va, w0, rt))
+    if not guard_hits and fk.read_u32(anchor + 0x24) == 0xD503237F:
+        # older iPadOS (A12) predates the split proc_should_panic_on_guard/signal helpers
+        # (exit1_internal starts directly at anchor+0x24); proc_exit (#1 above) covers all checks.
+        return
     if len(guard_hits) != 2:
         raise LookupError(f"Expected 2 non-PID-1 p_crash_behavior checks after {anchor:#x}, got {len(guard_hits)}")
     for idx, (va, orig_w, rt) in enumerate(guard_hits):
@@ -3512,7 +5809,7 @@ def patch_aks_lock_state_unlocked(fk: FilesetKernel) -> None:
         ):
             cbz_va = va + 0x44
             w_cbz = fk.read_u32(cbz_va)
-            if (w_cbz & 0xFF00001F) == 0x34000000 and fk.read_u32(cbz_va + 4) == 0x52980155:
+            if (w_cbz & 0xFF00001F) == 0x34000000 and (fk.read_u32(cbz_va + 4) & 0xFFFFFFE0) == 0x52980140:
                 disp = (w_cbz >> 5) & 0x7FFFF
                 if disp & (1 << 18):
                     disp -= 1 << 19
@@ -3555,7 +5852,10 @@ def patch_sep_quiesce_unbooted(fk: FilesetKernel) -> None:
     Redirect that `cbz wN, <panic_bl>` to the function's existing `return 0` block.
     """
     sep = "com.apple.driver.AppleSEPManager"
-    sva = fk.find_cstring(b'"SEP is being asked to sleep, but was never booted." @%s:%d\x00', sep)
+    try:
+        sva = fk.find_cstring(b'"SEP is being asked to sleep, but was never booted." @%s:%d\x00', sep)
+    except LookupError:
+        return  # older iPadOS (A12) AppleSEPManager does not have this sleep panic assert
     xrefs = fk.find_adrp_add_xrefs(sva, sep)
     if len(xrefs) != 1:
         raise LookupError(f"Expected 1 SEP never-booted panic xref, found {len(xrefs)}")
@@ -3731,15 +6031,18 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
             break
     if ml_stub_va is None:
         raise LookupError(f"Could not find tail-branch to ml_arm_sleep stub from {ep_va:#x}")
-    w_adrp = fk.read_u32(ml_stub_va)
-    w_add = fk.read_u32(ml_stub_va + 4)
-    if (w_adrp & 0x9F000000) != 0x90000000 or (w_add & 0xFFC00000) != 0x91000000:
-        raise LookupError(f"Unexpected ml_arm_sleep stub at {ml_stub_va:#x}")
-    adrp_imm = (((w_adrp >> 5) & 0x7FFFF) << 2) | ((w_adrp >> 29) & 3)
-    if adrp_imm & (1 << 20):
-        adrp_imm -= 1 << 21
-    got_va = ((ml_stub_va & ~0xFFF) + (adrp_imm << 12)) + ((w_add >> 10) & 0xFFF)
-    ml_arm_sleep_va = fk.base_va + (fk.read_u64(got_va) & 0x3FFFFFFF)
+    if fk.read_u32(ml_stub_va) == 0xD503237F:  # direct tail-branch to ml_arm_sleep (pacibsp)
+        ml_arm_sleep_va = ml_stub_va
+    else:
+        w_adrp = fk.read_u32(ml_stub_va)
+        w_add = fk.read_u32(ml_stub_va + 4)
+        if (w_adrp & 0x9F000000) != 0x90000000 or (w_add & 0xFFC00000) != 0x91000000:
+            raise LookupError(f"Unexpected ml_arm_sleep stub at {ml_stub_va:#x}")
+        adrp_imm = (((w_adrp >> 5) & 0x7FFFF) << 2) | ((w_adrp >> 29) & 3)
+        if adrp_imm & (1 << 20):
+            adrp_imm -= 1 << 21
+        got_va = ((ml_stub_va & ~0xFFF) + (adrp_imm << 12)) + ((w_add >> 10) & 0xFFF)
+        ml_arm_sleep_va = fk.base_va + (fk.read_u64(got_va) & 0x3FFFFFFF)
 
     # Locate `adrp x8, page; str wzr, [x8, #imm]; dmb ish` inside ml_arm_sleep
     sleep_barrier_va = None
@@ -4068,11 +6371,15 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
         smc_sleep_xrefs = fk.find_adrp_add_xrefs(smc_sleep_sva, smc_id)
         if not smc_sleep_xrefs:
             raise LookupError("Could not locate AppleSMCPMU gIOPlatformSleepActionKey xref")
-        # Scan backward from first xref for `ldrb w8, [x19, #0xd6]; tbz w8, #0, <fallthrough>`
+        # Scan backward from first xref for `ldrb w8, [x19, #imm]; tbz w8, #0, <fallthrough>`
+        # (#0xd6 on iOS newer XNU, #0xd5 on iOS older XNU)
         pmu_sleep_tbz = None
+        pmu_flag_ldrb = None
         for d in range(8, 0x90, 4):
             va = smc_sleep_xrefs[0] - d
-            if fk.read_u32(va) == 0x39435A68 and (fk.read_u32(va + 4) & 0xFFF8001F) == 0x36000008:
+            w_ld = fk.read_u32(va)
+            if (w_ld & 0xFFC003FF) == 0x39400268 and (fk.read_u32(va + 4) & 0xFFF8001F) == 0x36000008:
+                pmu_flag_ldrb = w_ld
                 pmu_sleep_tbz = va + 4
                 break
         if pmu_sleep_tbz is None:
@@ -4094,7 +6401,7 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
         pmu_wake_tbz = None
         for d in range(0x10, 0x180, 4):
             va = pmu_sleep_tbz + d
-            if fk.read_u32(va) == 0x39435A68 and (fk.read_u32(va + 4) & 0xFFF8001F) == 0x36000008:
+            if fk.read_u32(va) == pmu_flag_ldrb and (fk.read_u32(va + 4) & 0xFFF8001F) == 0x36000008:
                 pmu_wake_tbz = va + 4
                 break
         if pmu_wake_tbz is None:
@@ -4239,7 +6546,7 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
                 and (fk.read_u32(va + 4) & 0xFF00001F) == 0x34000008
                 and fk.read_u32(va + 8) == 0xD2800014
                 and fk.read_u32(va + 12) == 0x91068275
-                and fk.read_u32(va + 0x28) == 0xF84B8E08
+                and (fk.read_u32(va + 0x28) == 0xF84B8E08 or fk.read_u32(va + 0x2C) == 0xF84B8E08)
             ):
                 w_cbz = fk.read_u32(va + 4)
                 imm19 = (w_cbz >> 5) & 0x7FFFF
@@ -4269,14 +6576,17 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
         sp_hits: list[tuple[int, int, int]] = []
         for off in range(0, sp_te.filesize - 0x160, 4):
             va = sp_te.vmaddr + off
-            # Sleep @ va: `ldr x0, [x19, #0x148]; ... mov w1, #1; bl _lockBus; mov w21, #0; str xzr, [x19, #0x170]; b ret;`
-            # Wake @ va+0x150: `ldr x0, [x19, #0x158]` (unlocks bus + unlocks mutex [x19, #0x168] + re-enables IRQ)
+            # Sleep @ va: `ldr x0, [x19, #imm]; ... mov w1, #1; bl _lockBus; mov w21, #0; str xzr, [x19, #imm]; b ret;`
+            # Wake @ va+0x150: `ldr x0, [x19, #imm]` (unlocks bus + unlocks mutex + re-enables IRQ)
+            # (ivars are #0x148/#0x170/#0x158 on iOS newer XNU, #0x140/#0x168/#0x150 on iOS older XNU)
+            w_slp = fk.read_u32(va)
+            w_wak = fk.read_u32(va + 0x150)
             if (
-                fk.read_u32(va) == 0xF940A660             # ldr x0, [x19, #0x148] (Sleep start)
+                (w_slp & 0xFFC003FF) == 0xF9400260        # ldr x0, [x19, #imm] (Sleep start)
                 and fk.read_u32(va + 0x28) == 0x52800021  # mov w1, #1
                 and fk.read_u32(va + 0x30) == 0x52800015  # mov w21, #0
-                and fk.read_u32(va + 0x34) == 0xF900BA7F  # str xzr, [x19, #0x170]
-                and fk.read_u32(va + 0x150) == 0xF940AE60 # ldr x0, [x19, #0x158] (Wake start)
+                and (fk.read_u32(va + 0x34) & 0xFFC003FF) == 0xF900027F  # str xzr, [x19, #imm]
+                and (w_wak & 0xFFC003FF) == 0xF9400260    # ldr x0, [x19, #imm] (Wake start)
             ):
                 sp_hits.append((va, va + 0x30, va + 0x150))
         if len(sp_hits) != 1:
@@ -4286,14 +6596,14 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
             "pm.s2idle_spmipmu_skip_sleep",
             sp_sleep,
             fk.encode_b(sp_sleep, sp_ok),
-            expected_insn=0xF940A660,
+            expected_insn=fk.read_u32(sp_sleep),
             note=f"AppleDialogSPMIPMU(Sleep): skip PMU IRQ disable & _lockBus(1) -> b {sp_ok:#x}",
         )
         fk.patch_u32(
             "pm.s2idle_spmipmu_skip_wake",
             sp_wake,
             fk.encode_b(sp_wake, sp_ok),
-            expected_insn=0xF940AE60,
+            expected_insn=fk.read_u32(sp_wake),
             note=f"AppleDialogSPMIPMU(Wake): symmetrically skip bus/mutex unlock & IRQ enable -> b {sp_ok:#x}",
         )
 
@@ -4311,20 +6621,46 @@ def patch_s2idle_sleep(fk: FilesetKernel) -> None:
             ):
                 sc_sleep_va = va
                 break
-        if sc_sleep_va is None:
-            raise LookupError("Could not locate AppleSPMIController Sleep handler")
-        # Scan backward from sc_sleep_va for `b.eq sc_sleep_va` and the Wake `b.ne <super_va>` 20 bytes later
         sc_beq_va = None
-        for d in range(0x40, 0x200, 4):
-            va = sc_sleep_va - d
-            w = fk.read_u32(va)
-            if (w & 0xFF00001F) == 0x54000000:
-                imm19 = (w >> 5) & 0x7FFFF
-                if imm19 & (1 << 18):
-                    imm19 -= 1 << 19
-                if va + imm19 * 4 == sc_sleep_va:
-                    sc_beq_va = va
-                    break
+        if sc_sleep_va is not None:
+            # Scan backward from sc_sleep_va for `b.eq sc_sleep_va` and the Wake `b.ne <super_va>` 20 bytes later
+            for d in range(0x40, 0x200, 4):
+                va = sc_sleep_va - d
+                w = fk.read_u32(va)
+                if (w & 0xFF00001F) == 0x54000000:
+                    imm19 = (w >> 5) & 0x7FFFF
+                    if imm19 & (1 << 18):
+                        imm19 -= 1 << 19
+                    if va + imm19 * 4 == sc_sleep_va:
+                        sc_beq_va = va
+                        break
+        elif smc_id in fk.entries:
+            # Fallback (iOS older XNU): match gIOPlatformSleepActionKey GOT xref directly -> b.eq (+16), b.ne (+36)
+            sc_sym_hits: list[int] = []
+            for off in range(0, sc_te.filesize - 40, 4):
+                va = sc_te.vmaddr + off
+                wa = fk.read_u32(va)
+                if (wa & 0x9F000000) != 0x90000000:
+                    continue
+                wb = fk.read_u32(va + 4)
+                if (wb & 0xFFC00000) != 0xF9400000 or (wa & 0x1F) != ((wb >> 5) & 0x1F):
+                    continue
+                im = (((wa >> 5) & 0x7FFFF) << 2) | ((wa >> 29) & 3)
+                if im & (1 << 20):
+                    im -= 1 << 21
+                g_va = ((va & ~0xFFF) + (im << 12)) + (((wb >> 10) & 0xFFF) * 8)
+                try:
+                    sym = fk.base_va + (fk.read_u64(g_va) & 0x3FFFFFFF)
+                except Exception:
+                    continue
+                if (
+                    sym == sleep_sym_va
+                    and (fk.read_u32(va + 16) & 0xFF00001F) == 0x54000000
+                    and (fk.read_u32(va + 36) & 0xFF00001F) == 0x54000001
+                ):
+                    sc_sym_hits.append(va + 16)
+            if len(sc_sym_hits) == 1:
+                sc_beq_va = sc_sym_hits[0]
         if sc_beq_va is None:
             raise LookupError("Could not locate AppleSPMIController Sleep b.eq dispatch")
         sc_bne_va = sc_beq_va + 20
@@ -4553,32 +6889,36 @@ def patch_acm_no_sep_stall(fk: FilesetKernel) -> None:
          to the silent kIOReturnOffline (0xe00002d7) return path once SEP is required.
     """
     acm = "com.apple.driver.AppleSEPCredentialManager"
-    # 1. ACMTRM::waitForSEPEndpoint
-    sva = fk.find_cstring(b"waitForSEPEndpoint\x00", acm)
-    xrefs = fk.find_adrp_add_xrefs(sva, acm)
-    if not xrefs:
-        raise LookupError("Could not locate ACMTRM::waitForSEPEndpoint xref")
-    fn_start = None
-    for d in range(4, 0x300, 4):
-        if fk.read_u32(xrefs[0] - d) == 0xD503237F:  # pacibsp
-            fn_start = xrefs[0] - d
-            break
-    if fn_start is None:
-        raise LookupError(f"Could not find pacibsp prologue for ACMTRM::waitForSEPEndpoint near {xrefs[0]:#x}")
-    fk.patch_u32(
-        "acm.wait_for_sep_fast_fail",
-        fn_start,
-        MOV_W0_0,
-        expected_insn=0xD503237F,
-        note="ACMTRM::waitForSEPEndpoint -> immediate false (no 5s wait/log)",
-    )
-    fk.patch_u32(
-        "acm.wait_for_sep_fast_fail",
-        fn_start + 4,
-        RET,
-        expected_insn=fk.read_u32(fn_start + 4),
-        note="ACMTRM::waitForSEPEndpoint -> ret",
-    )
+    # 1. ACMTRM::waitForSEPEndpoint (iOS 27+; absent on older iPadOS A12)
+    try:
+        sva = fk.find_cstring(b"waitForSEPEndpoint\x00", acm)
+    except LookupError:
+        sva = None
+    if sva is not None:
+        xrefs = fk.find_adrp_add_xrefs(sva, acm)
+        if not xrefs:
+            raise LookupError("Could not locate ACMTRM::waitForSEPEndpoint xref")
+        fn_start = None
+        for d in range(4, 0x300, 4):
+            if fk.read_u32(xrefs[0] - d) == 0xD503237F:  # pacibsp
+                fn_start = xrefs[0] - d
+                break
+        if fn_start is None:
+            raise LookupError(f"Could not find pacibsp prologue for ACMTRM::waitForSEPEndpoint near {xrefs[0]:#x}")
+        fk.patch_u32(
+            "acm.wait_for_sep_fast_fail",
+            fn_start,
+            MOV_W0_0,
+            expected_insn=0xD503237F,
+            note="ACMTRM::waitForSEPEndpoint -> immediate false (no 5s wait/log)",
+        )
+        fk.patch_u32(
+            "acm.wait_for_sep_fast_fail",
+            fn_start + 4,
+            RET,
+            expected_insn=fk.read_u32(fn_start + 4),
+            note="ACMTRM::waitForSEPEndpoint -> ret",
+        )
 
     # 2. AppleCredentialManager::waitForSEPEndpointOutsideACMCommandGate
     # Anchor on `lsr x9, x26, #4; cmp x9, #0x753; b.hs <giveup>` (30000ms loop bound)
@@ -4598,6 +6938,11 @@ def patch_acm_no_sep_stall(fk: FilesetKernel) -> None:
             giveup_va = b_giveup_va + imm19 * 4
             break
     if b_giveup_va is None:
+        # older iPadOS (A12) predates the 30000ms "giving up" retry loop in waitForSEPEndpointOutsideACMCommandGate.
+        try:
+            fk.find_cstring(b"giving up", acm)
+        except LookupError:
+            return
         raise LookupError("Could not locate 30000ms cmp/b.hs in waitForSEPEndpointOutsideACMCommandGate")
     # Convert `b.hs giveup_va` -> unconditional `b giveup_va`
     b_delta = (giveup_va - b_giveup_va) // 4
@@ -4729,8 +7074,10 @@ def patch_hdcp_and_hpm_no_deadlock(fk: FilesetKernel) -> None:
         note=f"IOHDCPInterface::hdcpInterface: skip NULL release helper -> b {ret_null_va:#x}",
     )
 
-    # 2. AppleHPM: AppleTCControllerType1::setupDPController (defense-in-depth)
+    # 2. AppleHPM: AppleTCControllerType1::setupDPController (defense-in-depth; USB-C boards only)
     hpm = "com.apple.driver.AppleHPM"
+    if hpm not in fk.entries:
+        return
     hpm_sva = fk.find_cstring(b"setupDPController\x00", hpm)
     hpm_xrefs = fk.find_adrp_add_xrefs(hpm_sva, hpm)
     if not hpm_xrefs:
@@ -4767,8 +7114,8 @@ def patch_lifs_no_vfs_setowner(fk: FilesetKernel) -> None:
     XNU's mount_common() initializes mp->mnt_fsowner = mp->mnt_fsgroup = KAUTH_UID_NONE
     (-101), which vnode_attr_handle_uid_and_gid() translates to UNKNOWNUID (99) for root
     and the caller's uid/gid (e.g. 501:20) when MNT_IGNORE_OWNERSHIP (noowners) is set.
-    macOS lifs.kext (26C62) does not import or call vfs_setowner. iPadOS lifs.kext
-    (24C69) compiles an #if TARGET_OS_IPHONE call to vfs_setowner(mp, uid, gid) using
+    macOS lifs.kext does not import or call vfs_setowner. iPadOS lifs.kext
+    compiles an #if TARGET_OS_IPHONE call to vfs_setowner(mp, uid, gid) using
     lifs_mount_args uid/gid, which macOS fskitd leaves 0:0, pinning every FSKit/UserFS
     mount (ExFAT, FAT32, NTFS, etc.) to 0:0 drwx------ so Finder gets EACCES.
     """
@@ -4804,12 +7151,10 @@ def patch_lifs_no_vfs_setowner(fk: FilesetKernel) -> None:
     for gva in got_vas:
         for xr in fk.find_adrp_add_xrefs(gva, lifs_id):
             stub_vas.add(xr)
-    if not stub_vas:
-        raise LookupError(
-            f"Found vfs_setowner GOT slot(s) {[hex(v) for v in got_vas]} but no stub in {lifs_id}"
-        )
+    # Fileset linker on older XNU (A12) can direct-branch straight to vfs_setowner without a stub
+    branch_targets = stub_vas | {so_hits[0]}
     call_sites: list[int] = []
-    for sva in stub_vas:
+    for sva in branch_targets:
         for br_va, _ in fk.find_branches_to_range(sva, sva + 4, lifs_id):
             w_prev1 = fk.read_u32(br_va - 4)   # mov x0, xM
             w_prev2 = fk.read_u32(br_va - 8)   # ldr w2, [xN, #imm]
@@ -5016,27 +7361,29 @@ def patch_cs_preserve_cms_blob(fk: FilesetKernel) -> None:
     te = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
     repack_start = None
     post_repack = None
+    reclaim_str_insn = 0xB9018BE8  # str w8, [sp, #0x188] on newer XNU (#0x158 on older XNU)
     for off in range(0, te.filesize - 0x20, 4):
         va = te.vmaddr + off
-        # Anchor: `ldr x25, [sp, #0x160]; cbz x25, ...; str w22, [sp, #0x34]; ldr w8, [x25, #4]; rev w8, w8`
+        # Anchor: `ldr x25, [sp, #imm]; cbz x25, ...; str w22, [sp, #0x34]; ldr w8, [x25, #4]; rev w8, w8`
         if (
-            fk.read_u32(va) == 0xF940B3F9
+            (fk.read_u32(va) & 0xFFC003FF) == 0xF94003F9
             and (fk.read_u32(va + 4) & 0xFF00001F) == 0xB4000019
             and fk.read_u32(va + 8) == 0xB90037F6
             and fk.read_u32(va + 12) == 0xB9400728
             and fk.read_u32(va + 16) == 0x5AC00908
         ):
-            # Find `ldr w19, [x29, #0x10]; ldrb w26, [x29, #0x20]` ... `mov w8, #1; str w8, [sp, #0x188]`
+            # Find `ldr w19, [x29, #0x10]; ldrb w26, [x29, #0x20]` ... `mov w8, #1; str w8, [sp, #imm]`
             for d in range(0x600, 0xA00, 4):
                 p = va + d
                 if (
                     fk.read_u32(p) == 0xB94013B3
                     and fk.read_u32(p + 4) == 0x394083BA
                     and fk.read_u32(p + 0x1C) == 0x52800028
-                    and fk.read_u32(p + 0x20) == 0xB9018BE8
+                    and (fk.read_u32(p + 0x20) & 0xFFC003FF) == 0xB90003E8
                 ):
                     repack_start = va + 12
                     post_repack = p + 0x24
+                    reclaim_str_insn = fk.read_u32(p + 0x20)
                     break
             if repack_start is not None:
                 break
@@ -5061,7 +7408,7 @@ def patch_cs_preserve_cms_blob(fk: FilesetKernel) -> None:
         0x9272C508,  # +2c: and x8, x8, #0xffffffffffffc000
         0xF9007BE8,  # +30: str x8, [sp, #0xf0]
         0x52800028,  # +34: mov w8, #1
-        0xB9018BE8,  # +38: str w8, [sp, #0x188] (csb_reclaimable = 1)
+        reclaim_str_insn,  # +38: str w8, [sp, #0x188/#0x158] (csb_reclaimable = 1)
         0x14000000 | (((post_repack - (repack_start + 0x3C)) >> 2) & 0x03FFFFFF),  # +3c: b post_repack
     ]
     for i, insn in enumerate(skip_insns):
@@ -5090,7 +7437,7 @@ def _decode_b_target(va: int, insn: int) -> int:
     return va + (imm26 << 2)
 
 
-def _find_exec_handle_port_actions(fk: FilesetKernel, posix_spawn_va: int) -> dict[str, int]:
+def _find_exec_handle_port_actions(fk: FilesetKernel, posix_spawn_va: int) -> dict[str, int] | None:
     """Locate exec_handle_port_actions Loop 1 & Loop 2 PSPA_AU_SESSION (2) rejection sites."""
     seen: set[int] = set()
     for off in range(0, 0x2200, 4):
@@ -5164,6 +7511,18 @@ def _find_exec_handle_port_actions(fk: FilesetKernel, posix_spawn_va: int) -> di
                     }
         if val_site and app_site:
             return {**val_site, **app_site}
+    # older iPadOS (A12) inlines a single-loop port-action dispatcher directly in posix_spawn
+    # (`add x23, x23, #0x18` stride + `cmp w8, #3; b.eq; cmp w8, #4; b.eq; cmp w8, #5`).
+    for off in range(0x1000, 0x2200, 4):
+        va = posix_spawn_va + off
+        if (
+            fk.read_u32(va) == 0x71000D1F          # cmp w8, #3
+            and (fk.read_u32(va + 4) & 0xFF00001F) == 0x54000000  # b.eq
+            and fk.read_u32(va + 8) == 0x7100111F  # cmp w8, #4
+            and (fk.read_u32(va + 12) & 0xFF00001F) == 0x54000000  # b.eq
+            and fk.read_u32(va + 16) == 0x7100151F  # cmp w8, #5
+        ):
+            return None
     raise LookupError(f"Could not locate exec_handle_port_actions from posix_spawn ({posix_spawn_va:#x})")
 
 
@@ -5173,7 +7532,7 @@ def patch_multitouch_hid_plugin(
 ) -> None:
     """Bind AppleMultitouchHIDService (0x0D,0x04) to macOS MultitouchHID.plugin.
 
-    macOS 27.3 ships the 649 KB MultitouchHID.plugin binary inside the dyld shared cache
+    macOS ships the 649 KB MultitouchHID.plugin binary inside the dyld shared cache
     at AppleMultitouchDriver.kext/Contents/PlugIns/MultitouchHID.plugin (its on-disk
     Contents/MacOS directory is empty only because of DSC extraction). Unlike
     HSTouchHIDService.plugin — which drops report ID 0x76 (MTParse_PrecisePathPayload)
@@ -5308,7 +7667,7 @@ def patch_trackpad_personality(fk: FilesetKernel) -> None:
         raise LookupError("Could not locate any parser-type=1001 trackpad personalities in PRELINK_INFO")
 
     # Also align iPad trackpad `parser-options` from iPadOS 135 (0x87) -> macOS 39 (0x27,
-    # used by 100% of MacBook & Magic Trackpad personalities in macOS 26C62 KDK) so native
+    # used by 100% of MacBook & Magic Trackpad personalities in macOS KDK) so native
     # macOS MTTrackpadHIDManager gestures including Accessibility Three-Finger Drag work.
     opt_pat = _re.compile(rb"(<key>parser-options</key>\s*)<integer>135</integer>")
     opt_patched = 0
@@ -5386,7 +7745,7 @@ def patch_mouse_personality(fk: FilesetKernel) -> None:
 
     All 4 iPadOS `Magic Mouse {BT,USB} iOS/tvOS Event Driver - TopCase - {617,803}`
     personalities in `AppleTopCaseHIDEventDriver` set `parser-type = 2001` (embedded iPad
-    mouse dispatch) and `HIDScrollReportRate = 2341820` (35.7 Hz), whereas macOS 27.3
+    mouse dispatch) and `HIDScrollReportRate = 2341820` (35.7 Hz), whereas macOS
     `AppleTopCaseDriverV2.kext` uses `2000` (native macOS `MTMouseHIDManager`, required
     for `MouseButtonMode = TwoButton` secondary click, smart zoom, and macOS pointer
     scaling) and `4390912` (67.0 Hz). Both replacements are exact same-length in-place
@@ -5429,7 +7788,7 @@ def patch_display_iomfbuuid(fk: FilesetKernel, display_uuid: str = "3392590C-563
     """Publish IOMFBUUID on the internal disp0 AppleCLCD personality in PRELINK_INFO.
 
     Internal iPad panels lack an EDID, so iPadOS IOMobileFramebuffer leaves `IOMFBUUID`
-    unset on AppleCLCD. macOS 27.3's HSTouchHIDService follows `service-display` from
+    unset on AppleCLCD. macOS's HSTouchHIDService follows `service-display` from
     `multi-touch@0` to `disp0` and calls `IORegistryEntrySearchCFProperty(..., "IOMFBUUID")`;
     without it, SkyLight's `handle_digitizer_added` logs "no usable displayUUID property"
     and drops the touchscreen digitizer. Splits `disp0` (with `IOMFBUUID`) from `dispext0`
@@ -5450,12 +7809,23 @@ def patch_display_iomfbuuid(fk: FilesetKernel, display_uuid: str = "3392590C-563
     orig_io = bytes(fk.buf[io_s:end_s])
     disp0_m = _re.search(rb"<string>(disp0,[^<]+)</string>", orig_io)
     dispext_m = _re.search(rb"<string>(dispext0,[^<]+)</string>", orig_io)
-    if not disp0_m or not dispext_m:
-        raise LookupError(f"Could not locate disp0/dispext0 IONameMatch in {bid.decode()}")
+    if not disp0_m:
+        raise LookupError(f"Could not locate disp0 IONameMatch in {bid.decode()}")
     disp0 = disp0_m.group(1)
-    dispext = dispext_m.group(1)
+    dispext = dispext_m.group(1) if dispext_m else None
     uuid_b = display_uuid.encode("ascii")
 
+    ext_xml = (
+        b"<key>AppleADBE0-ext</key><dict>"
+        b"<key>CFBundleIdentifier</key><string>" + bid + b"</string>"
+        b"<key>IOClass</key><string>AppleCLCD</string>"
+        b"<key>IONameMatch</key><string>" + dispext + b"</string>"
+        b"<key>IOPersonalityPublisher</key><string>" + bid + b"</string>"
+        b"<key>IOProviderClass</key><string>AppleARMIODevice</string>"
+        b"</dict>"
+        if dispext is not None
+        else b""
+    )
     split_xml = (
         b"<key>IOKitPersonalities</key><dict>"
         b"<key>AppleADBE0-8970X</key><dict>"
@@ -5466,40 +7836,141 @@ def patch_display_iomfbuuid(fk: FilesetKernel, display_uuid: str = "3392590C-563
         b"<key>IONameMatch</key><string>" + disp0 + b"</string>"
         b"<key>IOPersonalityPublisher</key><string>" + bid + b"</string>"
         b"<key>IOProviderClass</key><string>AppleARMIODevice</string>"
-        b"</dict>"
-        b"<key>AppleADBE0-ext</key><dict>"
-        b"<key>CFBundleIdentifier</key><string>" + bid + b"</string>"
-        b"<key>IOClass</key><string>AppleCLCD</string>"
-        b"<key>IONameMatch</key><string>" + dispext + b"</string>"
-        b"<key>IOPersonalityPublisher</key><string>" + bid + b"</string>"
-        b"<key>IOProviderClass</key><string>AppleARMIODevice</string>"
-        b"</dict></dict>\n"
+        b"</dict>" + ext_xml + b"</dict>\n"
     )
     orig_span = bytes(fk.buf[dt_s:end_s])
     if len(split_xml) > len(orig_span):
         raise RuntimeError(f"Split {bid.decode()} personality ({len(split_xml)}B) exceeds DT..MinimumOS span ({len(orig_span)}B)")
     repl = split_xml + b" " * (len(orig_span) - len(split_xml))
+    note_sfx = f" (split from {dispext.decode()})" if dispext is not None else " (single-pipe)"
     fk.patch_bytes(
         "iokit.display_iomfbuuid",
         fk.off_to_va(dt_s),
         repl,
         expected=orig_span,
-        note=f"Set IOMFBUUID={display_uuid} on {disp0.decode()} (split from {dispext.decode()})",
+        note=f"Set IOMFBUUID={display_uuid} on {disp0.decode()}{note_sfx}",
     )
 
 
+def patch_iomfb_fatal_irq_log_only(fk: FilesetKernel) -> None:
+    """Default `iomfb_fatal_irq_action` to 1 (log) instead of 2 (panic) in `AppleMobileDispH11G`.
+
+    Under macOS `WindowServer`, `IOMFB::UPPipe_H11P::int_handler` occasionally receives transient
+    `axi_rd_err` (`0x40000000` / `0x40000600`) interrupts — flashing the display pink and triggering
+    a hard panic at `UPPipe_H11P.cpp:2240` because `UPPipe_H11P::init()` defaults `[this + 0x3bc]`
+    (`iomfb_fatal_irq_action`) to `2` (panic). The hardware IRQ status is already acknowledged at
+    entry to `int_handler`, and value `1` cleanly logs `"IOMFB int_handler: failure: axi_rd_err"`
+    and continues without crashing the system.
+
+    Replacing `csel w8, w23, w8, eq` (`0x1A8802E8`) with `csinc w8, w8, wzr, ne` (`0x1A9F1508`)
+    changes the default from `2` to `1` while still honoring explicit `iomfb_fatal_irq_action=`
+    boot-arg overrides.
+    """
+    entry = fk.entries.get("com.apple.driver.AppleMobileDispH11G")
+    if entry is None:
+        return
+    tx = entry.segments.get("__TEXT_EXEC")
+    if tx is None:
+        return
+
+    needle = b"iomfb_fatal_irq_action\x00"
+    str_off = fk.buf.find(needle)
+    if str_off < 0:
+        return
+    str_va = fk.off_to_va(str_off)
+    str_page = str_va & ~0xFFF
+    str_pg_off = str_va & 0xFFF
+
+    hits: list[int] = []
+    for off in range(0, tx.filesize - 36, 4):
+        va = tx.vmaddr + off
+        w0 = fk.read_u32(va)
+        if (w0 & 0x9F00001F) != 0x90000000:  # adrp x0, ...
+            continue
+        imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        if ((va & ~0xFFF) + (imm << 12)) != str_page:
+            continue
+        w1 = fk.read_u32(va + 4)
+        if w1 != (0x91000000 | (str_pg_off << 10)):  # add x0, x0, #str_pg_off
+            continue
+        # Scan up to 10 insns ahead for `cmp w0, #0 ; csel w8, w23, w8, eq ; str w8, [x19, #0x3bc]`
+        for d in range(8, 44, 4):
+            cva = va + d
+            if (
+                fk.read_u32(cva) == 0x7100001F       # cmp w0, #0
+                and fk.read_u32(cva + 4) == 0x1A8802E8  # csel w8, w23, w8, eq
+                and fk.read_u32(cva + 8) == 0xB903BE68  # str w8, [x19, #0x3bc]
+            ):
+                hits.append(cva + 4)
+                break
+
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 iomfb_fatal_irq_action default csel in AppleMobileDispH11G, got {len(hits)}")
+
+    fk.patch_u32(
+        "iomfb.fatal_irq_log_only",
+        hits[0],
+        0x1A9F1508,  # csinc w8, w8, wzr, ne (default 1 = log & continue; still honors boot-arg)
+        expected_insn=0x1A8802E8,
+        note="Default IOMFB UPPipe_H11P iomfb_fatal_irq_action to 1 (log) instead of 2 (panic on axi_rd_err)",
+    )
+
+
+def _find_kOSBooleanFalse_va(fk: FilesetKernel) -> int:
+    """Dynamically locate `_kOSBooleanFalse` (OSBoolean * const) via IOUserClient entitlement check."""
+    msg = b"IOUC %s missing IOUserClientEntitlements property\n\x00"
+    s_va = fk.find_cstring(msg, "com.apple.kernel")
+    xrefs = fk.find_adrp_add_xrefs(s_va, "com.apple.kernel")
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to IOUC missing entitlement message, got {len(xrefs)}")
+    xr = xrefs[0]
+    for back in range(0x10, 0x100, 4):
+        va = xr - back
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        # adrp xR, page ; ldr xR, [xR, #imm*8]
+        if (w0 & 0x9F000000) != 0x90000000:
+            continue
+        reg = w0 & 0x1F
+        if (w1 & 0xFFC003FF) != (0xF9400000 | (reg << 5) | reg):
+            continue
+        # Confirm followed within 16 bytes by `cmp xR, xM ; b.eq`
+        w2 = fk.read_u32(va + 8)
+        w3 = fk.read_u32(va + 12)
+        w4 = fk.read_u32(va + 16)
+        cmp_want = 0xEB00001F | (reg << 5)
+        cmp_ok = ((w3 & 0xFFE0FFFF) == cmp_want and (w4 & 0xFF00001F) == 0x54000000) or (
+            (w2 & 0xFFE0FFFF) == cmp_want and (w3 & 0xFF00001F) == 0x54000000
+        )
+        if not cmp_ok:
+            continue
+        immlo = (w0 >> 29) & 3
+        immhi = (w0 >> 5) & 0x7FFFF
+        imm = (immhi << 2) | immlo
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        page = (va & ~0xFFF) + (imm << 12)
+        off = ((w1 >> 10) & 0xFFF) * 8
+        return page + off
+    raise LookupError("Could not locate _kOSBooleanFalse in IOUserClient entitlement check")
+
+
 def patch_avd_remove_ios_entitlement(fk: FilesetKernel) -> None:
-    """Remove the iOS-only `com.apple.videotoolbox.hardwarevideodecoder` gate in AppleAVD.
+    """Replace the iOS-only `com.apple.videotoolbox.hardwarevideodecoder` gate in AppleAVD with kOSBooleanFalse.
 
-    On iPadOS, `AppleAVDUserClient` calls
-    `this->setProperty("IOUserClientEntitlements", "com.apple.videotoolbox.hardwarevideodecoder")`.
-    macOS's `VTDecoderXPCService` does not carry that iOS entitlement (and macOS `AppleAVD` omits
-    the property), so IOKit rejects every `AppleAVDUserClient` open (`IOUC AppleAVDUserClient
-    missing entitlement`), forcing 100% CPU software decode for H.264/HEVC (Aerial wallpapers,
-    Safari video, Photos, QuickTime) and leaking `inactive, busy 1` user clients.
+    On iPadOS, `AppleAVDUserClient::start` calls:
+        this->setProperty("IOUserClientEntitlements", "com.apple.videotoolbox.hardwarevideodecoder");
+    IOUserClient rejects clients if the property is missing (`IOUC AppleAVDUserClient missing
+    IOUserClientEntitlements property`), and explicitly allows unentitled opens when the property
+    equals `kOSBooleanFalse` (`if (prop == kOSBooleanFalse) return 0;`).
 
-    NOPs the single `blraa` invoking `setProperty(const char *, const char *)` (return value
-    unused; C-string literals need no release).
+    Rewrites the 4-instruction call sequence in-place from
+        setProperty("IOUserClientEntitlements", const char *)   [vtable +0xd0, disc 0x1814]
+    to
+        setProperty("IOUserClientEntitlements", kOSBooleanFalse) [vtable +0xc8, disc 0xff53]
+    so macOS VTDecoderXPCService opens AppleAVDUserClient for real hardware H.264/HEVC decode.
     """
     bid = "com.apple.driver.AppleAVD"
     if bid not in fk.entries:
@@ -5510,22 +7981,612 @@ def patch_avd_remove_ios_entitlement(fk: FilesetKernel) -> None:
     if len(xrefs) != 1:
         raise LookupError(f"Expected 1 xref to {ent_str.decode()} in {bid}, got {len(xrefs)}")
     xr = xrefs[0]
-    # Locate the `blraa Xn, Xm` (mask 0xFFFFFC00 == 0xD73F0800) right after the ADRP+ADD.
+    k_false_va = _find_kOSBooleanFalse_va(fk)
+    if (k_false_va & 7) != 0:
+        raise AssertionError(f"_kOSBooleanFalse VA {k_false_va:#x} not 8-byte aligned")
+
+    # Locate the `blraa x8, x16` (0xD73F0910) and `movk x16, #disc, lsl #48` right after xr
     call_va = None
+    movk_va = None
     for off in range(8, 0x28, 4):
         insn = fk.read_u32(xr + off)
+        if (insn & 0xFFE0001F) == 0xF2E00010:
+            movk_va = xr + off
         if (insn & 0xFFFFFC00) == 0xD73F0800:
             call_va = xr + off
             break
-    if call_va is None:
-        raise LookupError(f"Could not locate blraa after {xr:#x} in {bid}")
-    orig = fk.read_u32(call_va)
+    if call_va is None or movk_va is None:
+        raise LookupError(f"Could not locate movk/blraa after {xr:#x} in {bid}")
+
+    # Locate `ldr x8, [x16, #0xd0]!` before xr
+    ldr_va = None
+    for back in range(4, 0x24, 4):
+        insn = fk.read_u32(xr - back)
+        if (insn & 0xFFE00FFF) == 0xF8400E08:  # ldr x8, [x16, #imm9]!
+            ldr_va = xr - back
+            break
+    if ldr_va is None:
+        raise LookupError(f"Could not locate pre-indexed vtable ldr before {xr:#x} in {bid}")
+
+    # Read exact `setProperty(const char *, OSObject *)` vtable ldr + movk disc from the adjacent call above
+    osobj_ldr = None
+    osobj_movk = None
+    for back in range(4, 0x40, 4):
+        insn = fk.read_u32(ldr_va - back)
+        if osobj_movk is None and (insn & 0xFFE0001F) == 0xF2E00010:
+            osobj_movk = insn
+        if osobj_ldr is None and (insn & 0xFFE00FFF) == 0xF8400E08:
+            osobj_ldr = insn
+            break
+    if osobj_ldr is None or osobj_movk is None:
+        raise LookupError(f"Could not locate preceding setProperty(const char*, OSObject*) before {ldr_va:#x}")
+
+    # Verify xr..xr+4 is `adrp x2, ... ; add x2, x2, ...`
+    orig_adrp = fk.read_u32(xr)
+    orig_add = fk.read_u32(xr + 4)
+    if (orig_adrp & 0x9F00001F) != 0x90000002 or (orig_add & 0xFFC003FF) != 0x91000042:
+        raise AssertionError(f"Unexpected adrp/add x2 pair at {xr:#x}: {orig_adrp:#x}, {orig_add:#x}")
+
+    delta_pages = ((k_false_va & ~0xFFF) - (xr & ~0xFFF)) >> 12
+    if not (-(1 << 20) <= delta_pages < (1 << 20)):
+        raise ValueError(f"_kOSBooleanFalse {k_false_va:#x} out of ADRP range from {xr:#x}")
+    imm21 = delta_pages & 0x1FFFFF
+    new_adrp_x2 = 0x90000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | 2
+    new_ldr_x2 = 0xF9400000 | (((k_false_va & 0xFFF) >> 3) << 10) | (2 << 5) | 2
+
     fk.patch_u32(
-        "media.avd_remove_ios_entitlement",
-        call_va,
-        NOP,
-        expected_insn=orig,
-        note=f"Skip iOS-only IOUserClientEntitlements ({ent_str.decode()}) in {bid}",
+        "media.avd_entitlement_vtable",
+        ldr_va,
+        osobj_ldr,
+        expected_insn=fk.read_u32(ldr_va),
+        note="Switch AppleAVDUserClient setProperty vtable slot to (const char*, OSObject*)",
+    )
+    fk.patch_u32(
+        "media.avd_entitlement_false_hi",
+        xr,
+        new_adrp_x2,
+        expected_insn=orig_adrp,
+        note=f"ADRP x2 -> _kOSBooleanFalse page ({k_false_va & ~0xFFF:#x})",
+    )
+    fk.patch_u32(
+        "media.avd_entitlement_false_lo",
+        xr + 4,
+        new_ldr_x2,
+        expected_insn=orig_add,
+        note=f"LDR x2, [x2, #{k_false_va & 0xFFF:#x}] (_kOSBooleanFalse)",
+    )
+    fk.patch_u32(
+        "media.avd_entitlement_disc",
+        movk_va,
+        osobj_movk,
+        expected_insn=fk.read_u32(movk_va),
+        note="Switch AppleAVDUserClient setProperty PAC disc to (const char*, OSObject*)",
+    )
+
+
+def patch_ave2_skip_version_check(fk: FilesetKernel) -> None:
+    """Bypass minor-version string mismatch in AppleAVE2 `AVE_UCCmd_CheckParam_Open`.
+
+    macOS's `AppleVideoEncoder` userland sends its own minor version string (e.g. `913.71.1`)
+    in `inParam + 0x28`, while iPadOS's `AppleAVE2` kernel driver compares it via
+    `strncmp(inParam + 0x28, kExpectedVersion, 0xf)` (e.g. `913.72.1`) and rejects the open
+    with `0xe0000001` (`-12903` in VideoToolbox) despite identical ABI/IOCTL layout.
+
+    Dynamically locates `add xRd, xRn, #0x28 ... mov w2, #0xf ; bl _strncmp ; cbz w0, <ok>`
+    in `com.apple.driver.AppleAVE2` (zero hardcoded version strings) and rewrites `cbz w0`
+    to an unconditional `b <ok>`.
+    """
+    bid = "com.apple.driver.AppleAVE2"
+    if bid not in fk.entries:
+        raise LookupError(f"Could not locate {bid} in fileset")
+    te = fk.entries[bid].segments["__TEXT_EXEC"]
+    hits: list[tuple[int, int, int]] = []
+    for off in range(0, te.filesize - 0x28, 4):
+        w = struct.unpack_from("<I", fk.buf, te.fileoff + off)[0]
+        # add xRd, xRn, #0x28  (sf=1, op=0, S=0, sh=0, imm12=0x28 -> 0x9100A000)
+        if (w & 0xFFFFFC00) != 0x9100A000:
+            continue
+        for delta in range(4, 0x20, 4):
+            w_mov = struct.unpack_from("<I", fk.buf, te.fileoff + off + delta)[0]
+            if w_mov != 0x528001E2:  # mov w2, #0xf
+                continue
+            w_bl = struct.unpack_from("<I", fk.buf, te.fileoff + off + delta + 4)[0]
+            w_cbz = struct.unpack_from("<I", fk.buf, te.fileoff + off + delta + 8)[0]
+            if (w_bl & 0xFC000000) == 0x94000000 and (w_cbz & 0xFF00001F) == 0x34000000:
+                cbz_va = te.vmaddr + off + delta + 8
+                imm19 = (w_cbz >> 5) & 0x7FFFF
+                if imm19 & (1 << 18):
+                    imm19 -= 1 << 19
+                target_va = cbz_va + imm19 * 4
+                hits.append((cbz_va, w_cbz, target_va))
+                break
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 AVE_UCCmd_CheckParam_Open strncmp site in {bid}, got {len(hits)}")
+    cbz_va, orig_cbz, target_va = hits[0]
+    b_insn = 0x14000000 | (((target_va - cbz_va) >> 2) & 0x03FFFFFF)
+    fk.patch_u32(
+        "media.ave2_skip_version_check",
+        cbz_va,
+        b_insn,
+        expected_insn=orig_cbz,
+        note=f"Bypass AppleAVE2 minor-version strncmp mismatch (cbz w0 -> b {target_va:#x})",
+    )
+
+
+def patch_ane_and_manifest_macos_paths(fk: FilesetKernel) -> None:
+    """Align iPadOS ANE trust-verification & XNU MobileAsset manifest paths with macOS.
+
+    1. `com.apple.driver.AppleH11ANEInterface::aneVnodeTrustVerification` dynamically calls
+       `strlen()` + `strncmp()` against three hardcoded iOS paths; on macOS those
+       paths are `/Library/Caches/com.apple.ane{d,userd}/`, `/System/Library/AssetsV2/`, and
+       `/private/var/db/AppleIntelligencePlatform/AppModelAssets/`. Without this patch,
+       compiled ANE `.hwx` programs written by macOS `aneuserd` into
+       `/Library/Caches/com.apple.aneuserd/` fail kernel trust verification.
+    2. `AppleH11ANEInterfaceUserClient` also gates large ANE models behind the iOS-only
+       entitlement `com.apple.developer.ane.increased-model-size-limit` (absent on macOS).
+       Patching that entitlement check `bl` to `mov w0, #1` matches macOS desktop behavior.
+    3. `com.apple.kernel`'s MobileAsset manifest validator dynamically calls `strlen()` +
+       `strncmp()` against `/private/var/MobileAsset/AssetsV2/manifests/` instead of macOS's
+       `/System/Library/AssetsV2/manifests/`, returning `EINVAL (22)` for macOS manifests.
+    """
+    ane_bid = "com.apple.driver.AppleH11ANEInterface"
+    if ane_bid in fk.entries:
+        ane_tx = fk.entries[ane_bid].segments["__TEXT"]
+        ane_te = fk.entries[ane_bid].segments["__TEXT_EXEC"]
+        for tag, old_s, new_s in [
+            (
+                "ane.trust_cache_path",
+                b"/private/var/mobile/Library/Caches/com.apple.aned/\x00",
+                b"/Library/Caches/com.apple.ane\x00",
+            ),
+            (
+                "ane.trust_assets_path",
+                b"/private/var/MobileAsset/AssetsV2/\x00",
+                b"/System/Library/AssetsV2/\x00",
+            ),
+            (
+                "ane.trust_ai_assets_path",
+                b"/private/var/mobile/Library/AppleIntelligencePlatform/AppModelAssets/\x00",
+                b"/private/var/db/AppleIntelligencePlatform/AppModelAssets/\x00",
+            ),
+        ]:
+            assert len(new_s) <= len(old_s)
+            fo = fk.buf.find(old_s, ane_tx.fileoff, ane_tx.fileoff + ane_tx.filesize)
+            if fo < 0:
+                continue
+            if fk.buf.find(old_s, fo + 1, ane_tx.fileoff + ane_tx.filesize) >= 0:
+                raise AssertionError(f"Expected unique {old_s!r} in {ane_bid}")
+            va = ane_tx.vmaddr + (fo - ane_tx.fileoff)
+            padded = new_s + b"\x00" * (len(old_s) - len(new_s))
+            fk.patch_bytes(
+                tag,
+                va,
+                padded,
+                expected=old_s,
+                note=f"Align {ane_bid} trust path with macOS ({new_s[:-1].decode()})",
+            )
+
+        # Bypass iOS-only com.apple.developer.ane.increased-model-size-limit entitlement check
+        ent_s = b"com.apple.developer.ane.increased-model-size-limit\x00"
+        ent_fo = fk.buf.find(ent_s, ane_tx.fileoff, ane_tx.fileoff + ane_tx.filesize)
+        if ent_fo >= 0:
+            ent_va = ane_tx.vmaddr + (ent_fo - ane_tx.fileoff)
+            ent_page = ent_va & ~0xFFF
+            ent_off = ent_va & 0xFFF
+            ent_hits: list[tuple[int, int]] = []
+            for off in range(0, ane_te.filesize - 24, 4):
+                w = struct.unpack_from("<I", fk.buf, ane_te.fileoff + off)[0]
+                if (w & 0x9F000000) != 0x90000000:
+                    continue
+                imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                pc = ane_te.vmaddr + off
+                if ((pc & ~0xFFF) + (imm << 12)) != ent_page:
+                    continue
+                rd = w & 0x1F
+                w1 = struct.unpack_from("<I", fk.buf, ane_te.fileoff + off + 4)[0]
+                if (w1 & 0xFFC00000) != 0x91000000 or ((w1 >> 5) & 0x1F) != rd or ((w1 >> 10) & 0xFFF) != ent_off:
+                    continue
+                # Expect bl within +8..+20 followed immediately by strb w0, [x?, #imm]
+                for delta in (8, 12, 16, 20):
+                    w_bl = struct.unpack_from("<I", fk.buf, ane_te.fileoff + off + delta)[0]
+                    w_st = struct.unpack_from("<I", fk.buf, ane_te.fileoff + off + delta + 4)[0]
+                    if (w_bl & 0xFC000000) == 0x94000000 and (w_st & 0xFFC0001F) == 0x39000000:
+                        ent_hits.append((pc + delta, w_bl))
+                        break
+            if len(ent_hits) == 1:
+                bl_va, orig_bl = ent_hits[0]
+                fk.patch_u32(
+                    "ane.allow_increased_model_size",
+                    bl_va,
+                    0x52800020,  # mov w0, #1
+                    expected_insn=orig_bl,
+                    note="Grant macOS ANE model size limit without iOS-only entitlement",
+                )
+            elif len(ent_hits) == 0:
+                # older iPadOS (A12) uses copyClientEntitlement() returning an OSObject* that is
+                # released on exit; verify that call pattern exists and leave it unpatched safely.
+                has_copy_ent = False
+                for off in range(0, ane_te.filesize - 24, 4):
+                    w = struct.unpack_from("<I", fk.buf, ane_te.fileoff + off)[0]
+                    if (w & 0x9F000000) != 0x90000000:
+                        continue
+                    imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+                    if imm & (1 << 20):
+                        imm -= 1 << 21
+                    pc = ane_te.vmaddr + off
+                    if ((pc & ~0xFFF) + (imm << 12)) != ent_page:
+                        continue
+                    rd = w & 0x1F
+                    w1 = struct.unpack_from("<I", fk.buf, ane_te.fileoff + off + 4)[0]
+                    if (w1 & 0xFFC00000) == 0x91000000 and ((w1 >> 5) & 0x1F) == rd and ((w1 >> 10) & 0xFFF) == ent_off:
+                        if (struct.unpack_from("<I", fk.buf, ane_te.fileoff + off + 12)[0] & 0xFC000000) == 0x94000000:
+                            has_copy_ent = True
+                            break
+                if not has_copy_ent:
+                    raise LookupError(f"Expected 1 ANE increased-model-size-limit check in {ane_bid}, got 0")
+            else:
+                raise LookupError(f"Expected 1 ANE increased-model-size-limit check in {ane_bid}, got {len(ent_hits)}")
+
+    # XNU MobileAsset manifest validator path (/private/var/MobileAsset/AssetsV2/manifests/ -> /System/Library/AssetsV2/manifests/)
+    k_tx = fk.entries["com.apple.kernel"].segments["__TEXT"]
+    k_old = b"/private/var/MobileAsset/AssetsV2/manifests/\x00"
+    k_new = b"/System/Library/AssetsV2/manifests/\x00"
+    k_fo = fk.buf.find(k_old, k_tx.fileoff, k_tx.fileoff + k_tx.filesize)
+    if k_fo < 0:
+        raise LookupError("Could not locate MobileAsset manifests path in com.apple.kernel")
+    if fk.buf.find(k_old, k_fo + 1, k_tx.fileoff + k_tx.filesize) >= 0:
+        raise AssertionError("Expected unique MobileAsset manifests path in com.apple.kernel")
+    k_va = k_tx.vmaddr + (k_fo - k_tx.fileoff)
+    fk.patch_bytes(
+        "bsd.mobileasset_manifests_path",
+        k_va,
+        k_new + b"\x00" * (len(k_old) - len(k_new)),
+        expected=k_old,
+        note="Align XNU MobileAsset manifest prefix with macOS (/System/Library/AssetsV2/manifests/)",
+    )
+
+
+def patch_ios_entitlement_gates_macos(fk: FilesetKernel) -> None:
+    """Remove eight iOS/iPadOS-only entitlement gates absent from macOS.
+
+    Verified by systematic diff of all shared kexts & com.apple.kernel between
+    iPadOS and macOS:
+      1. `AppleMultitouchDriver` (`com.apple.hid.multitouch.user-access`): iOS gates
+         `AppleMultitouchDeviceUserClient::initWithTask`; macOS leaves it open for
+         `MultitouchSupport.framework`, System Settings Trackpad/Mouse, and 3rd-party
+         trackpad/gesture utilities. We skip `copyClientEntitlement`, assign
+         `x19 = kOSBooleanTrue` (whose `release()` is a singleton no-op, matching the
+         epilogue's unconditional `x19->release()`), and branch to the allow path.
+      2. `AppleActuatorDriver` (`com.apple.hid.multitouch.user-access`): identical
+         iOS-only gate in `AppleActuatorUserClient::initWithTask`.
+      3. `com.apple.kernel` (`com.apple.developer.device-information.user-assigned-device-name`):
+         iOS redacts `sysctl kern.hostname` / `gethostname()` to `"localhost"` for
+         unentitled 3rd-party apps; macOS always returns the real hostname.
+      4. `com.apple.kernel` (`com.apple.private.vfs.unmunged-access-time`): iOS munges
+         `stat().st_atime` unless processes hold this entitlement; macOS always gives
+         unmunged `st_atime`.
+      5. `com.apple.kernel` (`com.apple.private.memoryinfo`): iOS returns `KERN_DENIED`
+         (53) from `mach_memory_info()` without this entitlement; macOS allows it.
+      6. `com.apple.kernel` (`com.apple.private.ktrace-allow`): iOS requires this
+         entitlement instead of macOS's standard `uid == 0` root check for `ktrace` /
+         `fs_usage` / `sc_usage` / `latency` / `powermetrics` / Instruments.
+      7. `com.apple.kernel` (`com.apple.private.bindfs-allow`): iOS rejects `mount -t bindfs`
+         even for `root` without this entitlement (`bindfs_unmount` already falls back to
+         `cr_uid == 0`); enforce `cr_uid == 0` in `bindfs_mount` to match macOS.
+      8. `com.apple.kernel` (`com.apple.private.cs.debugger`): iOS rejects non-`CS_DEBUGGED`
+         `pmap_cs_allow_invalid` (`KERN_DENIED`) and PPL cross-process debugger page access
+         (`KERN_CODESIGN_ERROR`) unless the debugger holds this iOS-only entitlement, blocking
+         macOS `lldb` / `debugserver` / Instruments software breakpoints while still enforcing
+         `pmap->cs_debugged` on the debuggee.
+    """
+    # 1 & 2: AppleMultitouchDriver & AppleActuatorDriver (com.apple.hid.multitouch.user-access)
+    for tag_prefix, bid in [
+        ("hid.multitouch_allow_macos_clients", "com.apple.driver.AppleMultitouchDriver"),
+        ("hid.actuator_allow_macos_clients", "com.apple.driver.AppleActuatorDriver"),
+    ]:
+        if bid not in fk.entries:
+            continue
+        ent_va = fk.find_cstring(b"com.apple.hid.multitouch.user-access\x00", bid)
+        xrefs = fk.find_adrp_add_xrefs(ent_va, bid)
+        if len(xrefs) != 1:
+            raise LookupError(f"Expected 1 xref to com.apple.hid.multitouch.user-access in {bid}, got {len(xrefs)}")
+        xr = xrefs[0]
+        # Pattern: adrp+add (+0,+4), mov x0, x21 (+8), bl copyClientEntitlement (+12),
+        #          cbz x0, <fail> (+16), mov x19, x0 (+20), ... cmp x8, x0 (+40), b.eq <allow> (+44)
+        bl_va = xr + 12
+        cbz_va = xr + 16
+        w_bl = fk.read_u32(bl_va)
+        w_cbz = fk.read_u32(cbz_va)
+        if (w_bl & 0xFC000000) != 0x94000000 or (w_cbz & 0xFF00001F) != 0xB4000000:
+            raise LookupError(f"Unexpected copyClientEntitlement prologue in {bid} @ {xr:#x}")
+        cmp_va = None
+        beq_va = None
+        allow_va = None
+        for d in range(28, 56, 4):
+            wc = fk.read_u32(xr + d)
+            wb = fk.read_u32(xr + d + 4)
+            # cmp x8, x0 (0xEB00011F) ; b.eq <allow> (0x54000000 with cond=0)
+            if wc == 0xEB00011F and (wb & 0xFF00001F) == 0x54000000:
+                cmp_va = xr + d
+                beq_va = xr + d + 4
+                imm19 = (wb >> 5) & 0x7FFFF
+                if imm19 & (1 << 18):
+                    imm19 -= 1 << 19
+                allow_va = beq_va + imm19 * 4
+                break
+        if cmp_va is None or beq_va is None or allow_va is None:
+            raise LookupError(f"Could not locate kOSBooleanTrue cmp/b.eq in {bid} @ {xr:#x}")
+        fk.patch_u32(f"{tag_prefix}_0", bl_va, NOP, expected_insn=w_bl, note=f"{bid}: skip copyClientEntitlement")
+        fk.patch_u32(f"{tag_prefix}_1", cbz_va, NOP, expected_insn=w_cbz, note=f"{bid}: skip NULL entitlement reject")
+        fk.patch_u32(
+            f"{tag_prefix}_2",
+            cmp_va,
+            0xAA0803F3,  # mov x19, x8 (kOSBooleanTrue singleton so epilogue x19->release() is a safe no-op)
+            expected_insn=0xEB00011F,
+            note=f"{bid}: set x19 = kOSBooleanTrue before allow branch",
+        )
+        fk.patch_u32(
+            f"{tag_prefix}_3",
+            beq_va,
+            fk.encode_b(beq_va, allow_va),
+            expected_insn=fk.read_u32(beq_va),
+            note=f"{bid}: unconditionally allow macOS user clients -> {allow_va:#x}",
+        )
+
+    # 3: sysctl_hostname (com.apple.developer.device-information.user-assigned-device-name)
+    hn_va = fk.find_cstring(b"com.apple.developer.device-information.user-assigned-device-name\x00", "com.apple.kernel")
+    hn_xrefs = fk.find_adrp_add_xrefs(hn_va, "com.apple.kernel")
+    if len(hn_xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to user-assigned-device-name, got {len(hn_xrefs)}")
+    xr = hn_xrefs[0]
+    cbz_va = None
+    real_hn_va = None
+    for d in range(8, 24, 4):
+        w = fk.read_u32(xr + d)
+        if (w & 0xFF00001F) == 0x34000000:  # cbz w0, <real_hostname>
+            cbz_va = xr + d
+            imm19 = (w >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            real_hn_va = cbz_va + imm19 * 4
+            break
+    if cbz_va is None or real_hn_va is None:
+        raise LookupError(f"Could not locate cbz w0 after user-assigned-device-name @ {xr:#x}")
+    fk.patch_u32(
+        "bsd.hostname_no_ios_redaction",
+        cbz_va,
+        fk.encode_b(cbz_va, real_hn_va),
+        expected_insn=fk.read_u32(cbz_va),
+        note=f"Return real hostname to all macOS apps (skip iOS 'localhost' redaction -> {real_hn_va:#x})",
+    )
+
+    # 4: unmunged st_atime (com.apple.private.vfs.unmunged-access-time — iOS 27+)
+    try:
+        at_va = fk.find_cstring(b"com.apple.private.vfs.unmunged-access-time\x00", "com.apple.kernel")
+    except LookupError:
+        at_va = None
+    if at_va is not None:
+        at_xrefs = fk.find_adrp_add_xrefs(at_va, "com.apple.kernel")
+        if not at_xrefs:
+            raise LookupError("Could not locate com.apple.private.vfs.unmunged-access-time xrefs")
+        for idx, xr in enumerate(at_xrefs):
+            bl_va = xr + 8
+            w_bl = fk.read_u32(bl_va)
+            w_cbz = fk.read_u32(bl_va + 4)
+            if (w_bl & 0xFC000000) != 0x94000000 or (w_cbz & 0xFF00001F) != 0x34000000:
+                raise LookupError(f"Unexpected unmunged-access-time check @ {xr:#x}")
+            fk.patch_u32(
+                f"bsd.unmunged_atime_macos_{idx}",
+                bl_va,
+                0x52800020,  # mov w0, #1
+                expected_insn=w_bl,
+                note="Enable unmunged stat().st_atime for all macOS processes",
+            )
+
+    # 5: mach_memory_info (com.apple.private.memoryinfo)
+    mi_va = fk.find_cstring(b"com.apple.private.memoryinfo\x00", "com.apple.kernel")
+    mi_xrefs = fk.find_adrp_add_xrefs(mi_va, "com.apple.kernel")
+    if len(mi_xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to com.apple.private.memoryinfo, got {len(mi_xrefs)}")
+    xr = mi_xrefs[0]
+    bl_va = xr + 8
+    w_bl = fk.read_u32(bl_va)
+    if (w_bl & 0xFC000000) != 0x94000000:
+        raise LookupError(f"Unexpected com.apple.private.memoryinfo check @ {xr:#x}")
+    fk.patch_u32(
+        "bsd.memoryinfo_allow_macos",
+        bl_va,
+        0x52800020,  # mov w0, #1
+        expected_insn=w_bl,
+        note="Allow mach_memory_info without iOS-only com.apple.private.memoryinfo entitlement",
+    )
+
+    # 6: ktrace root check (com.apple.private.ktrace-allow — iOS 27+)
+    try:
+        kt_va = fk.find_cstring(b"com.apple.private.ktrace-allow\x00", "com.apple.kernel")
+    except LookupError:
+        kt_va = None
+    if kt_va is not None:
+        kt_xrefs = fk.find_adrp_add_xrefs(kt_va, "com.apple.kernel")
+        if len(kt_xrefs) != 2:
+            raise LookupError(f"Expected 2 xrefs to com.apple.private.ktrace-allow, got {len(kt_xrefs)}")
+        for idx, xr in enumerate(kt_xrefs):
+            # 12 bytes before adrp x1, "com.apple.private.ktrace-allow": tbz w8, #0, <uid0_check>
+            tbz_va = xr - 12
+            w_tbz = fk.read_u32(tbz_va)
+            if (w_tbz & 0xFFF8001F) != 0x36000008:  # tbz w8, #0, <imm14>
+                raise LookupError(f"Expected tbz w8, #0 before ktrace-allow @ {tbz_va:#x}, got {w_tbz:#x}")
+            imm14 = (w_tbz >> 5) & 0x3FFF
+            if imm14 & (1 << 13):
+                imm14 -= 1 << 14
+            uid_va = tbz_va + imm14 * 4
+            fk.patch_u32(
+                f"bsd.ktrace_root_allow_macos_{idx}",
+                tbz_va,
+                fk.encode_b(tbz_va, uid_va),
+                expected_insn=w_tbz,
+                note=f"Enforce macOS root (uid==0) check for ktrace instead of iOS entitlement -> {uid_va:#x}",
+            )
+
+    # 7: bindfs_mount root check (com.apple.private.bindfs-allow)
+    bf_va = fk.find_cstring(b"com.apple.private.bindfs-allow\x00", "com.apple.kernel")
+    bf_xrefs = fk.find_adrp_add_xrefs(bf_va, "com.apple.kernel")
+    bindfs_patched = False
+    for xr in bf_xrefs:
+        # bindfs_mount: adrp+add (+0,+4), mov x17,#0xe4fe (+8), blraa x8,x17 (+12),
+        #               cbz w0, <allow> (+16), mov w0, #1 (+20) (no uid==0 fallback unlike bindfs_unmount)
+        w_blraa = fk.read_u32(xr + 12)
+        w_cbz = fk.read_u32(xr + 16)
+        w_eperm = fk.read_u32(xr + 20)
+        if w_blraa == 0xD73F0911 and (w_cbz & 0xFF00001F) == 0x34000000 and w_eperm == 0x52800020:
+            # Verify `ldr x20, [x3, #8]` (ctx->vc_ucred) sits immediately before the task lookup
+            if fk.read_u32(xr - 0x30) != 0xF9400474:
+                raise LookupError(f"Expected ldr x20, [x3, #8] at bindfs_mount {xr - 0x30:#x}")
+            fk.patch_u32(
+                "bsd.bindfs_mount_root_allow_macos",
+                xr + 12,
+                0xB9401A80,  # ldr w0, [x20, #0x18] (cr_uid == 0 -> cbz w0, allow; else EPERM)
+                expected_insn=w_blraa,
+                note="Enforce macOS root (uid==0) check in bindfs_mount instead of iOS-only bindfs-allow",
+            )
+            bindfs_patched = True
+            break
+    if not bindfs_patched:
+        raise LookupError(f"Could not locate bindfs_mount entitlement gate (xrefs={len(bf_xrefs)})")
+
+    # 8: macOS debugger parity (com.apple.private.cs.debugger) — pmap_cs_allow_invalid & PPL
+    dbg_va = fk.find_cstring(b"com.apple.private.cs.debugger\x00", "com.apple.kernel")
+    dbg_xrefs = fk.find_adrp_add_xrefs(dbg_va, "com.apple.kernel")
+    dbg_allow_patched = False
+    dbg_ppl_patched = False
+    for xr in dbg_xrefs:
+        w_m12 = fk.read_u32(xr + 12)
+        w_m16 = fk.read_u32(xr + 16)
+        w_m20 = fk.read_u32(xr + 20)
+        # 8a: pmap_cs_allow_invalid: blraa x8, x17 (+12); cbz w0, <allow> (+16); mov w0, #0x35 (+20)
+        if w_m12 == 0xD73F0911 and (w_m16 & 0xFF00001F) == 0x34000000 and w_m20 == 0x528006A0:
+            imm19 = (w_m16 >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            allow_va = (xr + 16) + imm19 * 4
+            fk.patch_u32(
+                "bsd.cs_allow_invalid_macos",
+                xr + 16,
+                fk.encode_b(xr + 16, allow_va),
+                expected_insn=w_m16,
+                note=f"Remove iOS-only com.apple.private.cs.debugger gate in pmap_cs_allow_invalid -> {allow_va:#x}",
+            )
+            dbg_allow_patched = True
+        # 8b: PPL cross-pmap debugger page check:
+        #     +8: mov x0, x19; +12: mov x1, x23; +16: mov x2, #0; +20: mov w3, #0; +24: bl <ent_check>
+        #     +28: mov x22, x0; +32: mov x0, x20; +36: mov x1, x23; +40: mov x2, #0; +44: mov w3, #0; +48: bl <ent_check>
+        elif (
+            fk.read_u32(xr + 8) == 0xAA1303E0
+            and fk.read_u32(xr + 12) == 0xAA1703E1
+            and (fk.read_u32(xr + 24) & 0xFC000000) == 0x94000000
+            and fk.read_u32(xr + 28) == 0xAA0003F6
+            and fk.read_u32(xr + 32) == 0xAA1403E0
+            and fk.read_u32(xr + 36) == 0xAA1703E1
+            and (fk.read_u32(xr + 48) & 0xFC000000) == 0x94000000
+        ):
+            fk.patch_u32(
+                "ppl.cs_debugger_entitlement_macos_0",
+                xr + 24,
+                0xD2800020,  # mov x0, #1 (still enforces target pmap->cs_debugged bit!)
+                expected_insn=fk.read_u32(xr + 24),
+                note="Remove iOS-only com.apple.private.cs.debugger check in PPL (caller pmap)",
+            )
+            fk.patch_u32(
+                "ppl.cs_debugger_entitlement_macos_1",
+                xr + 48,
+                0xD2800020,  # mov x0, #1 (still enforces caller pmap->cs_debugged bit!)
+                expected_insn=fk.read_u32(xr + 48),
+                note="Remove iOS-only com.apple.private.cs.debugger check in PPL (target pmap)",
+            )
+            dbg_ppl_patched = True
+    if not (dbg_allow_patched and dbg_ppl_patched):
+        raise LookupError(
+            f"Could not locate com.apple.private.cs.debugger gates "
+            f"(allow={dbg_allow_patched}, ppl={dbg_ppl_patched})"
+        )
+
+
+def patch_usb_interface_userclient_macos(fk: FilesetKernel) -> None:
+    """Align AppleUSBHostInterfaceUserClient::sMethods[25..33] with macOS.
+
+    iPadOS `IOUSBHostFamily` inserts 2 iOS-only external methods at selectors 25 & 26
+    ((2,0,0,0) and (3,0,0,0)), shifting all 9 standard macOS selectors 25..33
+    (_GetPipePropertiesV2, _GetPipePropertiesV3, _GetEndpointPropertiesV3,
+    _supportsStreams, _createStreams, _getConfiguredStreams, _RegisterDriver,
+    _SetDeviceIdlePolicy, _SetPipeIdlePolicy) up to 27..35.
+
+    Every entry uses `auth=1, key=0, addrDiv=0, div=0xbcad` (no address
+    diversification), so rotating entries [25..35] left by 2 while strictly
+    preserving each slot's DYLD_CHAINED_PTR_64_KERNEL_CACHE `next` delta
+    (bits [62:51]) aligns all 34 macOS selectors 0..33 1:1 with zero __TEXT_EXEC
+    caves and zero chained-fixup disruption.
+    """
+    bid = "com.apple.iokit.IOUSBHostFamily"
+    ent = fk.entries.get(bid)
+    if ent is None or "__DATA_CONST" not in ent.segments:
+        return
+    seg = ent.segments["__DATA_CONST"]
+    blob = fk.buf[seg.fileoff : seg.fileoff + seg.filesize]
+
+    # Locate the 36-entry AppleUSBHostInterfaceUserClient::sMethods table (24 B/entry)
+    hits: list[int] = []
+    for off in range(0, len(blob) - 36 * 24, 8):
+        if (
+            struct.unpack_from("<IIII", blob, off + 8) == (1, 0, 0, 0)
+            and struct.unpack_from("<IIII", blob, off + 2 * 24 + 8) == (0, 0, 1, 0)
+            and struct.unpack_from("<IIII", blob, off + 24 * 24 + 8) == (1, 0, 0, 0xFFFFFFFF)
+            and struct.unpack_from("<IIII", blob, off + 25 * 24 + 8) == (2, 0, 0, 0)
+            and struct.unpack_from("<IIII", blob, off + 26 * 24 + 8) == (3, 0, 0, 0)
+            and struct.unpack_from("<IIII", blob, off + 27 * 24 + 8) == (1, 0, 8, 0)
+            and struct.unpack_from("<IIII", blob, off + 28 * 24 + 8) == (2, 0, 0, 15)
+            and struct.unpack_from("<IIII", blob, off + 29 * 24 + 8) == (4, 0, 0, 15)
+        ):
+            hits.append(seg.vmaddr + off)
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 AppleUSBHostInterfaceUserClient::sMethods in {bid}, got {len(hits)}")
+
+    tbl_va = hits[0]
+    span_va = tbl_va + 25 * 24
+    span_fo = fk.va_to_off(span_va)
+    old_span = bytes(fk.buf[span_fo : span_fo + 11 * 24])
+
+    # Parse entries [25..35], verify addrDiv == 0 on all 11 chained fixups
+    entries: list[tuple[int, bytes]] = []
+    next_mask = 0xFFF << 51
+    for i in range(11):
+        eoff = i * 24
+        fn_q = struct.unpack_from("<Q", old_span, eoff)[0]
+        auth = (fn_q >> 63) & 1
+        adiv = (fn_q >> 48) & 1
+        if auth != 1 or adiv != 0:
+            raise AssertionError(
+                f"AppleUSBHostInterfaceUserClient::sMethods[{25 + i}] unexpected PAC flags "
+                f"(auth={auth}, addrDiv={adiv})"
+            )
+        entries.append((fn_q, old_span[eoff + 8 : eoff + 24]))
+
+    # Rotate left by 2: new[0..8] = old[2..10] (macOS 25..33), new[9..10] = old[0..1] (iOS extra)
+    rotated = entries[2:] + entries[:2]
+    new_span = bytearray(11 * 24)
+    for i in range(11):
+        slot_next = entries[i][0] & next_mask
+        moved_fn = (rotated[i][0] & ~next_mask) | slot_next
+        struct.pack_into("<Q", new_span, i * 24, moved_fn)
+        new_span[i * 24 + 8 : i * 24 + 24] = rotated[i][1]
+
+    fk.patch_bytes(
+        "usb.interface_userclient_macos_selectors",
+        span_va,
+        bytes(new_span),
+        expected=old_span,
+        note="Rotate AppleUSBHostInterfaceUserClient::sMethods[25..35] left by 2 to match macOS selectors 25..33",
     )
 
 
@@ -5570,14 +8631,18 @@ def patch_agx_opengl_bundle(fk: FilesetKernel) -> None:
     )
 
 
-def patch_vm_enable_swap(fk: FilesetKernel) -> None:
+def patch_vm_enable_swap(fk: FilesetKernel, use_vm_vol: bool = False) -> None:
     """Switch vm_compressor_mode from 32 (iPadOS no-swap) to 4 (macOS swap-enabled).
 
-    iPadOS 27.3 XNU already compiles in full encrypted compressed swap
-    (`vm_compressor_backing_store`, `vm_swapfile_pager`, `/private/var/vm/swapfile*`,
-    ephemeral in-kernel key with no SEP dependency), defaulting `vm_compressor_mode`
-    in `__DATA_CONST` to 32 (`VM_PAGER_FREEZER_COMPRESSOR_NO_SWAP`) whereas macOS
-    (`mac13g`) sets it to 4 (`VM_PAGER_COMPRESSOR_WITH_SWAP`).
+    iPadOS XNU already compiles in full encrypted compressed swap
+    (`vm_compressor_backing_store`, `vm_swapfile_pager`, ephemeral in-kernel key
+    with no SEP dependency), defaulting `vm_compressor_mode` in `__DATA_CONST`
+    to 32 (`VM_PAGER_FREEZER_COMPRESSOR_NO_SWAP`) whereas macOS (`mac13g`) sets
+    it to 4 (`VM_PAGER_COMPRESSOR_WITH_SWAP`).
+
+    In split-volume layout (`use_vm_vol=True`), also retargets `swapfilename` in
+    `__DATA` from `/private/var/vm/swapfile` to `/System/Volumes/VM/swapfile`
+    so encrypted swapfiles live directly on the dedicated RW APFS VM volume.
     """
     sva = fk.find_cstring(b'vm: "vm_compressor_mode" is %d', "com.apple.kernel")
     xrefs = fk.find_adrp_add_xrefs(sva, "com.apple.kernel")
@@ -5611,6 +8676,164 @@ def patch_vm_enable_swap(fk: FilesetKernel) -> None:
         4,
         expected_insn=32,
         note="Switch vm_compressor_mode 32 (no-swap) -> 4 (VM_PAGER_COMPRESSOR_WITH_SWAP)",
+    )
+
+    if use_vm_vol:
+        old_prefix = b"/private/var/vm/swapfile\x00\x00\x00\x00"
+        new_prefix = b"/System/Volumes/VM/swapfile\x00"
+        data_seg = fk.entries["com.apple.kernel"].segments["__DATA"]
+        d_off = fk.va_to_off(data_seg.vmaddr)
+        pos = fk.buf.find(old_prefix, d_off, d_off + data_seg.filesize)
+        if pos < 0:
+            raise LookupError("Could not locate swapfilename '/private/var/vm/swapfile' in com.apple.kernel __DATA")
+        fk.patch_bytes(
+            "vm.swapfilename_vm_vol",
+            fk.off_to_va(pos),
+            new_prefix,
+            expected=old_prefix,
+            note="Retarget swapfilename to /System/Volumes/VM/swapfile (dedicated APFS VM volume)",
+        )
+
+
+def patch_memorystatus_desktop_swap(fk: FilesetKernel) -> None:
+    """Prevent iPadOS CONFIG_JETSAM from killing drivers and panicking under desktop RAM spikes.
+
+    Unlike macOS (!CONFIG_JETSAM), iPadOS XNU compiles in CONFIG_JETSAM:
+      1) In vm_compressor (when VM_CONFIG_SWAP_IS_ACTIVE=1), hitting 98% of the in-RAM
+         compressor ceiling sets sticky `memorystatus_vm_compressor_space_shortage = 1`
+         and wakes `memorystatus_thread` before VM_swapout can flush segments to disk.
+         Because macOS launchd does not populate iOS jetsam priority bands,
+         memorystatus_thread kills DriverKit dexts (Wi-Fi/HID) and user processes.
+      2) Once no jetsam victims remain, `memorystatus_thread` re-checks the sticky flag
+         and unconditionally panics (`memorystatus: all %s victims exhausted`), even when
+         compressed memory has already dropped back to 0% (OK).
+
+    Matches desktop macOS behavior by bypassing the iPadOS-only compressor-space-shortage
+    jetsam trigger (letting VM_swapout spill to /System/Volumes/VM/swapfile0..4) and
+    making `memorystatus_thread` yield/sleep instead of panicking when victims are exhausted.
+    """
+    # 1. Bypass vm_compressor's CONFIG_JETSAM compressor-space-shortage wake when swap is active.
+    ks_va = fk.find_cstring(b"memorystatus_kill_on_VM_compressor_space_shortage", "com.apple.kernel")
+    ks_xrefs = fk.find_adrp_add_xrefs(ks_va, "com.apple.kernel")
+    if len(ks_xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to memorystatus_kill_on_VM_compressor_space_shortage, got {len(ks_xrefs)}")
+    fn = ks_xrefs[0]
+    for _ in range(96):
+        if fk.read_u32(fn) == 0xD503237F:  # pacibsp
+            break
+        fn -= 4
+    else:
+        raise LookupError(f"Could not find pacibsp before {ks_xrefs[0]:#x}")
+
+    flag_va = None
+    for va in range(fn, fn + 0x40, 4):
+        w = fk.read_u32(va)
+        if (w & 0x9F000000) == 0x90000000:
+            w2 = fk.read_u32(va + 4)
+            if (w2 & 0xFF800000) == 0x91000000:
+                immhi = (w >> 5) & 0x7FFFF
+                immlo = (w >> 29) & 3
+                imm = (immhi << 2) | immlo
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                flag_va = ((va & ~0xFFF) + (imm << 12)) + ((w2 >> 10) & 0xFFF)
+                break
+    if flag_va is None:
+        raise LookupError(f"Could not locate compressor_space_shortage flag in {fn:#x}")
+
+    vm_xrefs = [x for x in fk.find_adrp_add_xrefs(flag_va, "com.apple.kernel") if abs(x - fn) > 0x100000]
+    if len(vm_xrefs) < 2:
+        raise LookupError(f"Expected >=2 vm_compressor xrefs to {flag_va:#x}, got {len(vm_xrefs)}")
+    x1, x2 = vm_xrefs[0], vm_xrefs[1]
+    tbz_va = None
+    skip_va = None
+    for va in range(x1 - 0x40, x1, 4):
+        w = fk.read_u32(va)
+        if (w & 0x7F000000) == 0x36000000:  # tbz
+            imm = (w >> 5) & 0x3FFF
+            if imm & 0x2000:
+                imm -= 0x4000
+            tgt = va + imm * 4
+            if tgt > x2:
+                tbz_va = va
+                skip_va = tgt
+                break
+    if tbz_va is None or skip_va is None:
+        raise LookupError(f"Could not locate VM_CONFIG_SWAP_IS_ACTIVE tbz before {x1:#x}")
+    fk.patch_u32(
+        "vm.compressor_no_jetsam_on_swap",
+        tbz_va,
+        fk.encode_b(tbz_va, skip_va),
+        expected_insn=fk.read_u32(tbz_va),
+        note=f"Bypass iPadOS CONFIG_JETSAM compressor-space-shortage wake so swap spills to VM volume ({tbz_va:#x} -> {skip_va:#x})",
+    )
+
+    # 2. Never panic in memorystatus_thread when jetsam victims are exhausted; yield/sleep instead.
+    ve_va = fk.find_cstring(b"victims exhausted", "com.apple.kernel")
+    ve_xrefs = fk.find_adrp_add_xrefs(ve_va, "com.apple.kernel")
+    if len(ve_xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to 'victims exhausted', got {len(ve_xrefs)}")
+    panic_xr = ve_xrefs[0]
+    branches: list[tuple[int, int]] = []
+    for va in range(panic_xr - 0x1800, panic_xr, 4):
+        w = fk.read_u32(va)
+        tgt = None
+        if (w & 0xFC000000) == 0x14000000:  # b
+            imm = w & 0x3FFFFFF
+            if imm & 0x2000000:
+                imm -= 0x4000000
+            tgt = va + imm * 4
+        elif (w & 0x7E000000) == 0x36000000:  # tbz / tbnz
+            imm = (w >> 5) & 0x3FFF
+            if imm & 0x2000:
+                imm -= 0x4000
+            tgt = va + imm * 4
+        if tgt is not None and (panic_xr - 0x24) <= tgt <= panic_xr:
+            branches.append((va, tgt))
+    if len(branches) < 2:
+        raise LookupError(f"Could not locate memorystatus_thread victims-exhausted check block before {panic_xr:#x}")
+    last_b = branches[-1][0]
+    tbz_sleep = last_b - 4
+    w_sleep = fk.read_u32(tbz_sleep)
+    if (w_sleep & 0x7F000000) != 0x36000000:
+        raise LookupError(f"Expected tbz to sleep target before {last_b:#x}, got {w_sleep:#x}")
+    imm = (w_sleep >> 5) & 0x3FFF
+    if imm & 0x2000:
+        imm -= 0x4000
+    sleep_va = tbz_sleep + imm * 4
+    first_check_va = branches[0][0] - 4
+    fk.patch_u32(
+        "vm.memorystatus_no_exhausted_panic",
+        first_check_va,
+        fk.encode_b(first_check_va, sleep_va),
+        expected_insn=fk.read_u32(first_check_va),
+        note=f"Yield/sleep instead of panicking in memorystatus_thread when jetsam victims exhausted ({first_check_va:#x} -> {sleep_va:#x})",
+    )
+
+    # 3. Prevent memorystatus_update_system_health from flagging compressor_exhausted ([x19, #0xf])
+    #    purely on the iPadOS in-RAM compressor segment ceiling before VM_swapout flushes to disk.
+    #    Real OOM (available_pages_below_critical, swap_exhausted, zone_map_is_exhausted) remains active.
+    ce_va = fk.find_cstring(b"compressor_exhausted", "com.apple.kernel")
+    ce_xrefs = fk.find_adrp_add_xrefs(ce_va, "com.apple.kernel")
+    if len(ce_xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to 'compressor_exhausted', got {len(ce_xrefs)}")
+    ce_xr = ce_xrefs[0]
+    ce_strb_va = None
+    for va in range(ce_xr - 0x600, ce_xr, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        # cset wR, hi (csinc wR, wzr, wzr, ls == 0x1A9F97E0 | rd) followed by strb wR, [x19, #0xf] (0x39003E60 | rd)
+        if (w0 & 0xFFFFFFE0) == 0x1A9F97E0 and (w1 & 0xFFFFFFE0) == 0x39003E60 and (w0 & 31) == (w1 & 31):
+            ce_strb_va = va + 4
+            break
+    if ce_strb_va is None:
+        raise LookupError(f"Could not locate compressor_exhausted store before {ce_xr:#x}")
+    fk.patch_u32(
+        "vm.memorystatus_no_compressor_exhausted",
+        ce_strb_va,
+        0x39003E7F,  # strb wzr, [x19, #0xf]
+        expected_insn=fk.read_u32(ce_strb_va),
+        note=f"Suppress iPadOS in-RAM compressor_exhausted jetsam trigger so VM_swapout spills to VM volume ({ce_strb_va:#x})",
     )
 
 
@@ -6014,6 +9237,14 @@ def patch_battery_bpcc(fk: FilesetKernel) -> None:
         # mov w1, #0x4343; movk w1, #0x4250, lsl #16 ('BPCC')
         if w0 == 0x52886861 and w1 == 0x72A84A01:
             hits.append(te.vmaddr + off)
+    if not hits:
+        # older iPadOS (A12) AppleSmartBatteryManagerEmbedded reads CHCC/BPEX instead of BPCC.
+        has_bpex = any(
+            fk.read_u32(te.vmaddr + off) == 0x5288AB01 and fk.read_u32(te.vmaddr + off + 4) == 0x72A84A01
+            for off in range(0, te.filesize - 4, 4)
+        )
+        if has_bpex:
+            return
     if len(hits) != 1:
         raise LookupError(f"Expected 1 BPCC read in {kext}, got {len(hits)}: {[hex(x) for x in hits]}")
     bpcc_va = hits[0]
@@ -6102,7 +9333,7 @@ def patch_nvram_block_mac_vars(fk: FilesetKernel) -> None:
     if hook_va is None:
         raise LookupError(f"Could not locate ldr x24, [x20, #8] hook in IODTNVRAM::verifyPermission near {xr:#x}")
 
-    cave_budget = 0x200
+    cave_budget = 0x1e0
     cave_va = fk.allocate_exec_cave(cave_budget, align=16, near_va=hook_va)
     k_exec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
     if not (k_exec.vmaddr <= cave_va and cave_va + cave_budget <= k_exec.vmaddr + k_exec.vmsize):
@@ -6136,7 +9367,7 @@ def patch_nvram_block_mac_vars(fk: FilesetKernel) -> None:
 def patch_amfi_ce_linear_scan(fk: FilesetKernel) -> None:
     """Bypass CoreEntitlements accelerated index (CEBuildIndexForContext / CEQueryContext).
 
-    On iPadOS 27.3 running macOS 27.3 userland, macOS system apps with 100+ entitlements
+    On iPadOS running macOS userland, macOS system apps with 100+ entitlements
     (Dock, Finder, WindowServer, etc.) overflow CEBuildIndexForContext's index buffer,
     triggering a fatal `-fbounds-safety` trap (`brk #0x5519`) during `get-task-allow`
     lookups (e.g. `ps` / `sysctl` / `task_for_pid`).
@@ -6153,6 +9384,7 @@ def patch_amfi_ce_linear_scan(fk: FilesetKernel) -> None:
     amfi_te = fk.entries["com.apple.driver.AppleMobileFileIntegrity"].segments["__TEXT_EXEC"]
     build_hook = None
     build_epilogue = None
+    build_ok_insn = 0x52800016  # mov w22, #0 (newer XNU epilogue starts with `mov x0, x22`)
     index_size_va = None
     query_cbz = None
     query_linear = None
@@ -6192,12 +9424,24 @@ def patch_amfi_ce_linear_scan(fk: FilesetKernel) -> None:
             and w2 == 0xAA0003F3
             and w3 == 0x9100E3E1
         ):
-            # Find epilogue `mov x0, x22` (0xAA1603E0) preceded by `stp x20, x23, [x19, #0x30]` (0xA9035E74)
+            # newer XNU epilogue: `stp x20, x23, [x19, #0x30]; mov x0, x22; ldp x29, x30, ...`
+            # older XNU epilogue: `mov w0, #0; stp x20, x22, [x19, #0x30]; ldp x29, x30, ...`
             for d in range(0x100, 0x220, 4):
                 p = va + d
-                if fk.read_u32(p) == 0xA9035E74 and fk.read_u32(p + 4) == 0xAA1603E0:
+                wp0 = fk.read_u32(p)
+                wp1 = fk.read_u32(p + 4)
+                if wp0 == 0xA9035E74 and wp1 == 0xAA1603E0:
                     build_hook = va + 8  # right after `cbz x0, null_err`
                     build_epilogue = p + 4
+                    build_ok_insn = 0x52800016  # mov w22, #0
+                    bl_w = fk.read_u32(build_hook + 8)
+                    if (bl_w & 0xFC000000) == 0x94000000:
+                        index_size_va = _extract_bl_target(bl_w, build_hook + 8)
+                    break
+                if wp0 == 0xA9035A74 and (wp1 & 0xFFC07FFF) == 0xA9407BFD:
+                    build_hook = va + 8
+                    build_epilogue = p + 4  # ldp x29, x30, [sp, #...]
+                    build_ok_insn = 0x52800000  # mov w0, #0
                     bl_w = fk.read_u32(build_hook + 8)
                     if (bl_w & 0xFC000000) == 0x94000000:
                         index_size_va = _extract_bl_target(bl_w, build_hook + 8)
@@ -6245,7 +9489,7 @@ def patch_amfi_ce_linear_scan(fk: FilesetKernel) -> None:
     fk.patch_u32(
         "amfi.ce_build_index_ok",
         build_hook + 4,
-        0x52800016,  # mov w22, #0
+        build_ok_insn,
         expected_insn=0x9100E3E1,  # add x1, sp, #0x38
         note="Set CE_OK (0) in CEBuildIndexForContext",
     )
@@ -6573,6 +9817,35 @@ def _find_ioacc_ext_configure_power(fk: FilesetKernel) -> dict[str, int] | None:
     return None
 
 
+def patch_bsd_shared_region_preboot_path(fk: FilesetKernel) -> None:
+    """Point shared_region_map_and_slide_2_np's Preboot Cryptex lookup at macOS's `/System/Volumes/Preboot`.
+
+    iPadOS XNU checks `vnode_lookup("/private/preboot/Cryptexes", ...)` to verify that a
+    shared cache outside the root volume (such as DriverKit's `dyld_shared_cache_arm64e`
+    inside grafted `SystemCryptex` `os.dmg`) resides on the Preboot mount. On macOS, Preboot
+    is mounted at `/System/Volumes/Preboot` rather than `/private/preboot`, so DriverKit
+    dexts (`AppleBCMWLAN`, `AppleUserHIDDrivers`, `IOUserDockChannelSerial`) fail to map
+    their shared cache (`not on process' root volume nor preboot volume`) on fresh installs.
+
+    Replaces the unique 27-byte cstring `/private/preboot/Cryptexes\\0` in-place with
+    `/System/Volumes/Preboot\\0\\0\\0\\0` (same length, zero code changes).
+    """
+    old_s = b"/private/preboot/Cryptexes\x00"
+    new_s = b"/System/Volumes/Preboot\x00\x00\x00\x00"
+    assert len(new_s) == len(old_s)
+    va = fk.find_cstring(old_s, "com.apple.kernel")
+    xrefs = fk.find_adrp_add_xrefs(va, "com.apple.kernel")
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to /private/preboot/Cryptexes, got {len(xrefs)}")
+    fk.patch_bytes(
+        "bsd.shared_region_preboot_path",
+        va,
+        new_s,
+        expected=old_s,
+        note="Redirect shared_region Preboot Cryptex mount check to /System/Volumes/Preboot",
+    )
+
+
 def patch_bsd_disable_pac_shared_region_id(fk: FilesetKernel) -> None:
     """Ignore com.apple.pac.shared_region_id so WebContent shares the default dyld shared region."""
     sva = fk.find_cstring(b"com.apple.pac.shared_region_id\x00", "com.apple.kernel")
@@ -6625,7 +9898,7 @@ def patch_bsd_disable_jit_fatal_exceptions(fk: FilesetKernel) -> None:
 def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
     """Install in-kernel VFS firmlinks + MNT_EXT_ROOT_DATA_VOL + MNTK_SWAP_MOUNT for split-volume boot.
 
-    Dynamically locates all 6 hook sites in 24C69 com.apple.kernel + com.apple.filesystems.apfs
+    Dynamically locates all 6 hook sites in com.apple.kernel + com.apple.filesystems.apfs
     via symmap + strict expected-instruction verification, compiles `kernel_caves/firmlink_cave.c`,
     and patches:
       1. `___mac_mount` -> `bl _mount_common` (sets MNT_EXT_ROOT_DATA_VOL on /System/Volumes/Data,
@@ -6636,11 +9909,11 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
     """
     import json
     import os
-    from patcher.config import get_scratch_dir
+    from .config import resolve_symmap_path
 
-    sym_p = Path(os.environ.get("MACOSONIPAD_SYMMAP") or (get_scratch_dir() / "symmap_24C69_ipad8b.json"))
+    sym_p = resolve_symmap_path(fk.source_path)
     if not sym_p.is_file():
-        from patcher.symmap import build_symbol_map
+        from .symmap import build_symbol_map
         if not fk.source_path:
             raise FileNotFoundError(f"patch_vfs_firmlinks requires symmap at {sym_p}")
         sm = build_symbol_map(fk.source_path, verbose=True)
@@ -6700,12 +9973,12 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
     if mount_common_bl_va is None:
         raise LookupError("Could not locate `bl _mount_common` inside `___mac_mount`")
 
-    # 2. Verify `_apfs_vnop_lookup` prologue: `bti c; pacibsp; sub sp, sp, #0x130`
+    # 2. Verify `_apfs_vnop_lookup` prologue: `[bti c;] pacibsp; sub sp, sp, #0x130`
     apfs_lookup_va = syms["_apfs_vnop_lookup"]
+    apfs_lookup_hook_va = apfs_lookup_va + (4 if fk.read_u32(apfs_lookup_va) == 0xD503245F else 0)
     if (
-        fk.read_u32(apfs_lookup_va) != 0xD503245F
-        or fk.read_u32(apfs_lookup_va + 4) != 0xD503237F
-        or fk.read_u32(apfs_lookup_va + 8) != 0xD104C3FF
+        fk.read_u32(apfs_lookup_hook_va) != 0xD503237F
+        or fk.read_u32(apfs_lookup_hook_va + 4) != 0xD104C3FF
     ):
         raise LookupError(f"Unexpected _apfs_vnop_lookup prologue at {apfs_lookup_va:#x}")
 
@@ -6753,8 +10026,9 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         w1 = fk.read_u32(va + 4)
         if w0 == 0xAA1903FC and w1 == 0x39415388 and bp_start_va is None:  # mov x28, x25; ldrb w8, [x28, #0x54]
             bp_start_va = va
-        if w0 == 0xAA1003FC and (w1 & 0xFFF8001F) == 0x36080013 and bp_step_va is None:  # mov x28, x16; tbz w19, #1
-            bp_step_va = va
+        if w0 == 0xAA1003FC and bp_step_va is None:  # mov x28, x16; ...; tbz w19, #1
+            if any((fk.read_u32(va + d) & 0xFFF8001F) == 0x36080013 for d in (4, 8, 12)):
+                bp_step_va = va
     if bp_start_va is None or bp_step_va is None:
         raise LookupError(
             f"Could not locate _build_path_with_parent hooks (start={bp_start_va}, step={bp_step_va})"
@@ -6811,9 +10085,31 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
     if vol_caps_va is None:
         raise LookupError("Could not locate apfs_vfsop_getattr VOL_CAP_FMT_VOL_GROUPS check")
 
+    # 6b. Locate `_lookup` (`pacibsp; sub sp, sp, #imm`) and `vget_with_fsid` for CONFIG_VOLFS (`/.vol/<dev>/<ino>`)
+    lookup_va = syms["_lookup"]
+    if fk.read_u32(lookup_va) != 0xD503237F:
+        raise LookupError(f"Expected pacibsp at _lookup ({lookup_va:#x})")
+    lookup_sub_insn = fk.read_u32(lookup_va + 4)
+    if (lookup_sub_insn & 0xFFC003FF) != 0xD10003FF:
+        raise LookupError(f"Expected `sub sp, sp, #imm` at _lookup+4 ({lookup_va + 4:#x}), got {lookup_sub_insn:#x}")
+    lookup_stack_imm = (lookup_sub_insn >> 10) & 0xFFF
+
+    ml_va = syms["_mount_lookupby_volfsid"]
+    vget_with_fsid_va = None
+    for src, _ in fk.find_branches_to_range(ml_va, ml_va + 4, "com.apple.kernel"):
+        if fk.read_u32(src - 8) == 0xB9400000 and fk.read_u32(src - 4) == 0x52800021:
+            for d in range(12, 0x60, 4):
+                if fk.read_u32(src - d) == 0xD503237F:
+                    vget_with_fsid_va = src - d
+                    break
+            if vget_with_fsid_va is not None:
+                break
+    if vget_with_fsid_va is None:
+        raise LookupError("Could not locate vget_with_fsid via _mount_lookupby_volfsid")
+
     # Allocate exec + data caves in com.apple.kernel and compile firmlink_cave.c
     fl_src = cave_dir / "firmlink_cave.c"
-    code_budget = 0x8C0
+    code_budget = 0x900
     data_budget = 0x200
     code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=bp_va)
     data_va = fk.allocate_data_cave(data_budget, align=16)
@@ -6835,7 +10131,7 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
             "k_strcmp": syms["_strcmp"],
             "k_printf": syms["_printf"],
             "k_mount_common": mount_common_va,
-            "k_apfs_vnop_lookup_body": apfs_lookup_va + 0xC,
+            "k_apfs_vnop_lookup_body": apfs_lookup_hook_va + 8,
             "k_cache_lookup_slow": cache_slow_va,
             "k_cache_dotdot_ret": cache_dotdot_va + 4,
             "k_cache_hit_ret": cache_hit_va + 4,
@@ -6856,12 +10152,78 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
     if len(fl_code) > code_budget or fl_bss > data_budget:
         raise RuntimeError(f"firmlink_cave exceeded budget: code={len(fl_code):#x}, bss={fl_bss:#x}")
 
+    volfs_src = cave_dir / "volfs_cave.c"
+    volfs_budget = 0xC00
+    apfs_ioctl_va = syms["_apfs_vnop_ioctl"]
+    apfs_ioctl_hook_va = apfs_ioctl_va + 4 if fk.read_u32(apfs_ioctl_va) == 0xD503245F else apfs_ioctl_va
+    if fk.read_u32(apfs_ioctl_hook_va) != 0xD503237F:
+        raise RuntimeError(f"Expected pacibsp at _apfs_vnop_ioctl ({apfs_ioctl_hook_va:#x})")
+    apfs_ioctl_sub = fk.read_u32(apfs_ioctl_hook_va + 4)
+    if (apfs_ioctl_sub & 0xFFC003FF) != 0xD10003FF:
+        raise RuntimeError(f"Expected sub sp, sp, #imm at {apfs_ioctl_hook_va + 4:#x}, got {apfs_ioctl_sub:#x}")
+    apfs_ioctl_stack_imm = (apfs_ioctl_sub >> 10) & 0xFFF
+    bb_volfs = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    if bb_volfs is not None and "__TEXT_EXEC" in bb_volfs.segments:
+        # Place at +0x3000 of zero-rdep AppleConvergedIPCBBControl (after
+        # arm64_emu_fhm_cave at +0x2000..+0x2b00), freeing com.apple.kernel slack
+        # for KEXTPORT=0.
+        volfs_va = (bb_volfs.segments["__TEXT_EXEC"].vmaddr + 0x3000 + 15) & ~15
+        fk._allocated_caves.append((volfs_va, volfs_va + volfs_budget))
+        volfs_expected: bytes | None = None
+    else:
+        volfs_va = fk.allocate_exec_cave(volfs_budget, align=16, near_va=lookup_va)
+        volfs_expected = b"\x00" * volfs_budget
+    volfs_kalloc_data_va, volfs_kfree_data_va = _find_kalloc_kfree_data(fk)
+    volfs_code, volfs_syms, volfs_bss = compile_cave(
+        volfs_src,
+        code_va=volfs_va,
+        data_va=data_va,
+        externals={
+            "k_vnode_ref": syms["_vnode_ref"],
+            "k_vnode_rele": syms["_vnode_rele"],
+            "k_vnode_get": syms["_vnode_get"],
+            "k_vnode_put": syms["_vnode_put"],
+            "k_vnode_getparent": syms["_vnode_getparent"],
+            "k_vnode_mount": syms["_vnode_mount"],
+            "k_vnode_authorize": syms["_vnode_authorize"],
+            "k_vnode_getattr": syms["_vnode_getattr"],
+            "k_apfs_vfsop_vget": syms["_apfs_vfsop_vget"],
+            "k_vget_with_fsid": vget_with_fsid_va,
+            "k_kalloc_data": volfs_kalloc_data_va,
+            "k_kfree_data": volfs_kfree_data_va,
+            "k_copyin": syms["_copyin"],
+            "k_copyout": syms["_copyout"],
+            "k_lookup_body": lookup_va + 8,
+            "k_apfs_ioctl_body": apfs_ioctl_hook_va + 8,
+        },
+        defines={
+            "LOOKUP_STACK_IMM": lookup_stack_imm,
+            "APFS_IOCTL_STACK_IMM": apfs_ioctl_stack_imm,
+        },
+    )
+    if len(volfs_code) > volfs_budget or volfs_bss != 0:
+        raise RuntimeError(f"volfs_cave exceeded budget: code={len(volfs_code):#x}, bss={volfs_bss:#x}")
+
     fk.patch_bytes(
         "vfs.firmlink_cave_code",
         code_va,
         fl_code,
         expected=b"\x00" * len(fl_code),
         note=f"Compiled {fl_src.name} ({len(fl_code)} B code, {fl_bss} B bss @ {data_va:#x})",
+    )
+    fk.patch_bytes(
+        "vfs.volfs_cave_code",
+        volfs_va,
+        volfs_code,
+        expected=volfs_expected[: len(volfs_code)] if volfs_expected is not None else None,
+        note=f"Compiled {volfs_src.name} ({len(volfs_code)} B code @ {volfs_va:#x})",
+    )
+    fk.patch_u32(
+        "vfs.apfs_bulk_access_ioctl_hook",
+        apfs_ioctl_hook_va,
+        fk.encode_b(apfs_ioctl_hook_va, volfs_syms["fl_apfs_ioctl_c"], link=False),
+        expected_insn=0xD503237F,
+        note="_apfs_vnop_ioctl: implement macOS APFSIOC_BULK_ACCESS (0x80284a0d) for Spotlight mds / mdls / Recents",
     )
     fk.patch_u32(
         "vfs.firmlink_mount_common_hook",
@@ -6872,10 +10234,17 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
     )
     fk.patch_u32(
         "vfs.firmlink_apfs_lookup_hook",
-        apfs_lookup_va + 4,
-        fk.encode_b(apfs_lookup_va + 4, fl_syms["fl_apfs_vnop_lookup_c"], link=False),
+        apfs_lookup_hook_va,
+        fk.encode_b(apfs_lookup_hook_va, fl_syms["fl_apfs_vnop_lookup_c"], link=False),
         expected_insn=0xD503237F,
         note="_apfs_vnop_lookup: wrap forward & dotdot firmlink hops",
+    )
+    fk.patch_u32(
+        "vfs.volfs_lookup_hook",
+        lookup_va,
+        fk.encode_b(lookup_va, volfs_syms["fl_volfs_lookup_c"], link=False),
+        expected_insn=0xD503237F,
+        note="_lookup: implement macOS CONFIG_VOLFS (/.vol/<dev>/<ino>) for Spotlight mds / Finder Recents",
     )
     fk.patch_u32(
         "vfs.firmlink_cache_dotdot_hook",
@@ -6953,12 +10322,10 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
             break
     if apfs_vget_va is None:
         raise LookupError("Could not locate apfs_vfsop_vget via PAC diversity 0xa0a9 in apfs __DATA_CONST")
-    if fk.read_u32(apfs_vget_va) != 0xD503245F:
-        raise LookupError(f"Expected `bti c` at apfs_vfsop_vget ({apfs_vget_va:#x})")
-    apfs_vget_br_va = apfs_vget_va + 4
+    apfs_vget_br_va = apfs_vget_va + (4 if fk.read_u32(apfs_vget_va) == 0xD503245F else 0)
     apfs_vget_br_insn = fk.read_u32(apfs_vget_br_va)
     if (apfs_vget_br_insn >> 26) != 0x05:
-        raise LookupError(f"Expected unconditional `b` at apfs_vfsop_vget+4 ({apfs_vget_br_va:#x}), got {apfs_vget_br_insn:#x}")
+        raise LookupError(f"Expected unconditional `b` at apfs_vfsop_vget ({apfs_vget_br_va:#x}), got {apfs_vget_br_insn:#x}")
     imm26 = apfs_vget_br_insn & 0x03FFFFFF
     if imm26 & 0x02000000:
         imm26 -= 0x04000000
@@ -7039,8 +10406,27 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         ap_imm26 -= 0x04000000
     vfs_attr_sanitize_va = ap_bl_va + (ap_imm26 << 2)
 
+    # Locate `cmp x21, #2; b.ne <vfs_vget>` inside `vget_with_fsid` so Volume Group
+    # ino==2 lookups (`fsgetpath(DATA_FSID, 2)`, `/.vol/<DATA_FSID>/2`) route through
+    # VFS_VGET -> tramp_apfs_vget -> `/` instead of short-circuiting to VFS_ROOT(Data).
+    vg_cmp_va = None
+    vg_vget_branch_va = None
+    for off in range(0x10, 0x70, 4):
+        va = vget_with_fsid_va + off
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        if w0 == 0xF1000ABF and (w1 & 0xFF00001F) == 0x54000001:  # cmp x21, #2 ; b.ne target
+            imm19 = (w1 >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            vg_cmp_va = va
+            vg_vget_branch_va = (va + 4) + imm19 * 4
+            break
+    if vg_cmp_va is None or vg_vget_branch_va is None:
+        raise LookupError(f"Could not locate `cmp x21, #2; b.ne` in vget_with_fsid @ {vget_with_fsid_va:#x}")
+
     vget_src = cave_dir / "firmlink_vget_cave.c"
-    vget_budget = 0x380
+    vget_budget = 0x2c0
     vget_code_va = fk.allocate_exec_cave(vget_budget, align=16, near_va=vg_fn_va)
     vget_code, vget_syms, vget_bss = compile_cave(
         vget_src,
@@ -7050,6 +10436,8 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
             "k_vnode_mount": syms["_vnode_mount"],
             "k_fl_root_mp_ptr": fl_syms["g_fl_root_mp"],
             "k_apfs_vget_body": apfs_vget_body_va,
+            "k_vget_with_fsid_root": vg_cmp_va + 8,
+            "k_vget_with_fsid_vget": vg_vget_branch_va,
             "k_vnode_getattr_ret": vg_exit_va + 4,
             "k_apfs_readdir_cb_ret": rd_cb_va + 4,
             "k_apfs_readdir_dot_ret": rd_dot_va + 4,
@@ -7067,11 +10455,18 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         note=f"Compiled {vget_src.name} ({len(vget_code)} B code)",
     )
     fk.patch_u32(
+        "vfs.firmlink_vget_with_fsid_root_hook",
+        vg_cmp_va,
+        fk.encode_b(vg_cmp_va, vget_syms["tramp_vget_with_fsid_root"], link=False),
+        expected_insn=0xF1000ABF,
+        note="vget_with_fsid: route Volume Group ino==2 via VFS_VGET -> / while preserving mount_iterdrop refcount",
+    )
+    fk.patch_u32(
         "apfs.firmlink_vfsop_vget_hook",
         apfs_vget_br_va,
         fk.encode_b(apfs_vget_br_va, vget_syms["tramp_apfs_vget"], link=False),
         expected_insn=apfs_vget_br_insn,
-        note="apfs_vfsop_vget: route Volume Group ino==2 & 0x0fffffff_xxxxxxxx inodes to /, others to Data",
+        note="apfs_vfsop_vget: route Volume Group ino==2 & 0x0fffffff_* to /, 0x0fffffff_00000002 & others to Data",
     )
     fk.patch_u32(
         "vfs.firmlink_vnode_getattr_hook",
@@ -7100,6 +10495,69 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         fk.encode_b(ap_bl_va, vget_syms["tramp_vfs_attr_pack_fixup"], link=True),
         expected_insn=ap_bl_insn,
         note="_vfs_attr_pack: apply 0x0fffffff00000000 prefix & Data fsid for apfs_vnop_getattrlistbulk fast path",
+    )
+
+
+def patch_bsd_kern_bootuuid(fk: FilesetKernel) -> None:
+    """Point IOBSDGetBootUUID (sysctl kern.bootuuid) at /chosen/macos-boot-uuid.
+
+    Setting /chosen/boot-uuid directly in the DeviceTree causes IOFindBSDRoot to
+    override rd=disk1s8 and hang waiting for boot-uuid-media, yet omitting it makes
+    sysctlbyname("kern.bootuuid") fail with ENOENT (crashing AppSSODaemon /
+    POBaseSystemSupport with "Unable to get system volume len: -1"). Retargeting
+    IOBSDGetBootUUID's sole getProperty("boot-uuid") lookup to "macos-boot-uuid"
+    populates kern.bootuuid with the real macOS System Volume UUID without affecting
+    IOFindBSDRoot.
+    """
+    bu_va = fk.find_cstring(b"boot-uuid\x00", kext_id="com.apple.kernel")
+    xrefs = fk.find_adrp_add_xrefs(bu_va, kext_id="com.apple.kernel")
+    matches: list[int] = []
+    for xr in xrefs:
+        w0 = fk.read_u32(xr)
+        w1 = fk.read_u32(xr + 4)
+        # Must load x1 (`adrp x1, ...; add x1, x1, #...`) and be followed by `cmp w0, #0x25`
+        if (w0 & 0x9F00001F) != 0x90000001 or (w1 & 0xFFC003FF) != 0x91000021:
+            continue
+        if any(fk.read_u32(va) == 0x7100941F for va in range(xr + 8, xr + 0x50, 4)):
+            matches.append(xr)
+    if len(matches) != 1:
+        raise LookupError(
+            f"Expected 1 IOBSDGetBootUUID `boot-uuid` xref with `cmp w0, #0x25`, got {len(matches)} "
+            f"(candidates={[hex(x) for x in xrefs]})"
+        )
+    adrp_va = matches[0]
+    add_va = adrp_va + 4
+    orig_adrp = fk.read_u32(adrp_va)
+    orig_add = fk.read_u32(add_va)
+
+    prop = b"macos-boot-uuid\x00"
+    str_va = fk.allocate_data_cave(len(prop), align=16)
+    fk.patch_bytes(
+        "bsd.kern_bootuuid_prop",
+        str_va,
+        prop,
+        expected=b"\x00" * len(prop),
+        note=f"Store DT property name 'macos-boot-uuid' @ {str_va:#x}",
+    )
+
+    page_delta = ((str_va & ~0xFFF) - (adrp_va & ~0xFFF)) >> 12
+    immlo = page_delta & 0x3
+    immhi = (page_delta >> 2) & 0x7FFFF
+    new_adrp = 0x90000001 | (immlo << 29) | (immhi << 5)
+    new_add = 0x91000021 | ((str_va & 0xFFF) << 10)
+    fk.patch_u32(
+        "bsd.kern_bootuuid_adrp",
+        adrp_va,
+        new_adrp,
+        expected_insn=orig_adrp,
+        note=f"IOBSDGetBootUUID: read /chosen/macos-boot-uuid ({str_va:#x}) for sysctl kern.bootuuid",
+    )
+    fk.patch_u32(
+        "bsd.kern_bootuuid_add",
+        add_va,
+        new_add,
+        expected_insn=orig_add,
+        note=f"IOBSDGetBootUUID: lo12 for /chosen/macos-boot-uuid ({str_va:#x})",
     )
 
 
@@ -7170,6 +10628,420 @@ def patch_bsd_use_kernelmanagerd(fk: FilesetKernel) -> None:
     )
 
 
+def patch_bsd_desktop_limits(fk: FilesetKernel) -> None:
+    """Raise iPadOS-low desktop FD/TCP ceilings and AMFI 3rd-party constraint sysctl to macOS parity.
+
+    On 6 GB iPads (scale=2), XNU's `bsd_exec_setup()` skips scaling `maxfiles`/`maxfilesperproc`
+    (requires `scale >= 3`), leaving macOS desktop apps stuck at 30,720 / 10,240 FDs (vs 122,880 /
+    61,440 on real macOS) and `net.inet.tcp.tcbhashsize` at 128 buckets (vs 4,096). Also sets
+    `security.mac.amfi.launch_constraints_3rd_party_allowed = 1` to match real macOS.
+    Pure `__DATA`/`__DATA_CONST` sysctl_oid backing-variable updates (0 bytes of `__TEXT_EXEC`).
+    """
+    specs = [
+        ("com.apple.kernel", b"maxfiles", 122880, "min", "bsd.desktop_maxfiles"),
+        ("com.apple.kernel", b"maxfilesperproc", 61440, "min", "bsd.desktop_maxfilesperproc"),
+        ("com.apple.kernel", b"tcbhashsize", 4096, "min", "bsd.desktop_tcbhashsize"),
+        ("com.apple.kernel", b"num_tasks", 1024, "min", "bsd.desktop_num_tasks"),
+        ("com.apple.kernel", b"preheat_max_bytes", 1048576, "min", "bsd.desktop_preheat_max_bytes"),
+        ("com.apple.kernel", b"speculative_prefetch_max", 67108864, "min", "bsd.desktop_speculative_prefetch_max"),
+        ("com.apple.kernel", b"statistics_privcheck", 0, "exact", "bsd.net_statistics_privcheck"),
+        ("com.apple.kernel", b"secure_kernel", 0, "exact", "bsd.desktop_secure_kernel"),
+        ("com.apple.driver.AppleMobileFileIntegrity", b"launch_constraints_3rd_party_allowed", 1, "min", "amfi.lc_3p_allowed"),
+    ]
+    quad_specs = [
+        # Desktop macOS swapper sizing (128 MiB -> 1 GiB max, 64 MiB -> 256 MiB min) so
+        # 5-file default swap capacity grows from 640 MiB to 5 GiB matching real macOS.
+        ("com.apple.kernel", b"swapfile_size_max", 1073741824, "min", "vm.desktop_swapfile_size_max"),
+        ("com.apple.kernel", b"swapfile_size_min", 268435456, "min", "vm.desktop_swapfile_size_min"),
+    ]
+    for width, spec_list in ((4, specs), (8, quad_specs)):
+        for kext_id, name_bytes, target_val, mode, patch_name in spec_list:
+            if kext_id not in fk.entries:
+                continue
+            ke = fk.entries[kext_id]
+            try:
+                nva = fk.find_cstring(name_bytes + b"\x00", kext_id)
+            except LookupError:
+                if width == 8:
+                    continue
+                raise
+            rel = nva - fk.base_va
+            arg1_vas: list[int] = []
+            for seg_name, seg in ke.segments.items():
+                if "DATA" not in seg_name and "CONST" not in seg_name:
+                    continue
+                blob = fk.buf[seg.fileoff : seg.fileoff + seg.filesize]
+                for off in range(0x28, len(blob) - 0x28, 8):
+                    q = struct.unpack_from("<Q", blob, off)[0]
+                    if (q & 0x3FFFFFFF) == rel:
+                        # Verify oid_version == 1 and oid_refcnt == 0 at +0x48 from oid start (+0x20 from oid_name)
+                        if struct.unpack_from("<ii", blob, off + 0x20) != (1, 0):
+                            continue
+                        arg1_raw = struct.unpack_from("<Q", blob, off - 0x10)[0]
+                        if arg1_raw & 0x3FFFFFFF:
+                            arg1_vas.append(fk.base_va + (arg1_raw & 0x3FFFFFFF))
+            if len(arg1_vas) != 1:
+                if width == 8 and len(arg1_vas) == 0:
+                    continue
+                raise LookupError(
+                    f"Expected 1 sysctl_oid backing slot for {name_bytes.decode()} in {kext_id}, got {len(arg1_vas)}"
+                )
+            slot_va = arg1_vas[0]
+            cur = fk.read_u64(slot_va) if width == 8 else fk.read_u32(slot_va)
+            should_patch = (cur < target_val) if mode == "min" else (cur != target_val)
+            if should_patch:
+                fmt_ch = "<Q" if width == 8 else "<I"
+                fk.patch_bytes(
+                    patch_name,
+                    slot_va,
+                    struct.pack(fmt_ch, target_val),
+                    expected=struct.pack(fmt_ch, cur),
+                    note=f"{name_bytes.decode()}: {cur} -> {target_val} (macOS desktop parity)",
+                )
+
+    # Also raise POSIX AIO, TCP/UDP buffer, and process table ceilings whose sysctl_oids
+    # either use custom handlers (arg1=0) or share a leaf name across multiple protocols
+    # (e.g. tcp.autorcvbufmax vs mptcp.autorcvbufmax, udp.recvspace vs raw.recvspace):
+    #   - kern.aiomax:                256     -> 1024    (macOS desktop parity)
+    #   - kern.aioprocmax:            64      -> 256     (macOS desktop parity)
+    #   - kern.aiothreads:            2       -> 4       (macOS desktop parity)
+    #   - kern.maxproc:               1000    -> 2000    (x scale=2 -> 4000 maxproc / 2666 maxprocperuid)
+    #   - net.inet.tcp.autosndbufmax: 2 MiB   -> 4 MiB   (macOS desktop parity)
+    #   - net.inet.tcp.autorcvbufmax: 2 MiB   -> 4 MiB   (macOS desktop parity)
+    #   - net.inet.udp.recvspace:     192 KiB -> 768 KiB (macOS desktop parity, QUIC/HTTP3/AirDrop)
+    import json
+    from .config import resolve_symmap_path
+
+    sym_p = resolve_symmap_path(fk.source_path)
+    if sym_p.is_file():
+        syms = json.loads(sym_p.read_text())["symbols"]
+        for sym_name, target_val, patch_name in (
+            ("_aio_max_requests", 1024, "bsd.desktop_aiomax"),
+            ("_aio_max_requests_per_process", 256, "bsd.desktop_aioprocmax"),
+            ("_aio_worker_threads", 4, "bsd.desktop_aiothreads"),
+            ("_maxproc", 2000, "bsd.desktop_maxproc"),
+            ("_tcp_autosndbuf_max", 4194304, "bsd.desktop_tcp_autosndbufmax"),
+            ("_tcp_autorcvbuf_max", 4194304, "bsd.desktop_tcp_autorcvbufmax"),
+            ("_udp_recvspace", 786896, "bsd.desktop_udp_recvspace"),
+        ):
+            va = syms.get(sym_name)
+            if not va:
+                continue
+            cur = fk.read_u32(va)
+            if cur < target_val:
+                fk.patch_bytes(
+                    patch_name,
+                    va,
+                    struct.pack("<I", target_val),
+                    expected=struct.pack("<I", cur),
+                    note=f"{sym_name}: {cur} -> {target_val} (macOS desktop parity)",
+                )
+
+
+def patch_sysv_shm(fk: FilesetKernel, tbl_va: int, sc_map: dict[int, int], cave_dir: Path) -> None:
+    """Install in-kernel System V Shared Memory (#253 shmsys, #262 shmat, #263 shmctl, #264 shmdt, #265 shmget).
+
+    iPadOS compiles out SYSV_SHM (leaving #253 and #262-#265 as nosys —
+    the last non-NFS desktop BSD syscalls missing from XNU parity). Backs segments
+    with real XNU VM memory entries (`mach_make_memory_entry_64` + `mach_vm_map`
+    with `VM_INHERIT_SHARE` + `mach_vm_deallocate`) so PostgreSQL, Qt QSharedMemory,
+    XQuartz/MIT-SHM, GIMP, OBS, Java, Electron, and DAW plugins share physical pages
+    natively across App Sandbox and Hardened Runtime.
+    """
+    import json
+    from .config import resolve_symmap_path
+
+    sym_p = resolve_symmap_path(fk.source_path)
+    if not sym_p.is_file():
+        return
+    syms = json.loads(sym_p.read_text())["symbols"]
+    need = (
+        "_copyin",
+        "_copyout",
+        "__current_map",
+        "_mach_make_memory_entry_64",
+        "_mach_vm_map",
+        "_mach_vm_deallocate",
+        "_ipc_port_release_send",
+        "_proc_ucred",
+        "_proc_find",
+        "_proc_rele",
+    )
+    missing = [s for s in need if s not in syms]
+    if missing:
+        raise LookupError(f"patch_sysv_shm missing symbols in symmap: {missing}")
+
+    # Verify target syscalls are still nosys before retargeting
+    nosys_va = sc_map[0]
+    for sc in (253, 262, 263, 264, 265):
+        if sc_map[sc] != nosys_va:
+            return
+
+    shm_src = cave_dir / "sysv_shm_cave.c"
+    code_budget = 0xA00
+    data_budget = 0x780
+    try:
+        code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=syms["_mach_vm_map"])
+        expected_code: bytes | None = b"\x00" * code_budget
+    except RuntimeError:
+        # Place at +0x2000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
+        # (416 KiB ROX; +0x100..+0x1fff holds rosetta_cave) and register in _allocated_caves
+        # so kextport skips these pages cleanly.
+        bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+        if bb is None or "__TEXT_EXEC" not in bb.segments:
+            raise
+        bb_seg = bb.segments["__TEXT_EXEC"]
+        code_va = None
+        for off in range(0x1000, bb_seg.vmsize - code_budget, 0x100):
+            cand = (bb_seg.vmaddr + off + 15) & ~15
+            if not any(lo < cand + code_budget and cand < hi for lo, hi in fk._allocated_caves):
+                code_va = cand
+                break
+        if code_va is None:
+            raise RuntimeError(f"No free {code_budget:#x}-byte slot in AppleConvergedIPCBBControl for sysv_shm_cave")
+        fk._allocated_caves.append((code_va, code_va + code_budget))
+        expected_code = None
+
+    data_va = fk.allocate_data_cave(data_budget, align=16)
+    shm_code, shm_syms, shm_bss = compile_cave(
+        shm_src,
+        code_va=code_va,
+        data_va=data_va,
+        externals={
+            "copyin": syms["_copyin"],
+            "copyout": syms["_copyout"],
+            "k_current_map": syms["__current_map"],
+            "k_mach_make_memory_entry_64": syms["_mach_make_memory_entry_64"],
+            "k_mach_vm_map": syms["_mach_vm_map"],
+            "k_mach_vm_deallocate": syms["_mach_vm_deallocate"],
+            "k_ipc_port_release_send": syms["_ipc_port_release_send"],
+            "k_proc_ucred": syms["_proc_ucred"],
+            "k_proc_find": syms["_proc_find"],
+            "k_proc_rele": syms["_proc_rele"],
+        },
+        defines={"P_PID_OFF": "0x60u"},
+    )
+    if len(shm_code) > code_budget or shm_bss > data_budget:
+        raise RuntimeError(
+            f"sysv_shm_cave exceeded budget: code={len(shm_code):#x}/{code_budget:#x}, bss={shm_bss:#x}/{data_budget:#x}"
+        )
+
+    fk.patch_bytes(
+        "cave.sysv_shm_code",
+        code_va,
+        shm_code,
+        expected=(b"\x00" * len(shm_code)) if expected_code is not None else None,
+        note=f"Compiled {shm_src.name} ({len(shm_code)} B code @ {code_va:#x}, {shm_bss} B bss @ {data_va:#x})",
+    )
+    _retarget_sysent(fk, tbl_va, 253, shm_syms["cave_shmsys"], 4, 16, "shmsys", rtype=1)
+    _retarget_sysent(fk, tbl_va, 262, shm_syms["cave_shmat"], 3, 12, "shmat", rtype=4)
+    _retarget_sysent(fk, tbl_va, 263, shm_syms["cave_shmctl"], 3, 12, "shmctl", rtype=1)
+    _retarget_sysent(fk, tbl_va, 264, shm_syms["cave_shmdt"], 1, 4, "shmdt", rtype=1)
+    _retarget_sysent(fk, tbl_va, 265, shm_syms["cave_shmget"], 3, 12, "shmget", rtype=1)
+
+
+def patch_cs_validation_category_fallback(fk: FilesetKernel) -> None:
+    """Synthesize macOS CS_OPS_VALIDATION_CATEGORY when iPadOS AMFI leaves it INVALID (0).
+
+    iPadOS AMFI does not classify macOS Developer ID / ad-hoc binaries into macOS
+    validation categories, leaving `csblob->csb_validation_category == 0` (INVALID).
+    Chromium / Electron (`base/mac/process_requirement.cc`) and macOS XPC peer
+    validation call `csops(CS_OPS_VALIDATION_CATEGORY)` and abort with SIGTRAP on
+    INVALID (0) when a TeamID is present.
+
+    Dynamically locates `csb_validation_category`, `csb_teamid`, and `csb_platform_binary`
+    field offsets plus both reader sites (`csproc_get_validation_category` and
+    `csfg_get_validation_category`), returning:
+      - existing category unchanged if non-zero
+      - 1 (CS_VALIDATION_CATEGORY_PLATFORM) if csb_platform_binary & 1
+      - 6 (CS_VALIDATION_CATEGORY_DEVELOPER_ID) if csb_teamid != NULL
+      - 10 (CS_VALIDATION_CATEGORY_NONE) otherwise
+    """
+    k_exec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    # 1. Locate _csblob_set_validation_category: `ldr x9, [x0, #0x10] ; ldr w10, [x0, #cat_off] ; cmp w10, #0xa`
+    set_cat_va = None
+    cat_off = None
+    for off in range(0, k_exec.filesize - 12, 4):
+        va = k_exec.vmaddr + off
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        w2 = fk.read_u32(va + 8)
+        if w0 == 0xF9400809 and (w1 & 0xFFC003FF) == 0xB940000A and w2 == 0x7100295F:
+            set_cat_va = va
+            cat_off = ((w1 >> 10) & 0xFFF) * 4
+            break
+    if set_cat_va is None or cat_off is None:
+        raise LookupError("Could not locate _csblob_set_validation_category")
+
+    # 2. Locate _csblob_get_teamid (`ldr x0, [x0, #teamid_off] ; ret`) within 0x100 bytes before set_cat_va
+    teamid_off = None
+    for scan in range(0x100, 0x10, -4):
+        va = set_cat_va - scan
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        if (w0 & 0xFFC003FF) == 0xF9400000 and w1 == RET:
+            off_cand = ((w0 >> 10) & 0xFFF) * 8
+            if 0x80 <= off_cand < cat_off:
+                teamid_off = off_cand
+                break
+    if teamid_off is None:
+        raise LookupError(f"Could not locate _csblob_get_teamid before {set_cat_va:#x}")
+
+    # 3. Locate _csblob_get_platform_binary (`cbz x0, +0xc ; ldrb w8, [x0, #plat_off] ; tbnz w8, #0, +0xc ; mov w0, #0 ; ret`)
+    plat_off = None
+    for scan in range(0x600, 0x20, -4):
+        va = set_cat_va - scan
+        if (
+            fk.read_u32(va) == 0xB4000060
+            and (fk.read_u32(va + 4) & 0xFFC003FF) == 0x39400008
+            and fk.read_u32(va + 8) == 0x37000068
+            and fk.read_u32(va + 12) == 0x52800000
+            and fk.read_u32(va + 16) == RET
+        ):
+            plat_off = (fk.read_u32(va + 4) >> 10) & 0xFFF
+            break
+    if plat_off is None:
+        raise LookupError(f"Could not locate _csblob_get_platform_binary before {set_cat_va:#x}")
+
+    # 4. Locate both readers of [csblob, #cat_off] within +0x1800 after set_cat_va:
+    # 4. Locate all four readers of [csblob, #cat_off]:
+    #    - csblob_get_validation_category: `ldr w0, [x0, #cat_off] ; ret`
+    #    - csproc_get_validation_category: `ldr wR, [xB, #cat_off] ; str wR, [xP]`
+    #    - csfg_get_validation_category:   `cbz x0, +8 ; ldr w0, [x0, #cat_off]`
+    #    - csops_internal (case 17):       `mov w*, #0x55 ; cbz xB, ... ; tbz w*, #0x1d, ... ; ldr wD, [xB, #cat_off] ; str wD, [sp, #imm]`
+    ldr_cat_base = 0xB9400000 | ((cat_off // 4) << 10)
+    csblob_site = None
+    csproc_site = None
+    csfg_site = None
+    for off in range(0x20, 0x1800, 4):
+        va = set_cat_va + off
+        w0 = fk.read_u32(va)
+        if (w0 & 0xFFFFFC00) == ldr_cat_base:
+            rd = w0 & 0x1F
+            rn = (w0 >> 5) & 0x1F
+            w_prev = fk.read_u32(va - 4)
+            w_next = fk.read_u32(va + 4)
+            if csblob_site is None and off < 0x200 and rn == 0 and rd == 0 and w_next == RET:
+                csblob_site = va
+            # str wR, [xP] (offset 0)
+            elif csproc_site is None and (w_next & 0xFFFFFC1F) == (0xB9000000 | rd):
+                csproc_site = (va, rn, rd)
+            # cbz x0, +8 ; ldr w0, [x0, #cat_off]
+            elif csfg_site is None and rn == 0 and rd == 0 and w_prev == 0xB4000040:
+                csfg_site = va
+
+    csops_site = None
+    for off in range(0x10, k_exec.filesize - 8, 4):
+        va = k_exec.vmaddr + off
+        w0 = fk.read_u32(va)
+        if (w0 & 0xFFFFFC00) != ldr_cat_base:
+            continue
+        rd = w0 & 0x1F
+        rn = (w0 >> 5) & 0x1F
+        w_m3 = fk.read_u32(va - 12)
+        w_m2 = fk.read_u32(va - 8)
+        w_m1 = fk.read_u32(va - 4)
+        w_p1 = fk.read_u32(va + 4)
+        # mov w*, #0x55 (EBADEXEC) ; cbz x<rn>, ... ; tbz w*, #0x1d (CS_SIGNED), ... ; ldr w<rd>, [x<rn>, #cat_off] ; str w<rd>, [sp, #imm]
+        if (
+            (w_m3 & 0xFFFFFFE0) == 0x52800AA0
+            and (w_m2 & 0xFF00001F) == (0xB4000000 | rn)
+            and (w_m1 & 0xFFF80000) == 0x36E80000
+            and (w_p1 & 0xFFC003FF) == (0xB90003E0 | rd)
+        ):
+            csops_site = (va, rn, rd)
+            break
+
+    if csproc_site is None or csfg_site is None or csops_site is None:
+        raise LookupError(
+            f"Could not locate validation_category readers after {set_cat_va:#x} "
+            f"(csblob={csblob_site}, csproc={csproc_site}, csfg={csfg_site}, csops={csops_site})"
+        )
+
+    csproc_va, csproc_rn, csproc_rd = csproc_site
+    csfg_va = csfg_site
+    csops_va, csops_rn, csops_rd = csops_site
+    # Allocate cave in com.apple.kernel.__TEXT_EXEC near csproc_va (up to 4 blocks * 0x30 = 0xc0 B)
+    stub_va = fk.allocate_exec_cave(0xC0, align=16, near_va=csproc_va)
+
+    def _build_block(entry_va: int, base_reg: int, dst_reg: int, resume_va: int) -> list[int]:
+        # Layout (12 insns = 0x30 bytes), only clobbers x9 and w<dst_reg>:
+        #   +00: mov  x9, x<base_reg>
+        #   +04: ldr  w<dst>, [x9, #cat_off]
+        #   +08: cbnz w<dst>, +0x1c (-> +24: b resume)
+        #   +0c: ldrb w<dst>, [x9, #plat_off]
+        #   +10: tbnz w<dst>, #0, +0x18 (-> +28: mov #1)
+        #   +14: ldr  x9, [x9, #teamid_off]
+        #   +18: mov  w<dst>, #6 (DEVELOPER_ID)
+        #   +1c: cbnz x9, +0x08 (-> +24: b resume)
+        #   +20: mov  w<dst>, #10 (NONE)
+        #   +24: b    resume
+        #   +28: mov  w<dst>, #1 (PLATFORM)
+        #   +2c: b    resume
+        return [
+            0xAA0003E9 | (base_reg << 16),                        # +00: mov x9, x<base_reg>
+            0xB9400120 | ((cat_off // 4) << 10) | dst_reg,        # +04: ldr w<dst>, [x9, #cat_off]
+            0x350000E0 | dst_reg,                                 # +08: cbnz w<dst>, +0x1c (+24: b resume)
+            0x39400120 | (plat_off << 10) | dst_reg,              # +0c: ldrb w<dst>, [x9, #plat_off]
+            0x370000C0 | dst_reg,                                 # +10: tbnz w<dst>, #0, +0x18 (+28: mov #1)
+            0xF9400129 | ((teamid_off // 8) << 10),               # +14: ldr x9, [x9, #teamid_off]
+            0x528000C0 | dst_reg,                                 # +18: mov w<dst>, #6 (DEVELOPER_ID)
+            0xB5000049,                                           # +1c: cbnz x9, +0x08 (+24: b resume)
+            0x52800140 | dst_reg,                                 # +20: mov w<dst>, #10 (NONE)
+            fk.encode_b(entry_va + 0x24, resume_va),              # +24: b resume
+            0x52800020 | dst_reg,                                 # +28: mov w<dst>, #1 (PLATFORM)
+            fk.encode_b(entry_va + 0x2C, resume_va),              # +2c: b resume
+        ]
+
+    blk1_va = stub_va
+    blk2_va = stub_va + 0x30
+    blk3_va = stub_va + 0x60
+    blk4_va = stub_va + 0x90
+    insns = (
+        _build_block(blk1_va, csproc_rn, csproc_rd, csproc_va + 4)
+        + _build_block(blk2_va, 0, 0, csfg_va + 4)
+        + _build_block(blk3_va, csops_rn, csops_rd, csops_va + 4)
+        + (_build_block(blk4_va, 0, 0, csblob_site + 4) if csblob_site is not None else [])
+    )
+    stub_bytes = struct.pack(f"<{len(insns)}I", *insns)
+    fk.patch_bytes(
+        "bsd.cs_validation_category_stub",
+        stub_va,
+        stub_bytes,
+        expected=b"\x00" * len(stub_bytes),
+        note=f"Synthesize CS_VALIDATION_CATEGORY (1=plat/6=devid/10=none) when 0 @ {stub_va:#x}",
+    )
+    fk.patch_u32(
+        "bsd.csproc_validation_category",
+        csproc_va,
+        fk.encode_b(csproc_va, blk1_va),
+        expected_insn=fk.read_u32(csproc_va),
+        note=f"Hook csproc_get_validation_category (cat={cat_off:#x}, teamid={teamid_off:#x}, plat={plat_off:#x})",
+    )
+    fk.patch_u32(
+        "bsd.csfg_validation_category",
+        csfg_va,
+        fk.encode_b(csfg_va, blk2_va),
+        expected_insn=fk.read_u32(csfg_va),
+        note="Hook csfg_get_validation_category fallback when AMFI leaves category=0",
+    )
+    fk.patch_u32(
+        "bsd.csops_validation_category",
+        csops_va,
+        fk.encode_b(csops_va, blk3_va),
+        expected_insn=fk.read_u32(csops_va),
+        note="Hook _csops_internal case 17 (CS_OPS_VALIDATION_CATEGORY) when AMFI leaves category=0",
+    )
+    if csblob_site is not None:
+        fk.patch_u32(
+            "bsd.csblob_validation_category",
+            csblob_site,
+            fk.encode_b(csblob_site, blk4_va),
+            expected_insn=fk.read_u32(csblob_site),
+            note="Hook _csblob_get_validation_category fallback when AMFI leaves category=0",
+        )
+
+
 def apply_all_kernel_patches(
     in_kc: str | Path,
     out_kc: str | Path,
@@ -7202,9 +11074,10 @@ def apply_all_kernel_patches(
     patch_amfi_allow_adhoc(fk)
     patch_amfi_library_validation(fk)
     patch_amfi_ce_linear_scan(fk)
+    patch_pmap_cs_allow_xml_only_entitlements(fk)
     patch_apfs_ssv_livefs(fk)
     patch_apfs_unencrypted_data(fk)
-    allow_root_rw = single_volume or (os.environ.get("MACOSONIPAD_ALLOW_ROOT_RW", "0") == "1")
+    allow_root_rw = single_volume or (os.environ.get("MACOSONIPAD_ALLOW_ROOT_RW", "1") == "1")
     if allow_root_rw:
         patch_apfs_mount_upgrade_rw(fk)
     patch_bsd_rootvp_unsealed(fk)
@@ -7230,7 +11103,13 @@ def apply_all_kernel_patches(
     patch_magic_keyboard_builtin(fk)
     patch_mouse_personality(fk)
     patch_display_iomfbuuid(fk)
+    patch_iomfb_fatal_irq_log_only(fk)
     patch_avd_remove_ios_entitlement(fk)
+    patch_ave2_skip_version_check(fk)
+    patch_ane_and_manifest_macos_paths(fk)
+    patch_ios_entitlement_gates_macos(fk)
+    if not restore_ramdisk:
+        patch_usb_interface_userclient_macos(fk)
     patch_camera_isp_load_fw(fk)
     patch_agx_opengl_bundle(fk)
     patch_m68_buttons_consumer(fk)
@@ -7244,9 +11123,12 @@ def apply_all_kernel_patches(
     if os.environ.get("MACOSONIPAD_MACAUDIO", "1") != "1":
         patch_audio_speaker_name(fk)
     patch_battery_bpcc(fk)
+    if not restore_ramdisk:
+        patch_bsd_shared_region_preboot_path(fk)
     patch_bsd_disable_pac_shared_region_id(fk)
     patch_bsd_disable_jit_fatal_exceptions(fk)
-    patch_bsd_ptrace_allow_attach(fk, sc_map)
+    if os.environ.get("MACOSONIPAD_ALLOW_PTRACE_ATTACH", "0") == "1":
+        patch_bsd_ptrace_allow_attach(fk, sc_map)
     patch_acm_no_sep_stall(fk)
     patch_sep_quiesce_unbooted(fk)
     if os.environ.get("MACOSONIPAD_NO_HDCP_WAIT", "1") == "1":
@@ -7262,13 +11144,36 @@ def apply_all_kernel_patches(
                 "AppleVPKeyStore",
                 "AppleEncryptedArchive",
                 "IOBluetoothHIDDriver",
+                "AppleBluetoothHIDKeyboard",
                 "AppleBluetoothMultitouch",
                 "AppleHIDMouse",
                 "AppleBluetoothHIDMouse",
+                "AppleUSBHIDMouse",
+                "AppleUSBOpticalMouse",
+                "AppleUSBDisplays",
+                "AppleUSBRealtek8153Patcher",
+                "AppleUSBEEM",
+                "AppleUSBWCM",
+                "AppleUSBUserHCI",
+                "UVCService",
+                "AppleCallbackPowerSource",
+                "IOHIDPowerSource",
+                "AppleSyntheticGameController",
+                "AppleBluetoothRemote",
+                "AppleEmbeddedAudioButtonsHIDService",
+                "AppleFSCompressionTypeDataless",
+                "AppleDiskImagesCryptoEncoding",
+                "AppleDiskImagesHTTPBackingStore",
+                "AppleDiskImagesSparseDiskImage",
+                "SCSITaskUserClient",
+                "PPPoE",
                 "Sandbox",
                 "Quarantine",
                 "exfat",
                 "msdosfs",
+                "cd9660",
+                "udf",
+                "webdav_fs",
                 "ALF",
                 "smbfs",
                 "HFS",
@@ -7287,9 +11192,15 @@ def apply_all_kernel_patches(
         patch_amfi_skip_seatbelt_profiles(fk)
         patch_sandbox_missing_builtin(fk)
         patch_sandbox_disable_ios_platform(fk)
-    patch_vm_global_extended_va(fk)
+    va47_enabled = False
+    if os.environ.get("MACOSONIPAD_VA47", "1") == "1":
+        va47_enabled = patch_vm_47bit_va(fk)
+    patch_vm_global_extended_va(fk, va47=va47_enabled)
     patch_bsd_use_kernelmanagerd(fk)
-    patch_vm_enable_swap(fk)
+    patch_bsd_desktop_limits(fk)
+    patch_vm_enable_swap(fk, use_vm_vol=not single_volume)
+    if not restore_ramdisk:
+        patch_memorystatus_desktop_swap(fk)
     patch_nosys_no_sigsys(fk, sc_map)
     patch_audit_and_csrctl_cave(
         fk,
@@ -7301,22 +11212,27 @@ def apply_all_kernel_patches(
         port_quarantine=port_quarantine,
         port_vpks=port_vpks,
     )
+    patch_amfi_xml_entitlements_cave(fk, Path(cave_src).parent)
+    if not restore_ramdisk:
+        patch_bsd_kern_bootuuid(fk)
+    patch_nvram_block_mac_vars(fk)
     if not single_volume:
         patch_vfs_firmlinks(fk, Path(cave_src).parent)
+    if va47_enabled and os.environ.get("MACOSONIPAD_ROSETTA", "1") == "1":
+        patch_rosetta(fk, Path(cave_src).parent)
+    patch_cs_validation_category_fallback(fk)
+    if not restore_ramdisk:
+        patch_sysv_shm(fk, tbl_va, sc_map, Path(cave_src).parent)
     if os.environ.get("MACOSONIPAD_S2IDLE", "1") == "1":
         patch_s2idle_sleep(fk)
-    patch_nvram_block_mac_vars(fk)
     if os.environ.get("MACOSONIPAD_DEBUG_EXC") == "1":
         patch_debug_exception_triage(fk)
 
     if kp_names:
-        from patcher.kextport import port_kexts, verify_kextport
-        from patcher.config import get_scratch_dir
+        from .kextport import port_kexts, verify_kextport
+        from .config import resolve_symmap_path
 
-        sym_p = Path(
-            os.environ.get("MACOSONIPAD_SYMMAP")
-            or (get_scratch_dir() / "symmap_24C69_ipad8b.json")
-        )
+        sym_p = resolve_symmap_path(fk.source_path)
         kp_res = port_kexts(fk, kp_names, symmap_path=sym_p, verbose=True)
         kp_ver = verify_kextport(fk, kp_names)
         print(

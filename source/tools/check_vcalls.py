@@ -2,16 +2,18 @@
 import json, os, struct, subprocess
 from collections import defaultdict
 from pathlib import Path
-from patcher.config import get_scratch_dir
-from patcher.symmap import _parse_macho_arm64e, _parse_segs, parse_kext_chained_fixups, decode_pac_ptr, read_vt, KDK_DEFAULT_ROOT
+from patcher.config import discover_kdk_root, get_release_builds, get_scratch_dir, resolve_symmap_path
+from patcher.symmap import _parse_macho_arm64e, _parse_segs, parse_kext_chained_fixups, decode_pac_ptr, read_vt
 from patcher.macho_fileset import FilesetKernel
 
 SCRATCH  = get_scratch_dir()
-KDK_KERN = KDK_DEFAULT_ROOT / "Kernels/kernel.release.t8103"
-KDK_EXT  = KDK_DEFAULT_ROOT / "Extensions"
-IPAD_KC  = SCRATCH / "fw/dec/ipad_24C69/kernelcache.release.ipad8b.decompressed"
+_, _IB, _MB = get_release_builds()
+_KDK = discover_kdk_root(_MB)
+KDK_KERN = _KDK / "Kernels/kernel.release.t8103"
+KDK_EXT  = _KDK / "Extensions"
+IPAD_KC  = SCRATCH / f"fw/dec/ipad_{_IB}/kernelcache.release.ipad8b.decompressed"
 
-sm = json.loads(Path(os.environ.get("MACOSONIPAD_SYMMAP") or (SCRATCH / "symmap_24C69_ipad8b.json")).read_text())
+sm = json.loads(resolve_symmap_path(IPAD_KC).read_text())
 # Rebuild complete (mac_off, div) -> ipad_off from ALL KDK kernel vtables (stripping _RESERVED*!)
 kbuf = KDK_KERN.read_bytes()
 ksegs = _parse_segs(kbuf)

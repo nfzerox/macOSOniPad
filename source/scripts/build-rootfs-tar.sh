@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# build-rootfs-tar.sh - Pre-stage a complete macOS 27.3 (26C62) + A12Z/A12X/A12 G9G12
-# rootfs PAX tarball(s) on SCRATCH_DIR ready for one-command USB streaming via install-ramdisk.sh.
+# build-rootfs-tar.sh - Pre-stage complete macOS + Apple Silicon iPad rootfs PAX
+# tarball(s) on SCRATCH_DIR ready for one-command USB streaming via install-ramdisk.sh.
 #
 # Usage:
 #   scripts/build-rootfs-tar.sh [output.tar]
@@ -18,18 +18,18 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
 VOLUME_LAYOUT="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
 CRYPTEX_MODE="${MACOSONIPAD_CRYPTEX:-native}"
-OUT_TAR="${1:-$SCRATCH_DIR/macos27.3-${MAC_BUILD:-26C62}-ipad.tar}"
+OUT_TAR="${1:-$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.tar}"
 IMG="${STAGE_IMG_DIR:-$SCRATCH_DIR}/.tmp_full_stage_$$.sparseimage"
 MNT="/tmp/macosonipad_full_stage_mnt_$$"
 mkdir -p "$MNT" "$(dirname "$OUT_TAR")"
 
 cleanup() {
-    hdiutil detach "$MNT" -force >/dev/null 2>&1 || true
+    diskutil eject "$MNT" >/dev/null 2>&1 || hdiutil detach "$MNT" -force >/dev/null 2>&1 || true
     rm -rf "$IMG" "$MNT"
 }
 trap cleanup EXIT
 
-echo "[1/3] Creating temporary 32 GiB APFS sparseimage for full macOS 27.3 staging..."
+echo "[1/3] Creating temporary 32 GiB APFS sparseimage for full macOS ${MAC_VERSION:-$MAC_BUILD} (${MAC_BUILD}) staging..."
 hdiutil create -size 32g -type SPARSE -fs APFS -volname macOS-iPad-Stage "$IMG" >/dev/null
 if [ "$(id -u)" -eq 0 ]; then
     hdiutil attach "$IMG" -mountpoint "$MNT" -owners on -nobrowse >/dev/null
@@ -47,8 +47,9 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
     mkdir -p "$STAGE_DIR"
 fi
 
-echo "[2/3] Running full scripts/stage-rootfs.sh into $STAGE_DIR (layout=$VOLUME_LAYOUT)..."
+echo "[2/3] Running full scripts/stage-rootfs.sh into $STAGE_DIR (layout=$VOLUME_LAYOUT, cryptex=$CRYPTEX_MODE)..."
 MACOSONIPAD_VOLUME_LAYOUT="$VOLUME_LAYOUT" \
+MACOSONIPAD_CRYPTEX="$CRYPTEX_MODE" \
     "$REPO/scripts/stage-rootfs.sh" "$STAGE_DIR" ${STAGE_ARGS[@]+"${STAGE_ARGS[@]}"}
 
 if [ "$VOLUME_LAYOUT" = "split" ]; then
@@ -78,6 +79,16 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
         "$REPO/scripts/build-cryptex-dmgs.sh" "$SPLIT_PREBOOT/Cryptexes/OS" "$SPLIT_PREBOOT/cryptex1/current"
         rm -rf "$SPLIT_PREBOOT/Cryptexes/App" "$SPLIT_PREBOOT/Cryptexes/OS"
         mkdir -p "$SPLIT_PREBOOT/Cryptexes/App" "$SPLIT_PREBOOT/Cryptexes/OS"
+    fi
+
+    # Mirror boot-objects-path firmware links onto Preboot (matching migrate-to-split-volumes.sh)
+    # so aidearlyboot finds personalized FUD/Multitouch.img4 via both iSCPreboot and Preboot.
+    if [ -d "$STAGE_DIR/System/Volumes/iSCPreboot/61706673-7575-6964-0000-766F6C756D07" ]; then
+        rsync -aH "$STAGE_DIR/System/Volumes/iSCPreboot/61706673-7575-6964-0000-766F6C756D07" "$SPLIT_PREBOOT/"
+        ln -sfn 61706673-7575-6964-0000-766F6C756D07 "$SPLIT_PREBOOT/4D61634F-5369-4050-8061-64566F6C4731"
+        if [ -n "${SYSTEM_UUID:-}" ] && [ "$SYSTEM_UUID" != "61706673-7575-6964-0000-766F6C756D07" ]; then
+            ln -sfn 61706673-7575-6964-0000-766F6C756D07 "$SPLIT_PREBOOT/$SYSTEM_UUID"
+        fi
     fi
 
     # Data: move the 18 macOS firmlink directories out of System and leave clean empty stub dirs on System
@@ -114,11 +125,18 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
         mkdir -p "$STAGE_DIR/$rel"
         chmod 0755 "$STAGE_DIR/$rel"
     done
-    # Keep Data/Volumes empty and ensure writable runtime dirs exist
+    # Keep Data/Volumes empty and ensure writable runtime dirs & stock macOS modes exist
     rm -rf "$SPLIT_DATA/Volumes"
-    mkdir -p "$SPLIT_DATA/Volumes" "$SPLIT_DATA/private/tmp" "$SPLIT_DATA/private/var/run" \
-             "$SPLIT_DATA/private/var/vm" "$SPLIT_DATA/private/var/folders"
-    chmod 1777 "$SPLIT_DATA/private/tmp"
+    mkdir -p "$SPLIT_DATA/Volumes" "$SPLIT_DATA/Users/Shared" "$SPLIT_DATA/cores" \
+             "$SPLIT_DATA/private/tmp" "$SPLIT_DATA/private/var/tmp" "$SPLIT_DATA/private/var/run" \
+             "$SPLIT_DATA/private/var/vm" "$SPLIT_DATA/private/var/folders" \
+             "$SPLIT_DATA/private/var/db/powerlog" "$SPLIT_DATA/Library/Caches"
+    chmod 0775 "$SPLIT_DATA/Applications" 2>/dev/null || true
+    chmod 1777 "$SPLIT_DATA/Users/Shared" "$SPLIT_DATA/private/tmp" "$SPLIT_DATA/private/var/tmp" "$SPLIT_DATA/Library/Caches"
+    chmod 1775 "$SPLIT_DATA/cores"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown 0:80 "$SPLIT_DATA/Applications" "$SPLIT_DATA/cores" "$SPLIT_DATA/Library/Caches" 2>/dev/null || true
+    fi
 
     # Ensure clean empty mountpoint directories & canonical top-level symlinks on Macintosh HD
     rm -rf "$STAGE_DIR/System/Volumes/Data" "$STAGE_DIR/System/Volumes/Preboot"
@@ -139,6 +157,15 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
     ln -sfn ../../System/Volumes/Preboot/Cryptexes/OS "$STAGE_DIR/System/Cryptexes/OS"
     ln -sfn ../../System/Volumes/Preboot/Cryptexes/App "$STAGE_DIR/System/Cryptexes/App"
 
+    # Re-apply UF_HIDDEN on recreated stub dirs/symlinks so PAX archives carry SCHILY.fflags=hidden
+    for _hp in ".vol" "Volumes" "bin" "cores" "dev" "etc" "home" "opt" "pkg" "private" "sbin" "tmp" "usr" "var"; do
+        [ -e "$STAGE_DIR/$_hp" ] || [ -L "$STAGE_DIR/$_hp" ] && chflags -h hidden "$STAGE_DIR/$_hp" 2>/dev/null || true
+    done
+    [ -L "$SPLIT_DATA/Applications/Utilities/System Information.app" ] && rm -f "$SPLIT_DATA/Applications/Utilities/System Information.app"
+    for _hp in "Volumes" "cores" "home" "mnt" "opt" "pkg" "private" "sw" "usr" "Applications/Safari.app"; do
+        [ -e "$SPLIT_DATA/$_hp" ] || [ -L "$SPLIT_DATA/$_hp" ] && chflags -h hidden "$SPLIT_DATA/$_hp" 2>/dev/null || true
+    done
+
     OUT_BASE="${OUT_TAR%.tar}"
     SYS_TAR="${OUT_BASE}.system.tar"
     DATA_TAR="${OUT_BASE}.data.tar"
@@ -151,7 +178,7 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
     mv "${DATA_TAR}.tmp" "$DATA_TAR"
     mv "${PREBOOT_TAR}.tmp" "$PREBOOT_TAR"
 
-    echo "[OK] Pre-staged macOS 27.3 split-volume archives ready:"
+    echo "[OK] Pre-staged macOS ${MAC_VERSION:-$MAC_BUILD} (${MAC_BUILD}) split-volume archives ready:"
     ls -lh "$SYS_TAR" "$DATA_TAR" "$PREBOOT_TAR"
     echo "Stream onto iPad in ramdisk mode with:"
     echo "  scripts/install-ramdisk.sh install-split \"$SYS_TAR\" \"$DATA_TAR\" \"$PREBOOT_TAR\""
@@ -162,7 +189,7 @@ else
     COPYFILE_DISABLE=1 tar --format pax ${TAR_OWN_ARGS[@]+"${TAR_OWN_ARGS[@]}"} -cf "$TMP_TAR" -C "$STAGE_DIR" .
     mv "$TMP_TAR" "$OUT_TAR"
 
-    echo "[OK] Pre-staged macOS 27.3 rootfs archive ready:"
+    echo "[OK] Pre-staged macOS ${MAC_VERSION:-$MAC_BUILD} (${MAC_BUILD}) rootfs archive ready:"
     ls -lh "$OUT_TAR"
     echo "Stream onto iPad in ramdisk mode with:"
     echo "  scripts/install-ramdisk.sh install \"$OUT_TAR\""

@@ -224,10 +224,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
 
-        // One-time admin prompt to install a strictly scoped sudoers rule for `<tool> dfu` only.
+        // One-time admin prompt to lock helper ownership and install a strictly scoped sudoers rule for `<tool> dfu` only.
         let user = NSUserName()
         let rule = "\(user) ALL=(root) NOPASSWD: \(tool) dfu"
-        let cmd = "printf '%s\\n' '\(rule)' > /etc/sudoers.d/macosonipad-macvdmtool && chmod 0440 /etc/sudoers.d/macosonipad-macvdmtool && visudo -cf /etc/sudoers.d/macosonipad-macvdmtool"
+        let cmd = "chown root:wheel '\(tool)' && chmod 755 '\(tool)' && printf '%s\\n' '\(rule)' > /etc/sudoers.d/macosonipad-macvdmtool && chmod 0440 /etc/sudoers.d/macosonipad-macvdmtool && visudo -cf /etc/sudoers.d/macosonipad-macvdmtool"
         let escaped = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let script = "do shell script \"\(escaped)\" with administrator privileges with prompt \"iPadDFU needs one-time authorization to run macvdmtool dfu without future prompts.\""
         let osa = Process()

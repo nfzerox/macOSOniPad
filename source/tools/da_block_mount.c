@@ -13,6 +13,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int vol_is_allowed(const char *vol, const char *allow_list) {
+    if (!vol || !*vol || !allow_list || !*allow_list) return 0;
+    const char *p = allow_list;
+    size_t vlen = strlen(vol);
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == vlen && strncmp(p, vol, len) == 0) return 1;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
 static DADissenterRef approve_mount(DADiskRef disk, void *ctx) {
     (void)ctx;
     const char *bsd = DADiskGetBSDName(disk);
@@ -29,7 +43,7 @@ static DADissenterRef approve_mount(DADiskRef disk, void *ctx) {
         CFRelease(desc);
     }
 
-    if (allow && *allow && strcmp(vol, allow) == 0) {
+    if (vol_is_allowed(vol, allow)) {
         block = 0;
     }
 
@@ -47,7 +61,7 @@ static DADissenterRef approve_mount(DADiskRef disk, void *ctx) {
 int main(void) {
     DASessionRef session = DASessionCreate(kCFAllocatorDefault);
     if (!session) {
-        fprintf(stderr, "ERROR: DASessionCreate failed\n");
+        fprintf(stderr, "Error: DASessionCreate failed\n");
         return 1;
     }
     DARegisterDiskMountApprovalCallback(session, NULL, approve_mount, NULL);

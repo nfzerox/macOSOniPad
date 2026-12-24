@@ -1,6 +1,6 @@
 """Freestanding ARMv8.3-A C/assembly cave compiler and PC-relative static linker.
 
-Inspired by CelestialSayuki/refract's kcc.py, upgraded for A12Z (ARMv8.3-A / PAC):
+Inspired by CelestialSayuki/refract's kcc.py, upgraded for arm64e (ARMv8.3-A / PAC):
 compiles small C or assembly kernel patches with clang into ELF relocatable objects,
 relocates all PC-relative references against known kernel/cave addresses, and emits
 raw position-independent machine code that slides automatically with KASLR.

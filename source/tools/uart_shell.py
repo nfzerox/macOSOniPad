@@ -38,7 +38,10 @@ def drain(fd: int, wait_s: float = 0.15) -> bytes:
         r, _, _ = select.select([fd], [], [], 0.05)
         if not r:
             continue
-        chunk = os.read(fd, 8192)
+        try:
+            chunk = os.read(fd, 8192)
+        except BlockingIOError:
+            continue
         if chunk:
             out.extend(chunk)
     return bytes(out)
@@ -47,7 +50,12 @@ def drain(fd: int, wait_s: float = 0.15) -> bytes:
 def write_slow(fd: int, data: bytes) -> None:
     """Write 1 byte at a time with 6ms pacing so SBU UART RX FIFO never drops bytes."""
     for b in data:
-        os.write(fd, bytes([b]))
+        while True:
+            try:
+                os.write(fd, bytes([b]))
+                break
+            except BlockingIOError:
+                time.sleep(0.005)
         time.sleep(0.006)
 
 
@@ -96,7 +104,10 @@ def cmd_exec(dev: str, cmd: str, timeout: float) -> int:
             r, _, _ = select.select([fd], [], [], 0.1)
             if not r:
                 continue
-            chunk = os.read(fd, 8192)
+            try:
+                chunk = os.read(fd, 8192)
+            except BlockingIOError:
+                continue
             if not chunk:
                 continue
             buf.extend(chunk)
@@ -143,7 +154,10 @@ def cmd_interactive(dev: str) -> int:
         while True:
             r, _, _ = select.select([fd, stdin_fd], [], [], 0.1)
             if fd in r:
-                d = os.read(fd, 4096)
+                try:
+                    d = os.read(fd, 4096)
+                except BlockingIOError:
+                    d = b""
                 if d:
                     os.write(sys.stdout.fileno(), d)
             if stdin_fd in r:

@@ -18,6 +18,8 @@ import secrets
 import shutil
 import stat
 import subprocess
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -61,9 +63,9 @@ def encode_kcpassword(password: bytes) -> bytes:
 
 def stage_account(
     target: Path,
-    username: str = "admin",
-    full_name: str = "iPad Admin",
-    password: str = "ipad",
+    username: str = "mac",
+    full_name: str = "Mac",
+    password: str = "123456",
     autologin: bool = True,
     product_version: str | None = None,
     product_build: str | None = None,
@@ -74,20 +76,47 @@ def stage_account(
     sysver_path = target / "System/Library/CoreServices/SystemVersion.plist"
     if (product_version is None or product_build is None) and sysver_path.is_file():
         sv = _load_plist(sysver_path)
-        product_version = product_version or sv.get("ProductVersion", "27.3")
-        product_build = product_build or sv.get("ProductBuildVersion", "26C62")
-    product_version = product_version or "27.3"
-    product_build = product_build or "26C62"
+        product_version = product_version or sv.get("ProductVersion")
+        product_build = product_build or sv.get("ProductBuildVersion")
+    product_version = product_version or os.environ.get("MAC_VERSION")
+    product_build = product_build or os.environ.get("MAC_BUILD")
+    if not product_version or not product_build:
+        rel_path = Path(__file__).resolve().parent.parent / "releases.json"
+        if rel_path.is_file():
+            import json
+            rel = json.loads(rel_path.read_text())
+            prof = rel.get("profiles", {}).get(rel.get("default_profile", ""), {})
+            mac = prof.get("macos", {})
+            product_version = product_version or mac.get("version", "")
+            product_build = product_build or mac.get("build", "")
 
-    # Ensure critical early-boot writable directories exist with stock macOS modes
+    # Ensure critical early-boot writable directories exist with stock macOS modes & ownership
     for rel, mode, uid, gid in [
+        ("Applications", 0o775, 0, 80),
+        ("Applications/Utilities", 0o755, 0, 0),
+        ("Users/Shared", 0o1777, 0, 0),
+        ("cores", 0o1775, 0, 80),
         ("private/var/run", 0o775, 0, 1),
         ("private/var/boot", 0o755, 0, 1),
         ("private/var/log/com.apple.xpc.launchd", 0o755, 0, 0),
+        ("private/var/log/powermanagement", 0o755, 0, 80),
         ("private/var/folders", 0o755, 0, 0),
         ("private/var/vm", 0o755, 0, 0),
         ("private/var/db/com.apple.xpc.launchd", 0o755, 0, 0),
+        ("private/var/db/com.apple.security.cryptexd", 0o705, 0, 0),
+        ("private/var/db/CoreDuet", 0o755, 0, 0),
+        ("private/var/db/powerlog", 0o755, 0, 0),
+        ("private/var/db/powerlog/Library", 0o755, 0, 0),
+        ("private/var/db/powerlog/Library/BatteryLife", 0o755, 0, 0),
+        ("private/var/db/powerlog/Library/PerfPowerTelemetry", 0o755, 0, 0),
+        ("private/var/db/Spotlight", 0o700, 0, 0),
+        ("private/var/db/Spotlight-V100", 0o710, 0, 308),  # root:_mds_stores
+        ("private/var/db/UpdateMetrics", 0o755, 200, 200),  # _softwareupdate:_softwareupdate
         ("private/tmp", 0o1777, 0, 0),
+        ("private/var/tmp", 0o1777, 0, 0),
+        ("Library/Bluetooth", 0o755, 0, 0),
+        ("Library/Caches", 0o1777, 0, 80),
+        ("Library/Managed Preferences", 0o755, 0, 0),
         ("Library/Preferences/FeatureFlags/Domain", 0o755, 0, 0),
         ("private/etc/ssh/sshd_config.d", 0o755, 0, 0),
     ]:
@@ -144,6 +173,26 @@ def stage_account(
             },
             fmt=plistlib.FMT_BINARY,
         )
+        now_ts = float(time.time())
+        account_policy_xml = plistlib.dumps(
+            {
+                "creationTime": now_ts,
+                "failedLoginCount": 0,
+                "failedLoginTimestamp": 0,
+                "passwordLastSetTime": now_ts,
+            },
+            fmt=plistlib.FMT_XML,
+        ).decode("utf-8")
+        input_sources_xml = plistlib.dumps(
+            [
+                {
+                    "InputSourceKind": "Keyboard Layout",
+                    "KeyboardLayout ID": 0,
+                    "KeyboardLayout Name": "U.S.",
+                }
+            ],
+            fmt=plistlib.FMT_XML,
+        ).decode("utf-8")
         user_record = {
             "name": [username],
             "realname": [full_name],
@@ -160,10 +209,22 @@ def stage_account(
                 ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>",
                 ";DisabledTags;SecureToken",
             ],
+            # Stock macOS SetupAssistant self-writer permissions so the user can edit
+            # their own password, avatar, hint, and input sources in System Settings.
+            "_writers_AvatarRepresentation": [username],
+            "_writers_UserCertificate": [username],
+            "_writers_hint": [username],
+            "_writers_inputSources": [username],
+            "_writers_jpegphoto": [username],
+            "_writers_passwd": [username],
+            "_writers_picture": [username],
+            "_writers_unlockOptions": [username],
+            "accountPolicyData": [account_policy_xml],
+            "inputSources": [input_sources_xml],
         }
         _write_plist(user_plist_path, user_record, 0o600, 0, 0, fmt=plistlib.FMT_BINARY)
 
-        # Add user to admin group (gid 80)
+        # Add user to admin group (gid 80) and standard macOS admin-user groups when present
         admin_group_path = groups_dir / "admin.plist"
         if admin_group_path.is_file():
             admin_group = _load_plist(admin_group_path)
@@ -183,6 +244,24 @@ def stage_account(
         if guid not in admin_group.setdefault("groupmembers", []):
             admin_group["groupmembers"].append(guid)
         _write_plist(admin_group_path, admin_group, 0o600, 0, 0, fmt=plistlib.FMT_BINARY)
+
+        for extra_grp in (
+            "_lpadmin",
+            "_lpoperator",
+            "_appserverusr",
+            "_appserveradm",
+            "_developer",
+            "_appstore",
+            "_analyticsusers",
+        ):
+            gp = groups_dir / f"{extra_grp}.plist"
+            if gp.is_file():
+                gdata = _load_plist(gp)
+                if username not in gdata.setdefault("users", []):
+                    gdata["users"].append(username)
+                if guid not in gdata.setdefault("groupmembers", []):
+                    gdata["groupmembers"].append(guid)
+                _write_plist(gp, gdata, 0o600, 0, 0, fmt=plistlib.FMT_BINARY)
     finally:
         if node_orig_mode is not None and node.exists():
             os.chmod(node, node_orig_mode)
@@ -206,11 +285,11 @@ def stage_account(
     sc = _load_plist(sc_path) if sc_path.is_file() else {}
     sc_sys = dict(sc.get("System", {}))
     sc_id = dict(sc_sys.get("System", {}))
-    sc_id.setdefault("ComputerName", "iPad Mac")
+    sc_id.setdefault("ComputerName", "iPad")
     sc_id.setdefault("ComputerNameEncoding", 0x08000100)  # kCFStringEncodingUTF8
     sc_net = dict(sc_sys.get("Network", {}))
     sc_hosts = dict(sc_net.get("HostNames", {}))
-    sc_hosts.setdefault("LocalHostName", "iPad-Mac")
+    sc_hosts.setdefault("LocalHostName", "iPad")
     sc_net["HostNames"] = sc_hosts
     sc_sys["System"] = sc_id
     sc_sys["Network"] = sc_net
@@ -232,14 +311,14 @@ def stage_account(
     if is_root:
         os.lchown(lt_path, 0, 0)
 
-    # Applications/Utilities/System Information.app alias (matches stock macOS installer)
+    # Real macOS keeps System Information.app strictly in /System/Applications/Utilities
+    # (Finder merges it into /Applications/Utilities automatically). Remove any legacy alias
+    # symlink from earlier staging runs so Finder never displays a duplicate icon.
     util_dir = target / "Applications/Utilities"
     util_dir.mkdir(parents=True, exist_ok=True)
     sysinfo_link = util_dir / "System Information.app"
-    if not sysinfo_link.exists() and not sysinfo_link.is_symlink():
-        os.symlink("../../System/Applications/Utilities/System Information.app", sysinfo_link)
-        if is_root:
-            os.lchown(sysinfo_link, 0, 0)
+    if sysinfo_link.is_symlink():
+        sysinfo_link.unlink()
 
     screensaver_prefs = {
         "idleTime": 0,
@@ -259,13 +338,40 @@ def stage_account(
     home = target / "Users" / username
     home.mkdir(parents=True, exist_ok=True)
     user_tpl = target / "Library/User Template"
+    if not user_tpl.is_dir():
+        alt_tpl = target / "System/Library/Templates/Data/Library/User Template"
+        if alt_tpl.is_dir():
+            user_tpl = alt_tpl
     for sub in ("Non_localized", "English.lproj"):
         src = user_tpl / sub
         if src.is_dir():
             subprocess.run(["/usr/bin/ditto", str(src), str(home)], check=True)
+    # Guarantee all standard macOS home directories exist (with .localized) even if
+    # User Template was absent during an offline migration or partial data-volume staging.
+    for std_dir, mode in (
+        ("Desktop", 0o700),
+        ("Documents", 0o700),
+        ("Downloads", 0o700),
+        ("Library", 0o700),
+        ("Movies", 0o700),
+        ("Music", 0o700),
+        ("Pictures", 0o700),
+        ("Public", 0o755),
+    ):
+        d = home / std_dir
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, mode)
+        loc = d / ".localized"
+        if not loc.exists():
+            loc.write_bytes(b"")
+    dropbox = home / "Public/Drop Box"
+    dropbox.mkdir(parents=True, exist_ok=True)
+    os.chmod(dropbox, 0o733)
     user_global_path = home / "Library/Preferences/.GlobalPreferences.plist"
     user_global = _load_plist(user_global_path) if user_global_path.is_file() else {}
     user_global.update(locale_prefs)
+    user_global.setdefault("com.apple.mouse.scaling", 0.6875)
+    user_global.setdefault("com.apple.scrollwheel.scaling", 0.3125)
     _write_plist(user_global_path, user_global, 0o600, uid, 20, fmt=plistlib.FMT_BINARY)
     _write_plist(
         home / "Library/Preferences/com.apple.screensaver.plist",
@@ -276,21 +382,48 @@ def stage_account(
         fmt=plistlib.FMT_BINARY,
     )
     setup_pref = {
+        "DidSeeAccessibility": True,
+        "DidSeeActivationLock": True,
+        "DidSeeAppStore": True,
+        "DidSeeAppearanceSetup": True,
+        "DidSeeAppleIntelligence": True,
+        "DidSeeApplePaySetup": True,
         "DidSeeCloudSetup": True,
+        "DidSeeIntelligence": True,
+        "DidSeeLockdownMode": True,
+        "DidSeePrivacy": True,
+        "DidSeeScreenTime": True,
+        "DidSeeSiriSetup": True,
         "DidSeeSyncSetup": True,
         "DidSeeSyncSetup2": True,
-        "DidSeePrivacy": True,
-        "DidSeeSiriSetup": True,
+        "DidSeeTermsOfAddress": True,
         "DidSeeTouchIDSetup": True,
-        "DidSeeScreenTime": True,
-        "DidSeeActivationLock": True,
-        "DidSeeAppearanceSetup": True,
-        "DidSeeAccessibility": True,
-        "DidSeeApplePaySetup": True,
-        "DidSeeIntelligence": True,
-        "LastSeenCloudProductVersion": product_version,
-        "LastSeenSyncProductVersion": product_version,
+        "DidSeeTrueTonePrivacy": True,
+        "DidSeeiCloudLoginForStorageServices": True,
+        "GPOnboardingHasShown": True,
+        "GestureMovieSeen": "none",
+        "InitialAccountOnMac": True,
+        "InitialSetupBuildVersion": product_build,
+        "InitialSetupProductVersion": product_version,
+        "LastPreLoginTasksPerformedBuild": product_build,
+        "LastPreLoginTasksPerformedVersion": product_version,
+        "LastSeenAgeRangeSelectionProductVersion": product_version,
         "LastSeenBuddyBuildVersion": product_build,
+        "LastSeenCloudProductVersion": product_version,
+        "LastSeenDiagnosticsProductVersion": product_version,
+        "LastSeenGlassTintUpsellProductVersion": product_version,
+        "LastSeenIntelligenceProductVersion": product_version,
+        "LastSeenSiriProductVersion": product_version,
+        "LastSeenSyncProductVersion": product_version,
+        "LastSeeniCloudStorageServicesProductVersion": product_version,
+        "MiniBuddyLaunchReason": 0,
+        "MiniBuddyLaunchedPostMigration": True,
+        "MiniBuddyShouldLaunchToResumeSetup": False,
+        "PreviousBuildVersion": product_build,
+        "PreviousSystemVersion": product_version,
+        "RunNonInteractive": True,
+        "SkipFirstLoginOptimization": True,
+        "selectedFDEEscrowType": "DeclinedFDE",
     }
     _write_plist(
         home / "Library/Preferences/com.apple.SetupAssistant.plist",
@@ -300,15 +433,63 @@ def stage_account(
         20,
         fmt=plistlib.FMT_BINARY,
     )
+    # Explicitly disable MiniBuddyLaunch on the user's loginwindow prefs; when this key
+    # is absent, macOS loginwindow treats the account as new and triggers MiniBuddyLaunchReason=13.
+    user_lw_path = home / "Library/Preferences/com.apple.loginwindow.plist"
+    user_lw = _load_plist(user_lw_path) if user_lw_path.is_file() else {}
+    user_lw["MiniBuddyLaunch"] = False
+    user_lw["oneTimeSSMigrationComplete"] = True
+    _write_plist(user_lw_path, user_lw, 0o600, uid, 20, fmt=plistlib.FMT_BINARY)
+
+    # Match Setup Assistant's "Set Up Later" choice for Siri so Siri AI / siriactionsd /
+    # backgroundshortcutrunner do not burn boot CPU & RAM until the user opts in via Settings.
+    asst_path = home / "Library/Preferences/com.apple.assistant.support.plist"
+    asst_prefs = _load_plist(asst_path) if asst_path.is_file() else {}
+    asst_prefs.setdefault("Assistant Enabled", False)
+    _write_plist(asst_path, asst_prefs, 0o600, uid, 20, fmt=plistlib.FMT_BINARY)
+
+    siri_path = home / "Library/Preferences/com.apple.Siri.plist"
+    siri_prefs = _load_plist(siri_path) if siri_path.is_file() else {}
+    siri_prefs.setdefault("StatusMenuVisible", False)
+    siri_prefs.setdefault("UserHasDeclinedEnable", True)
+    siri_prefs.setdefault("VoiceTriggerUserEnabled", False)
+    _write_plist(siri_path, siri_prefs, 0o600, uid, 20, fmt=plistlib.FMT_BINARY)
+
     _chown_tree(home, uid, 20)
 
-    # 3. System-wide SetupAssistant marker
-    setup_done = target / "private/var/db/.AppleSetupDone"
-    setup_done.parent.mkdir(parents=True, exist_ok=True)
-    setup_done.write_bytes(b"")
-    os.chmod(setup_done, 0o600)
-    if is_root:
-        os.chown(setup_done, 0, 0)
+    # 3. System-wide SetupAssistant markers (skip full Buddy + Mini-Buddy Wi-Fi gate)
+    for marker_rel in ("private/var/db/.AppleSetupDone", "private/var/db/.MBSkipWiFiSetupIfPossible"):
+        marker = target / marker_rel
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b"")
+        os.chmod(marker, 0o600)
+        if is_root:
+            os.chown(marker, 0, 0)
+
+    # 3b. Pre-seed /Library/Preferences/com.apple.SoftwareUpdate.plist with the installed
+    # OS version/build so softwareupdated's SUOSUBootVersion check sees
+    # `previous base build == current base build` on first boot (instead of `(null) != build`,
+    # which sets PostSuccessfulMinorUpdatePostLogOutNotification = 1 and causes
+    # SoftwareUpdateNotificationManager to post "Your Mac has been updated to macOS ...").
+    # This fixes the root cause while leaving SoftwareUpdateNotificationManager enabled 1:1.
+    su_plist_path = target / "Library/Preferences/com.apple.SoftwareUpdate.plist"
+    su_prefs = _load_plist(su_plist_path) if su_plist_path.is_file() else {}
+    ver_build = f"{product_version} ({product_build})"
+    su_prefs.setdefault("LastBootBaseBuildVersion", product_build)
+    su_prefs.setdefault("LastAttemptBuildVersion", ver_build)
+    su_prefs.setdefault("LastAttemptSystemVersion", ver_build)
+    su_prefs["PostSuccessfulMinorUpdatePostLogOutNotification"] = False
+    install_dates = dict(su_prefs.get("InstallDateDictionary") or {})
+    install_dates.setdefault(product_build, datetime.now(timezone.utc).replace(tzinfo=None))
+    su_prefs["InstallDateDictionary"] = install_dates
+    _write_plist(su_plist_path, su_prefs, 0o644, 0, 0, fmt=plistlib.FMT_BINARY)
+
+    # Clean up any legacy per-UID override that previously disabled SoftwareUpdateNotificationManager.
+    user_disabled_path = target / f"private/var/db/com.apple.xpc.launchd/disabled.{uid}.plist"
+    if user_disabled_path.is_file():
+        user_disabled = _load_plist(user_disabled_path)
+        if user_disabled.pop("com.apple.SoftwareUpdateNotificationManager", None) is not None:
+            _write_plist(user_disabled_path, user_disabled, 0o644, 0, 0, fmt=plistlib.FMT_XML)
 
     # 4. Auto-login via /private/etc/kcpassword + /Library/Preferences/com.apple.loginwindow.plist
     if autologin:
@@ -347,9 +528,9 @@ def stage_account(
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("target", type=Path, help="Target macOS rootfs directory")
-    ap.add_argument("--username", default="admin")
-    ap.add_argument("--full-name", default="iPad Admin")
-    ap.add_argument("--password", default="ipad")
+    ap.add_argument("--username", default="mac")
+    ap.add_argument("--full-name", default="Mac")
+    ap.add_argument("--password", default="123456")
     ap.add_argument("--no-autologin", action="store_true")
     ap.add_argument("--product-version", default=None)
     ap.add_argument("--product-build", default=None)

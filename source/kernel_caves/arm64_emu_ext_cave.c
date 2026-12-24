@@ -9,10 +9,10 @@
  * Currently emulates:
  *   - FEAT_FRINTTS (ARMv8.5-A): FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
  *     (scalar single/double and AdvSIMD 2S/4S/2D), emitted unconditionally by
- *     macOS arm64e JavaScriptCore JIT (DFG/FTL/B3) and absent on A12Z (v8.3-A).
+ *     macOS arm64e JavaScriptCore JIT (DFG/FTL/B3) and absent on ARMv8.3-A.
  *   - FEAT_SHA512 (ARMv8.2-A): SHA512H, SHA512H2, SHA512SU0, SHA512SU1,
  *     emitted unconditionally by M1-baseline macOS arm64 crypto runtimes
- *     (Chrome BoringSSL, Node/Raycast native addons) and absent on A12Z.
+ *     (Chrome BoringSSL, Node/Raycast native addons) and absent on ARMv8.3-A.
  *   - FEAT_LRCPC2 (ARMv8.4-A), aligned LDAPUR* and 32/64-bit STLUR only. They are
  *     single-copy atomic, but copyin()/copyout() go byte by byte below 16 bytes, and
  *     another core then sees half of a pointer. Everything else, MAP_JIT memory

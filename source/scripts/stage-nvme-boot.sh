@@ -18,7 +18,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$REPO/config.env" ] && source "$REPO/config.env" || source "$REPO/config.env.example"
 
-SET="${1:-macos27.3-${BOARD}}"
+SET="${1:-${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}}"
 if [ $# -gt 0 ] && [[ "$1" != --* ]]; then
     shift
 fi
@@ -66,17 +66,17 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         *)
-            echo "ERROR: unknown option: $1" >&2
+            echo "Error: unknown option: $1" >&2
             exit 1
             ;;
     esac
 done
 
 BD="$REPO/out/boot/$SET"
-[ -s "$BD/fsboot/devicetree.img4" ] || { echo "ERROR: Missing $BD/fsboot/devicetree.img4 (run scripts/build-bootset.sh $SET first)" >&2; exit 1; }
-[ -s "$BD/fsboot/StaticTrustCache.img4" ] || { echo "ERROR: Missing $BD/fsboot/StaticTrustCache.img4 (run scripts/build-bootset.sh $SET first)" >&2; exit 1; }
-[ -s "$BD/fsboot/kernelcache" ] || { echo "ERROR: Missing $BD/fsboot/kernelcache (run scripts/build-bootset.sh $SET first)" >&2; exit 1; }
-[ -s "$APTICKET" ] || { echo "ERROR: Missing APTicket at $APTICKET" >&2; exit 1; }
+[ -s "$BD/fsboot/devicetree.img4" ] || { echo "Error: Missing $BD/fsboot/devicetree.img4 (run scripts/build-bootset.sh $SET first)" >&2; exit 1; }
+[ -s "$BD/fsboot/StaticTrustCache.img4" ] || { echo "Error: Missing $BD/fsboot/StaticTrustCache.img4 (run scripts/build-bootset.sh $SET first)" >&2; exit 1; }
+[ -s "$BD/fsboot/kernelcache" ] || { echo "Error: Missing $BD/fsboot/kernelcache (run scripts/build-bootset.sh $SET first)" >&2; exit 1; }
+[ -s "$APTICKET" ] || { echo "Error: Missing APTicket at $APTICKET" >&2; exit 1; }
 
 # Auto-detect delivery method when no explicit target flag was supplied
 if [ "$TARGET_MODE" = "auto" ]; then
@@ -98,10 +98,10 @@ if [ "$TARGET_MODE" = "auto" ]; then
         fi
         if [ "$TARGET_MODE" = "auto" ]; then
             if [ -t 0 ] && [ -t 1 ]; then
-                printf 'Enter booted iPad Wi-Fi IP address (or press ENTER to abort): '
+                printf 'Enter booted iPad Wi-Fi IP address (or press Enter to abort): '
                 read -r user_ip
                 if [ -z "$user_ip" ]; then
-                    echo "ERROR: No target specified. Re-run with --ssh root@<IP>:2222 or --ramdisk." >&2
+                    echo "Error: No target specified. Re-run with --ssh root@<IP>:2222 or --ramdisk." >&2
                     exit 1
                 fi
                 if [[ "$user_ip" == *:* ]]; then
@@ -115,7 +115,7 @@ if [ "$TARGET_MODE" = "auto" ]; then
                 fi
                 TARGET_MODE="ssh"
             else
-                echo "ERROR: No staging target detected. Pass --ramdisk, --ssh root@<IP>:2222, --dir <PATH>, or --tar <FILE>." >&2
+                echo "Error: No staging target detected. Pass --ramdisk, --ssh root@<IP>:2222, --dir <PATH>, or --tar <FILE>." >&2
                 exit 1
             fi
         fi
@@ -127,23 +127,37 @@ ACTIVE_ID="4d61634f534f6e6950616400000000000000000000000000000000000000000000000
 
 # Ensure all 6 personalized coprocessor IMG4s are freshly wrapped with the device APTicket
 mkdir -p "$PERSONAL_DIR"
-IB="${IPAD_BUILD:-24C69}"
-IPAD_FW="$SCRATCH_DIR/fw/ipad_${IB}/${IB}__iPad8,9_10_11_12"
+IB="${IPAD_BUILD:?IPAD_BUILD unset}"
+IPAD_FW="$(find "$SCRATCH_DIR/fw/ipad_${IB}" -maxdepth 1 -mindepth 1 -type d -name "${IB}__*" ! -name '._*' | head -n 1)"
 BOOT_BOARD="$(sed -n '1p' "$BD/BOARD.txt")"
 GFX_IM4P="$(sed -n '2p' "$BD/BOARD.txt")"
 SIO_IM4P="$(sed -n '3p' "$BD/BOARD.txt")"
-AOP_IM4P="${AOP_IM4P:-$IPAD_FW/Firmware/AOP/aopfw-ipad8baop.RELEASE.im4p}"
-ISP_IM4P="${ISP_IM4P:-$IPAD_FW/Firmware/isp_bni/adc-petra-j4x.im4p}"
-AVE_IM4P="${AVE_IM4P:-$IPAD_FW/Firmware/ave/AppleAVE2FW_H11G.im4p}"
-ANE_IM4P="${ANE_IM4P:-$IPAD_FW/Firmware/ane/h11_ane_fw_pontus_release.im4p}"
+# Optional lines 4..7 in BOARD.txt carry board-specific AOP/ISP/AVE/ANE firmware paths;
+# fall back to A12Z defaults when staging older 3-line bootsets.
+BOARD_AOP="$(sed -n '4p' "$BD/BOARD.txt")"
+BOARD_ISP="$(sed -n '5p' "$BD/BOARD.txt")"
+BOARD_AVE="$(sed -n '6p' "$BD/BOARD.txt")"
+BOARD_ANE="$(sed -n '7p' "$BD/BOARD.txt")"
+_BT_LINES="$(wc -l < "$BD/BOARD.txt" | tr -d ' ')"
+if [ "$_BT_LINES" -ge 4 ]; then
+    AOP_IM4P="${AOP_IM4P:-$BOARD_AOP}"
+    ISP_IM4P="${ISP_IM4P:-$BOARD_ISP}"
+    AVE_IM4P="${AVE_IM4P:-$BOARD_AVE}"
+    ANE_IM4P="${ANE_IM4P:-$BOARD_ANE}"
+else
+    AOP_IM4P="${AOP_IM4P:-$IPAD_FW/Firmware/AOP/aopfw-ipad8baop.RELEASE.im4p}"
+    ISP_IM4P="${ISP_IM4P:-$IPAD_FW/Firmware/isp_bni/adc-petra-j4x.im4p}"
+    AVE_IM4P="${AVE_IM4P:-$IPAD_FW/Firmware/ave/AppleAVE2FW_H11G.im4p}"
+    ANE_IM4P="${ANE_IM4P:-$IPAD_FW/Firmware/ane/h11_ane_fw_pontus_release.im4p}"
+fi
 
 echo "[*] Wrapping personalized coprocessor IMG4s for $BOOT_BOARD..."
 "$IPSW" img4 create --im4p "$GFX_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/gfx-${BOOT_BOARD}.img4" >/dev/null
 "$IPSW" img4 create --im4p "$SIO_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/sio-${BOOT_BOARD}.img4" >/dev/null
-"$IPSW" img4 create --im4p "$AOP_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/aop-${BOOT_BOARD}.img4" >/dev/null
-"$IPSW" img4 create --im4p "$ISP_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/isp-${BOOT_BOARD}.img4" >/dev/null
-"$IPSW" img4 create --im4p "$AVE_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/ave-${BOOT_BOARD}.img4" >/dev/null
-"$IPSW" img4 create --im4p "$ANE_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/ane-${BOOT_BOARD}.img4" >/dev/null
+[ -n "$AOP_IM4P" ] && [ -f "$AOP_IM4P" ] && "$IPSW" img4 create --im4p "$AOP_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/aop-${BOOT_BOARD}.img4" >/dev/null
+[ -n "$ISP_IM4P" ] && [ -f "$ISP_IM4P" ] && "$IPSW" img4 create --im4p "$ISP_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/isp-${BOOT_BOARD}.img4" >/dev/null
+[ -n "$AVE_IM4P" ] && [ -f "$AVE_IM4P" ] && "$IPSW" img4 create --im4p "$AVE_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/ave-${BOOT_BOARD}.img4" >/dev/null
+[ -n "$ANE_IM4P" ] && [ -f "$ANE_IM4P" ] && "$IPSW" img4 create --im4p "$ANE_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/ane-${BOOT_BOARD}.img4" >/dev/null
 
 STAGE="$(mktemp -d)"
 chmod 0755 "$STAGE"
@@ -164,10 +178,10 @@ cp "$BD/fsboot/StaticTrustCache.img4"     "$STAGE/$ACTIVE_ID/usr/standalone/firm
 cp "$BD/fsboot/kernelcache"               "$STAGE/$ACTIVE_ID/System/Library/Caches/com.apple.kernelcaches/kernelcache"
 cp "$PERSONAL_DIR/gfx-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/GFX.img4"
 cp "$PERSONAL_DIR/sio-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/SIO.img4"
-cp "$PERSONAL_DIR/aop-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/AOP.img4"
-cp "$PERSONAL_DIR/isp-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/ISP.img4"
-cp "$PERSONAL_DIR/ave-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/AVE.img4"
-cp "$PERSONAL_DIR/ane-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/ANE.img4"
+[ -f "$PERSONAL_DIR/aop-${BOOT_BOARD}.img4" ] && cp "$PERSONAL_DIR/aop-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/AOP.img4"
+[ -f "$PERSONAL_DIR/isp-${BOOT_BOARD}.img4" ] && cp "$PERSONAL_DIR/isp-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/ISP.img4"
+[ -f "$PERSONAL_DIR/ave-${BOOT_BOARD}.img4" ] && cp "$PERSONAL_DIR/ave-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/AVE.img4"
+[ -f "$PERSONAL_DIR/ane-${BOOT_BOARD}.img4" ] && cp "$PERSONAL_DIR/ane-${BOOT_BOARD}.img4" "$STAGE/$ACTIVE_ID/usr/standalone/firmware/FUD/ANE.img4"
 chmod -R a+rX "$STAGE"
 
 echo "[*] Staged NVMe fsboot payload ($(du -sh "$STAGE" | awk '{print $1}')):"
@@ -216,12 +230,13 @@ case "$TARGET_MODE" in
         echo "[OK] Staged NVMe fsboot files into $LOCAL_DIR"
         ;;
     ramdisk)
-        [ -n "$RAMDISK_DEV" ] || { echo "ERROR: PREBOOT_SPEC not set — pass --ramdisk /dev/disk1sN" >&2; exit 1; }
+        [ -n "$RAMDISK_DEV" ] || { echo "Error: PREBOOT_SPEC not set — pass --ramdisk /dev/disk1sN" >&2; exit 1; }
         echo "[*] Streaming NVMe fsboot payload over USB via ipad_ramdiskd -> $RAMDISK_DEV..."
         TMP_TAR="$(mktemp "${TMPDIR:-/tmp}/nvme-fsboot.XXXXXX.tar")"
         build_root_wheel_tar "$TMP_TAR"
         "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$TMP_TAR" --existing-dev "$RAMDISK_DEV" --no-config-update
         printf '%s (%s via ramdisk)\n' "$SET" "$RAMDISK_DEV" > "$PERSONAL_DIR/.nvme_stick_staged"
+        [ -f "$PERSONAL_DIR/.macos_installed" ] || printf '%s (Data=%s Preboot=%s VM=%s)\n' "${SYSTEM_SPEC:-/dev/disk1s8}" "${DATA_SPEC:-/dev/disk1s9}" "$RAMDISK_DEV" "${VM_SPEC:-/dev/disk1s11}" > "$PERSONAL_DIR/.macos_installed"
         echo "[OK] Staged NVMe fsboot files onto $RAMDISK_DEV via ipad_ramdiskd!"
         ;;
     ssh)
@@ -232,6 +247,7 @@ case "$TARGET_MODE" in
             'tar --no-same-owner -C /System/Volumes/Preboot -xf - && chown root:wheel /System/Volumes/Preboot && chmod 0755 /System/Volumes/Preboot && chown -Rh root:wheel /System/Volumes/Preboot/active /System/Volumes/Preboot/'"$ACTIVE_ID"' && sync && ls -ld /System/Volumes/Preboot && ls -lh /System/Volumes/Preboot/active /System/Volumes/Preboot/'"$ACTIVE_ID"'/usr/standalone/firmware/FUD/ /System/Volumes/Preboot/'"$ACTIVE_ID"'/System/Library/Caches/com.apple.kernelcaches/' \
             < "$TMP_TAR"
         printf '%s (%s:%s)\n' "$SET" "$SSH_TARGET" "$SSH_PORT" > "$PERSONAL_DIR/.nvme_stick_staged"
+        [ -f "$PERSONAL_DIR/.macos_installed" ] || printf '%s (Data=%s Preboot=%s VM=%s)\n' "${SYSTEM_SPEC:-/dev/disk1s8}" "${DATA_SPEC:-/dev/disk1s9}" "${PREBOOT_SPEC:-/dev/disk1s10}" "${VM_SPEC:-/dev/disk1s11}" > "$PERSONAL_DIR/.macos_installed"
         echo "[OK] Staged NVMe fsboot files onto live iPad /System/Volumes/Preboot!"
         ;;
 esac

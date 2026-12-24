@@ -5,8 +5,10 @@
 #import <mach/mach.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <dlfcn.h>
-#import <stdio.h>
+#include <dlfcn.h>
+#include <os/lock.h>
+#include <stdatomic.h>
+#include <stdio.h>
 
 static _Thread_local int g_in_start = 0;
 static _Thread_local int g_in_hook = 0;
@@ -21,8 +23,9 @@ static NSMutableArray *g_kept_ctrls = nil;
 static id g_streaming_sink_stream = nil;
 static __unsafe_unretained id g_front_stream = nil;
 static dispatch_semaphore_t g_stop_sem = nil;
-static volatile BOOL g_stopping = NO;
+static _Atomic bool g_stopping = false;
 
+static os_unfair_lock g_rot_lock = OS_UNFAIR_LOCK_INIT;
 static VTPixelRotationSessionRef g_rot_sess = NULL;
 static CVPixelBufferPoolRef g_rot_pool = NULL;
 static size_t g_rot_w = 0, g_rot_h = 0;
@@ -34,8 +37,12 @@ static CMSampleBufferRef rotate_sb_180(CMSampleBufferRef sb) {
     size_t w = CVPixelBufferGetWidth(src);
     size_t h = CVPixelBufferGetHeight(src);
     OSType fmt = CVPixelBufferGetPixelFormatType(src);
+    os_unfair_lock_lock(&g_rot_lock);
     if (!g_rot_sess) {
-        if (VTPixelRotationSessionCreate(kCFAllocatorDefault, &g_rot_sess) != noErr) return NULL;
+        if (VTPixelRotationSessionCreate(kCFAllocatorDefault, &g_rot_sess) != noErr) {
+            os_unfair_lock_unlock(&g_rot_lock);
+            return NULL;
+        }
         VTSessionSetProperty(g_rot_sess, kVTPixelRotationPropertyKey_Rotation, kVTRotation_180);
     }
     if (!g_rot_pool || w != g_rot_w || h != g_rot_h || fmt != g_rot_fmt) {
@@ -47,15 +54,18 @@ static CMSampleBufferRef rotate_sb_180(CMSampleBufferRef sb) {
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
         };
         if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs, &g_rot_pool) != kCVReturnSuccess) {
+            os_unfair_lock_unlock(&g_rot_lock);
             return NULL;
         }
         g_rot_w = w; g_rot_h = h; g_rot_fmt = fmt;
     }
     CVPixelBufferRef dst = NULL;
     if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, g_rot_pool, &dst) != kCVReturnSuccess || !dst) {
+        os_unfair_lock_unlock(&g_rot_lock);
         return NULL;
     }
     OSStatus st = VTPixelRotationSessionRotateImage(g_rot_sess, src, dst);
+    os_unfair_lock_unlock(&g_rot_lock);
     if (st != noErr) {
         CVPixelBufferRelease(dst);
         return NULL;
@@ -269,11 +279,11 @@ static SessStreamErrIMP orig_sess_stop = NULL;
 static BOOL hook_sess_stop(id self, SEL _cmd, id stream, NSError **err);
 
 static void wait_for_stop_idle(void) {
-    if (!g_stopping) return;
+    if (!atomic_load(&g_stopping)) return;
     fprintf(stderr, "[cameracaptured_h10] waiting for previous H10ISP session to finish stopping...\n");
     fflush(stderr);
     long r = dispatch_semaphore_wait(g_stop_sem, dispatch_time(DISPATCH_TIME_NOW, 7LL * NSEC_PER_SEC));
-    g_stopping = NO;
+    atomic_store(&g_stopping, false);
     fprintf(stderr, "[cameracaptured_h10] previous session stop wait done (timeout=%ld)\n", r);
     fflush(stderr);
 }
@@ -286,7 +296,7 @@ static BOOL hook_sess_start(id self, SEL _cmd, id stream, NSError **err) {
             prevStream = g_streaming_sink_stream;
         }
     }
-    if (prevStream && !g_stopping) {
+    if (prevStream && !atomic_load(&g_stopping)) {
         NSError *stopErr = nil;
         hook_sess_stop(self, @selector(stopSessionForStream:outError:), prevStream, &stopErr);
     }
@@ -297,19 +307,29 @@ static BOOL hook_sess_start(id self, SEL _cmd, id stream, NSError **err) {
     fprintf(stderr, "[cameracaptured_h10] startSession stream=%p target=%p\n",
             (__bridge void *)stream, (__bridge void *)target);
     fflush(stderr);
-    return orig_sess_start(target, _cmd, stream, err);
+    BOOL ok = orig_sess_start(target, _cmd, stream, err);
+    if (!ok) {
+        @synchronized(g_obj_to_ctrl) {
+            if (g_streaming_sink_stream == stream) g_streaming_sink_stream = nil;
+        }
+    }
+    return ok;
 }
 static BOOL hook_sess_stop(id self, SEL _cmd, id stream, NSError **err) {
     id target = lookup_ctrl(stream) ?: self;
     while (dispatch_semaphore_wait(g_stop_sem, DISPATCH_TIME_NOW) == 0) {}
-    g_stopping = YES;
+    atomic_store(&g_stopping, true);
     @synchronized(g_obj_to_ctrl) {
         if (g_streaming_sink_stream == stream) g_streaming_sink_stream = nil;
     }
     fprintf(stderr, "[cameracaptured_h10] stopSession stream=%p target=%p\n",
             (__bridge void *)stream, (__bridge void *)target);
     fflush(stderr);
-    return orig_sess_stop(target, _cmd, stream, err);
+    BOOL ok = orig_sess_stop(target, _cmd, stream, err);
+    if (!ok) {
+        atomic_store(&g_stopping, false);
+    }
+    return ok;
 }
 
 typedef struct opaqueCMNotificationCenter *CMNotificationCenterRef;
@@ -318,8 +338,7 @@ extern OSStatus CMNotificationCenterAddListener(CMNotificationCenterRef, const v
 
 static void on_did_stop_running(CMNotificationCenterRef center, const void *listener, CFStringRef name, const void *object, CFTypeRef userInfo) {
     (void)center; (void)listener; (void)name; (void)object; (void)userInfo;
-    if (g_stopping) {
-        g_stopping = NO;
+    if (atomic_exchange(&g_stopping, false)) {
         fprintf(stderr, "[cameracaptured_h10] DidStopRunning received -> signalling stop_sem\n");
         fflush(stderr);
         dispatch_semaphore_signal(g_stop_sem);
@@ -330,8 +349,7 @@ typedef void (*PostNotifIMP)(id, SEL, id, id);
 static PostNotifIMP orig_bw_post_notif = NULL;
 static void hook_bw_post_notif(id self, SEL _cmd, id notif, id payload) {
     orig_bw_post_notif(self, _cmd, notif, payload);
-    if (notif && [[notif description] isEqualToString:@"DidStopRunning"] && g_stopping) {
-        g_stopping = NO;
+    if (notif && [[notif description] isEqualToString:@"DidStopRunning"] && atomic_exchange(&g_stopping, false)) {
         fprintf(stderr, "[cameracaptured_h10] BWFigCaptureSession DidStopRunning -> signalling stop_sem\n");
         fflush(stderr);
         dispatch_semaphore_signal(g_stop_sem);

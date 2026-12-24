@@ -1,0 +1,112 @@
+{
+  "features" : [
+    "specular-location"
+  ],
+  "fill" : "system-light",
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "fill" : {
+            "solid" : "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+          },
+          "glass" : false,
+          "image-name" : "dock-icons.svg",
+          "name" : "Dock Icons",
+          "opacity" : 0.72
+        }
+      ],
+      "name" : "Dock Icons"
+    },
+    {
+      "blur-material" : 0.35,
+      "layers" : [
+        {
+          "fill" : {
+            "solid" : "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+          },
+          "glass" : true,
+          "image-name" : "dock-bg.svg",
+          "name" : "Dock Material"
+        }
+      ],
+      "name" : "Dock Material",
+      "opacity" : 0.34,
+      "refractivity" : {
+        "depth" : 0,
+        "enabled" : false,
+        "strength" : 0.5
+      },
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.16
+      },
+      "specular" : "inside",
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.55
+      }
+    },
+    {
+      "layers" : [
+        {
+          "fill" : {
+            "solid" : "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+          },
+          "glass" : false,
+          "image-name" : "menubar.svg",
+          "name" : "Menu Bar",
+          "opacity" : 0.48
+        }
+      ],
+      "name" : "Menu Bar"
+    },
+    {
+      "layers" : [
+        {
+          "fill" : {
+            "linear-gradient" : [
+              "extended-srgb:0.22399,0.54828,0.79693,1.00000",
+              "extended-srgb:0.34813,0.67839,0.93148,1.00000"
+            ]
+          },
+          "glass" : false,
+          "image-name" : "ipad-screen.svg",
+          "name" : "Screen"
+        }
+      ],
+      "name" : "Screen"
+    },
+    {
+      "blur-material" : 0.2,
+      "layers" : [
+        {
+          "fill" : {
+            "solid" : "extended-srgb:0.11000,0.13000,0.16500,1.00000"
+          },
+          "glass" : true,
+          "image-name" : "ipad-body.svg",
+          "name" : "iPad"
+        }
+      ],
+      "name" : "iPad",
+      "refractivity" : {
+        "depth" : 0,
+        "enabled" : false,
+        "strength" : 0.5
+      },
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.55
+      },
+      "specular" : "inside",
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.14
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}

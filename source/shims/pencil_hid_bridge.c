@@ -9,10 +9,12 @@
  * Preview, Freeform, Notes, Safari, and all AppKit/CoreGraphics apps.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOReturn.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <IOKit/hid/IOHIDManager.h>
 #include <IOKit/hidsystem/IOHIDUserDevice.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -31,6 +33,9 @@ typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
 typedef void (*IOHIDEventSystemClientEventCallback)(
     void *target, void *refcon, IOHIDServiceClientRef service, IOHIDEventRef event);
+typedef void (*IOHIDEventSystemClientDeviceMatchingCallback)(
+    void *target, void *refcon, IOHIDServiceClientRef service);
+typedef void (*IOHIDEventSystemClientResetCallback)(void *target, void *refcon);
 
 extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreateWithType(
     CFAllocatorRef allocator, int clientType, CFDictionaryRef attributes);
@@ -38,6 +43,12 @@ extern void IOHIDEventSystemClientSetMatching(
     IOHIDEventSystemClientRef client, CFDictionaryRef match);
 extern void IOHIDEventSystemClientRegisterEventCallback(
     IOHIDEventSystemClientRef client, IOHIDEventSystemClientEventCallback cb,
+    void *target, void *refcon);
+extern void IOHIDEventSystemClientRegisterDeviceMatchingCallback(
+    IOHIDEventSystemClientRef client, IOHIDEventSystemClientDeviceMatchingCallback cb,
+    void *target, void *refcon) __attribute__((weak_import));
+extern void IOHIDEventSystemClientRegisterResetCallback(
+    IOHIDEventSystemClientRef client, IOHIDEventSystemClientResetCallback cb,
     void *target, void *refcon);
 extern void IOHIDEventSystemClientScheduleWithRunLoop(
     IOHIDEventSystemClientRef client, CFRunLoopRef runloop, CFStringRef mode);
@@ -61,6 +72,7 @@ extern void IOHIDEventSystemClientSetMatchingMultiple(IOHIDEventSystemClientRef 
 #define kIOHIDEventTypeDigitizer           11u
 #define kMinMoveIntervalNs                 8000000ULL   /* 125 Hz mid-stroke coalesce (matches 120 Hz panel / 8 ms dext) */
 #define kBleForceFreshNs                   150000000ULL /* Treat BLE force sample as fresh for 150 ms */
+#define kPalmRestoreDelayNs                350000000ULL /* Re-enable finger touch 350 ms after pen lift */
 #define DIG_FIELD(n)                       ((kIOHIDEventTypeDigitizer << 16) | (uint32_t)(n))
 
 #define kDigX                 DIG_FIELD(0)
@@ -86,9 +98,9 @@ extern void IOHIDEventSystemClientSetMatchingMultiple(IOHIDEventSystemClientRef 
  *                        Invert(0x3C), InRange(0x32); bits 5..7 = padding
  *   bytes 2..3: X (u16 LE, 0..32767)
  *   bytes 4..5: Y (u16 LE, 0..32767)
- *   bytes 6..7: Tip Pressure (u16 LE, 0..4095)
- *   byte 8:     X Tilt (i8, -90..90 deg)
- *   byte 9:     Y Tilt (i8, -90..90 deg)
+ *   bytes 6..7: Tip Pressure (u16 LE, 0..16384)
+ *   byte 8:     X Tilt (i8, -60..60 deg)
+ *   byte 9:     Y Tilt (i8, -60..60 deg)
  */
 static const uint8_t kPenReportDescriptor[] = {
     0x05, 0x0D,        /* Usage Page (Digitizers) */
@@ -160,6 +172,7 @@ typedef struct __attribute__((packed)) {
 } pen_report_t;
 
 static IOHIDUserDeviceRef g_dev = NULL;
+static io_connect_t g_pm_root = 0;
 static os_log_t g_log = NULL;
 static int g_rotate_deg = 270; /* default landscapeRight (270 deg) */
 static bool g_verbose = false;
@@ -172,7 +185,62 @@ static bool g_low_threshold_ok = false;
 static uint64_t g_event_count = 0;
 static uint64_t g_max_ts = 0;
 static uint64_t g_last_send_ns = 0;
+static uint64_t g_tip_watchdog_gen = 0;
 static mach_timebase_info_data_t g_tb = {1, 1};
+
+/* Palm rejection: suppress finger touch (0x0D:0x04) via InputDetectionMode=255 while Pencil is active. */
+static IOHIDEventSystemClientRef g_touch_admin = NULL;
+static bool g_palm_suppressed = false;
+static uint64_t g_palm_gen = 0;
+
+static void init_finger_touch_admin(void) {
+    g_touch_admin = IOHIDEventSystemClientCreateWithType(
+        kCFAllocatorDefault, kIOHIDEventSystemClientTypeAdmin, NULL);
+    if (!g_touch_admin) return;
+    CFMutableDictionaryRef match = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    int32_t up = 0x0D, u = 0x04;
+    CFNumberRef n_up = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &up);
+    CFNumberRef n_u  = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &u);
+    CFDictionarySetValue(match, CFSTR("PrimaryUsagePage"), n_up);
+    CFDictionarySetValue(match, CFSTR("PrimaryUsage"), n_u);
+    CFRelease(n_up);
+    CFRelease(n_u);
+    IOHIDEventSystemClientSetMatching(g_touch_admin, match);
+    CFRelease(match);
+}
+
+static void set_finger_touch_suppressed(bool suppress) {
+    /* On iPad Pro, AppleMultitouchSPI drives BOTH finger touch and Apple Pencil
+     * stylus through the same panel controller: setting InputDetectionMode=255 silences
+     * stylus drag/lift frames as well as finger touch (killing drag and permanently
+     * wedging touch if the lift frame drops). Never suppress InputDetectionMode; only
+     * ensure mode=0 on startup/wake so the panel stays active. */
+    if (suppress) return;
+    if (!g_touch_admin) return;
+    CFArrayRef svcs = IOHIDEventSystemClientCopyServices(g_touch_admin);
+    if (!svcs) return;
+    int32_t mode = 0;
+    CFNumberRef n_mode = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &mode);
+    CFIndex n = CFArrayGetCount(svcs);
+    for (CFIndex i = 0; i < n; i++) {
+        IOHIDServiceClientRef svc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(svcs, i);
+        IOHIDServiceClientSetProperty(svc, CFSTR("InputDetectionMode"), n_mode);
+    }
+    CFRelease(n_mode);
+    CFRelease(svcs);
+    g_palm_suppressed = false;
+}
+
+static void schedule_finger_touch_restore(void) {
+    uint64_t gen = ++g_palm_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kPalmRestoreDelayNs),
+                   dispatch_get_main_queue(), ^{
+                       if (g_palm_gen == gen && !g_tip_down) {
+                           set_finger_touch_suppressed(false);
+                       }
+                   });
+}
 
 /* Latest real-time BLE force sample from AppleEmbeddedBluetoothForce (0xFF00:0x11) */
 static double g_ble_force_grams = -1.0;
@@ -258,6 +326,8 @@ static void send_pen_report(bool in_range, bool tip, bool barrel,
     IOHIDUserDeviceHandleReportWithTimeStamp(g_dev, ts, (const uint8_t *)&rpt, sizeof(rpt));
 }
 
+static bool configure_virtual_pen_threshold(int max_attempts);
+
 static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     double raw_x = IOHIDEventGetFloatValue(ev, kDigX);
     double raw_y = IOHIDEventGetFloatValue(ev, kDigY);
@@ -272,8 +342,9 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     double azi = IOHIDEventGetFloatValue(ev, kDigAzimuth);
     uint64_t ts = IOHIDEventGetTimeStamp(ev);
     if (ts == 0) ts = fallback_ts;
-    /* Drop retroactive ForceCombinator update/flush events from the past. */
-    if (ts != 0 && ts <= g_max_ts) {
+    /* Drop retroactive ForceCombinator update/flush events strictly from the past;
+     * allow equal timestamps so a fast tap's untouch sharing a frame ts still releases cleanly. */
+    if (ts != 0 && ts < g_max_ts) {
         return;
     }
     if (ts > g_max_ts) {
@@ -287,7 +358,7 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     uint64_t now_ns = ticks_to_ns(now_ticks);
 
     /*
-     * A12Z iPad Pro has no Pencil hover: after tip lifts, the stylus digitizer
+     * Non-hover iPads have no Pencil hover: after tip lifts, the stylus digitizer
      * keeps sending rng=1, tch=0 frames for 200 ms. Release tip and exit range
      * cleanly on untouch so Freeform/PencilKit commits each stroke immediately
      * without selecting it with a trailing hover/proximity event.
@@ -300,9 +371,14 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
             g_in_range = false;
             g_barrel_down = false;
             g_last_send_ns = now_ns;
+            schedule_finger_touch_restore();
         }
         return;
     }
+
+    /* Suppress resting palm/finger touches immediately when Pencil touches down. */
+    g_palm_gen++;
+    set_finger_touch_suppressed(true);
 
     /* Coalesce mid-stroke moves to 125 Hz (8 ms); never drop stroke starts or barrel changes. */
     if (g_tip_down && barrel == g_barrel_down &&
@@ -339,11 +415,12 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     }
 
     /*
-     * Map pressure (0..1 normalized or 0..500g) -> 0..16384.
-     * AppleUserHIDEventDriver enforces a 75% (12288/16384) DigitizerTipThreshold
-     * before synthesizing LeftMouseDown from a HID Pen report, so map active
-     * tip-down strokes onto [12500..16384] to guarantee immediate clicks/drags
-     * while preserving pressure variation across the stroke.
+     * AppleUserHIDEventDriver enforces a 75% (12288/16384) TipPressure threshold
+     * before synthesizing LeftMouseDown from a HID Pen report (even when
+     * DigitizerTipThreshold is written to HIDEventServiceProperties via
+     * IOHIDServiceClientSetProperty). Always map active tip-down strokes onto
+     * [12500..16384] so every light tap and drag registers LeftMouseDown
+     * immediately while still preserving pressure variation across the stroke.
      */
     double norm = 0.25;
     if (pressure > 1.0) {
@@ -351,7 +428,8 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     } else if (pressure > 0.001) {
         norm = clamp01(pressure);
     }
-    uint16_t up = (uint16_t)llround(12500.0 + norm * (16384.0 - 12500.0));
+    double floor_p = 12500.0;
+    uint16_t up = (uint16_t)llround(floor_p + norm * (16384.0 - floor_p));
 
     int8_t itx = clamp_deg(rtx);
     int8_t ity = clamp_deg(rty);
@@ -382,28 +460,63 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     g_tip_down = true;
     g_barrel_down = barrel;
     g_last_send_ns = now_ns;
+
+    /* Idle-lift watchdog: if a pen-lift frame is ever dropped (e.g. under heavy CPU
+     * load or Bluetooth/SPI glitch), never leave TipSwitch stuck down or finger touch
+     * (InputDetectionMode=255) permanently suppressed. */
+    uint64_t wgen = ++g_tip_watchdog_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+                       if (g_tip_watchdog_gen == wgen && (g_tip_down || g_in_range)) {
+                           uint64_t t = mach_absolute_time();
+                           send_pen_report(true, false, false, g_last_x, g_last_y, 0, 0, 0, t);
+                           send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, t + 100);
+                           g_tip_down = false;
+                           g_in_range = false;
+                           g_barrel_down = false;
+                           schedule_finger_touch_restore();
+                       }
+                   });
 }
 
 static uint64_t g_raw_cb_count = 0;
+static IOHIDServiceClientRef g_cached_svc[8];
+static bool g_cached_svc_is_vpen[8];
+static size_t g_cached_svc_count = 0;
+
+static bool is_virtual_pen_service(IOHIDServiceClientRef service) {
+    if (!service) return false;
+    for (size_t i = 0; i < g_cached_svc_count; i++) {
+        if (g_cached_svc[i] == service) {
+            return g_cached_svc_is_vpen[i];
+        }
+    }
+    bool is_vpen = false;
+    CFTypeRef pid_ref = IOHIDServiceClientCopyProperty(service, CFSTR(kIOHIDProductIDKey));
+    if (pid_ref) {
+        int32_t pid = 0;
+        if (CFGetTypeID(pid_ref) == CFNumberGetTypeID() &&
+            CFNumberGetValue((CFNumberRef)pid_ref, kCFNumberSInt32Type, &pid) &&
+            pid == kVirtualPenProductID) {
+            is_vpen = true;
+        }
+        CFRelease(pid_ref);
+    }
+    if (g_cached_svc_count < 8) {
+        g_cached_svc[g_cached_svc_count] = service;
+        g_cached_svc_is_vpen[g_cached_svc_count] = is_vpen;
+        g_cached_svc_count++;
+    }
+    return is_vpen;
+}
 
 static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef service, IOHIDEventRef event) {
     (void)target;
     (void)refcon;
     if (!event) return;
-    /* Guard against any self-feedback from our own virtual HID pen. */
-    if (service) {
-        CFTypeRef pid_ref = IOHIDServiceClientCopyProperty(service, CFSTR(kIOHIDProductIDKey));
-        if (pid_ref) {
-            int32_t pid = 0;
-            if (CFGetTypeID(pid_ref) == CFNumberGetTypeID() &&
-                CFNumberGetValue((CFNumberRef)pid_ref, kCFNumberSInt32Type, &pid) &&
-                pid == kVirtualPenProductID) {
-                CFRelease(pid_ref);
-                return;
-            }
-            CFRelease(pid_ref);
-        }
-    }
+    /* Guard against any self-feedback from our own virtual HID pen (cached to avoid
+     * synchronous IPC on every 120-240 Hz stylus frame). */
+    if (is_virtual_pen_service(service)) return;
     uint32_t ev_type = IOHIDEventGetType(event);
     if (ev_type == kIOHIDEventTypeVendorDefined) {
         uint8_t *vdata = NULL;
@@ -487,12 +600,13 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
     }
 }
 
-static bool configure_virtual_pen_threshold(void) {
+static bool configure_virtual_pen_threshold(int max_attempts) {
     /*
      * AppleUserHIDEventDriver defaults DigitizerTipThreshold to 75 (% of
      * TipPressure LogicalMax). Lowering it to 1 allows light Pencil touches
      * to register clicks immediately while preserving full pressure range.
      */
+    if (max_attempts < 1) max_attempts = 1;
     IOHIDEventSystemClientRef admin = IOHIDEventSystemClientCreateWithType(
         kCFAllocatorDefault, kIOHIDEventSystemClientTypeAdmin, NULL);
     if (!admin) return false;
@@ -509,7 +623,7 @@ static bool configure_virtual_pen_threshold(void) {
     bool ok = false;
     int32_t thresh = 1;
     CFNumberRef n_thresh = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &thresh);
-    for (int attempt = 0; attempt < 20 && !ok; attempt++) {
+    for (int attempt = 0; attempt < max_attempts && !ok; attempt++) {
         CFArrayRef svcs = IOHIDEventSystemClientCopyServices(admin);
         if (svcs && CFArrayGetCount(svcs) > 0) {
             IOHIDServiceClientRef svc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(svcs, 0);
@@ -518,7 +632,7 @@ static bool configure_virtual_pen_threshold(void) {
             }
         }
         if (svcs) CFRelease(svcs);
-        if (!ok) usleep(100000);
+        if (!ok && attempt + 1 < max_attempts) usleep(100000);
     }
     CFRelease(n_thresh);
     CFRelease(admin);
@@ -557,20 +671,20 @@ static void on_ble_force_report(void *ctx, IOReturn res, void *sender,
 }
 
 static IOHIDManagerRef start_ble_force_monitor(void) {
+    /* Match AppleEmbeddedBluetoothForce across all Apple Pencil generations:
+     * Pencil 1 (0x0222), Pencil 2 (0x014C), Pencil USB-C (0x01E2), Pencil Pro (0x0452). */
     IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!mgr) return NULL;
     CFMutableDictionaryRef m = CFDictionaryCreateMutable(
         kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    int32_t vid = 0x004C, pid = 0x014C, up = 0xFF00, u = 0x11;
+    int32_t vid = 0x004C, up = 0xFF00, u = 0x11;
     CFNumberRef n_vid = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &vid);
-    CFNumberRef n_pid = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pid);
     CFNumberRef n_up  = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &up);
     CFNumberRef n_u   = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &u);
     CFDictionarySetValue(m, CFSTR(kIOHIDVendorIDKey), n_vid);
-    CFDictionarySetValue(m, CFSTR(kIOHIDProductIDKey), n_pid);
     CFDictionarySetValue(m, CFSTR(kIOHIDPrimaryUsagePageKey), n_up);
     CFDictionarySetValue(m, CFSTR(kIOHIDPrimaryUsageKey), n_u);
-    CFRelease(n_vid); CFRelease(n_pid); CFRelease(n_up); CFRelease(n_u);
+    CFRelease(n_vid); CFRelease(n_up); CFRelease(n_u);
     IOHIDManagerSetDeviceMatching(mgr, m);
     CFRelease(m);
     IOHIDManagerRegisterInputReportCallback(mgr, on_ble_force_report, NULL);
@@ -612,12 +726,86 @@ static IOHIDUserDeviceRef create_virtual_pen(void) {
     return dev;
 }
 
-static void on_sig(int sig) {
-    (void)sig;
+static void handle_graceful_shutdown(void) {
     if (g_in_range) {
         send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, 0);
+        g_in_range = false;
+        g_tip_down = false;
     }
+    set_finger_touch_suppressed(false);
     CFRunLoopStop(CFRunLoopGetMain());
+}
+
+static dispatch_source_t install_signal_source(int sig) {
+    signal(sig, SIG_IGN);
+    dispatch_source_t src = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)sig, 0, dispatch_get_main_queue());
+    if (src) {
+        dispatch_source_set_event_handler(src, ^{
+            handle_graceful_shutdown();
+        });
+        dispatch_resume(src);
+    }
+    return src;
+}
+
+static void on_hid_reset(void *target, void *refcon) {
+    (void)target;
+    (void)refcon;
+    /* WindowServer / IOHIDEventSystem restarted: exit cleanly so launchd (KeepAlive=true)
+     * respawns pencil_hid_bridge against the fresh HID session and re-enables finger touch
+     * (InputDetectionMode=0) and DigitizerTipThreshold=1 automatically. */
+    fprintf(stderr, "[pencil_bridge] IOHIDEventSystem reset detected; exiting for clean launchd respawn\n");
+    fflush(stderr);
+    CFRunLoopStop(CFRunLoopGetMain());
+}
+
+static void on_stylus_device_match(void *target, void *refcon, IOHIDServiceClientRef service) {
+    (void)target;
+    (void)refcon;
+    (void)service;
+    g_cached_svc_count = 0;
+    if (!g_low_threshold_ok) {
+        g_low_threshold_ok = configure_virtual_pen_threshold(1);
+    }
+}
+
+static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type, void *msg_arg) {
+    (void)refcon;
+    (void)service;
+    switch (msg_type) {
+    case kIOMessageCanSystemSleep:
+        IOAllowPowerChange(g_pm_root, (long)msg_arg);
+        break;
+    case kIOMessageSystemWillSleep:
+        if (g_tip_down || g_in_range) {
+            send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, 0);
+        }
+        g_tip_down = false;
+        g_in_range = false;
+        g_barrel_down = false;
+        g_ble_force_grams = -1.0;
+        g_ble_force_ns = 0;
+        set_finger_touch_suppressed(false);
+        IOAllowPowerChange(g_pm_root, (long)msg_arg);
+        break;
+    case kIOMessageSystemHasPoweredOn:
+        g_tip_down = false;
+        g_in_range = false;
+        g_barrel_down = false;
+        g_ble_force_grams = -1.0;
+        g_ble_force_ns = 0;
+        g_cached_svc_count = 0;
+        g_palm_suppressed = true;
+        set_finger_touch_suppressed(false);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            g_low_threshold_ok = configure_virtual_pen_threshold(1);
+        });
+        break;
+    default:
+        break;
+    }
 }
 
 int main(int argc, char **argv) {
@@ -629,28 +817,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
+    dispatch_source_t sigint_src = install_signal_source(SIGINT);
+    dispatch_source_t sigterm_src = install_signal_source(SIGTERM);
     mach_timebase_info(&g_tb);
     if (g_tb.denom == 0) { g_tb.numer = 1; g_tb.denom = 1; }
     g_log = os_log_create("com.macosonipad.pencil-bridge", "hid");
-
-    g_dev = create_virtual_pen();
-    if (!g_dev) {
-        fprintf(stderr, "[pencil_bridge] ERROR: IOHIDUserDeviceCreateWithProperties failed (check entitlements)\n");
-        return 1;
-    }
-    IOHIDUserDeviceSetDispatchQueue(g_dev, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
-    IOHIDUserDeviceActivate(g_dev);
-
-    g_low_threshold_ok = configure_virtual_pen_threshold();
-
-    IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreateWithType(
-        kCFAllocatorDefault, kIOHIDEventSystemClientTypeMonitor, NULL);
-    if (!client) {
-        fprintf(stderr, "[pencil_bridge] ERROR: IOHIDEventSystemClientCreateWithType failed\n");
-        return 1;
-    }
 
     /*
      * Match stylus digitizer (0x0D:0x20) AND AppleEmbeddedBluetoothForce
@@ -670,30 +841,92 @@ int main(int argc, char **argv) {
         CFArrayAppendValue(matches, m);
         CFRelease(m);
     }
-    IOHIDEventSystemClientSetMatchingMultiple(client, matches);
-    CFRelease(matches);
 
-    CFArrayRef svcs = IOHIDEventSystemClientCopyServices(client);
-    CFIndex n_svcs = svcs ? CFArrayGetCount(svcs) : 0;
+    /* Wait until WindowServer / IOHIDEventSystem has checked in and enumerated
+     * at least 1 stylus or BLE force service (up to 90 s on cold boot). Without
+     * this wait, connecting before WindowServer starts leaves Monitor/Admin
+     * attached to a dead Mach port and skips DigitizerTipThreshold=1. */
+    IOHIDEventSystemClientRef client = NULL;
+    CFIndex n_svcs = 0;
+    for (int attempt = 0; attempt < 90; attempt++) {
+        IOHIDEventSystemClientRef c = IOHIDEventSystemClientCreateWithType(
+            kCFAllocatorDefault, kIOHIDEventSystemClientTypeMonitor, NULL);
+        if (c) {
+            IOHIDEventSystemClientSetMatchingMultiple(c, matches);
+            CFArrayRef svcs = IOHIDEventSystemClientCopyServices(c);
+            n_svcs = svcs ? CFArrayGetCount(svcs) : 0;
+            if (svcs) CFRelease(svcs);
+            if (n_svcs > 0 || attempt == 89) {
+                client = c;
+                break;
+            }
+            CFRelease(c);
+        }
+        sleep(1);
+    }
+    CFRelease(matches);
+    if (!client) {
+        fprintf(stderr, "[pencil_bridge] Error: IOHIDEventSystemClientCreateWithType failed\n");
+        return 1;
+    }
+
+    g_dev = create_virtual_pen();
+    if (!g_dev) {
+        fprintf(stderr, "[pencil_bridge] Error: IOHIDUserDeviceCreateWithProperties failed (check entitlements)\n");
+        CFRelease(client);
+        return 1;
+    }
+    IOHIDUserDeviceSetDispatchQueue(g_dev, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    IOHIDUserDeviceActivate(g_dev);
+
+    g_low_threshold_ok = configure_virtual_pen_threshold(20);
+    init_finger_touch_admin();
+    /* Ensure finger touch is enabled at startup (recovers cleanly after any crash or WindowServer reset). */
+    g_palm_suppressed = true;
+    set_finger_touch_suppressed(false);
+
     fprintf(stderr, "[pencil_bridge] Virtual HID Pen active (rotate=%d deg, low_thresh=%d). Matched %ld stylus service(s).\n",
             g_rotate_deg, g_low_threshold_ok ? 1 : 0, (long)n_svcs);
     fflush(stderr);
     os_log(g_log, "Virtual HID Pen active (rotate=%d deg, low_thresh=%d), matched %ld stylus service(s)",
            g_rotate_deg, g_low_threshold_ok ? 1 : 0, (long)n_svcs);
-    if (svcs) CFRelease(svcs);
 
+    if (IOHIDEventSystemClientRegisterDeviceMatchingCallback) {
+        IOHIDEventSystemClientRegisterDeviceMatchingCallback(client, on_stylus_device_match, NULL, NULL);
+    }
+    IOHIDEventSystemClientRegisterResetCallback(client, on_hid_reset, NULL, NULL);
     IOHIDEventSystemClientRegisterEventCallback(client, on_hid_event, NULL, NULL);
     IOHIDEventSystemClientScheduleWithRunLoop(client, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+
+    IONotificationPortRef pm_port = NULL;
+    io_object_t pm_notifier = 0;
+    g_pm_root = IORegisterForSystemPower(NULL, &pm_port, on_power_msg, &pm_notifier);
+    if (g_pm_root && pm_port) {
+        CFRunLoopAddSource(CFRunLoopGetMain(),
+                           IONotificationPortGetRunLoopSource(pm_port),
+                           kCFRunLoopDefaultMode);
+    }
 
     IOHIDManagerRef force_mgr = start_ble_force_monitor();
 
     CFRunLoopRun();
+
+    if (g_pm_root) {
+        IODeregisterForSystemPower(&pm_notifier);
+        IOServiceClose(g_pm_root);
+        if (pm_port) IONotificationPortDestroy(pm_port);
+        g_pm_root = 0;
+    }
 
     if (force_mgr) {
         IOHIDManagerClose(force_mgr, kIOHIDOptionsTypeNone);
         CFRelease(force_mgr);
     }
 
+    if (sigint_src) dispatch_source_cancel(sigint_src);
+    if (sigterm_src) dispatch_source_cancel(sigterm_src);
+    set_finger_touch_suppressed(false);
+    if (g_touch_admin) CFRelease(g_touch_admin);
     IOHIDUserDeviceCancel(g_dev);
     CFRelease(g_dev);
     CFRelease(client);

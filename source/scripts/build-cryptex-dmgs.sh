@@ -17,14 +17,14 @@ OS_SRC="${1:?usage: build-cryptex-dmgs.sh <os_payload_dir> <out_dir>}"
 OUT_DIR="${2:?usage: build-cryptex-dmgs.sh <os_payload_dir> <out_dir>}"
 mkdir -p "$OUT_DIR"
 
-TMP_WORK="/tmp/macosonipad_cryptex_build_$$"
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/macosonipad_cryptex_build.XXXXXX")"
 MNT_OS="$TMP_WORK/os_mnt"
 DEV_OS=""
-mkdir -p "$TMP_WORK" "$MNT_OS"
+mkdir -p "$MNT_OS"
 
 cleanup() {
     if [ -n "$DEV_OS" ]; then
-        hdiutil detach "$DEV_OS" -force >/dev/null 2>&1 || true
+        diskutil eject "$DEV_OS" >/dev/null 2>&1 || hdiutil detach "$DEV_OS" -force >/dev/null 2>&1 || true
     fi
     rm -rf "$TMP_WORK"
 }
@@ -43,7 +43,7 @@ for ident in bm.get("BuildIdentities", []):
 sys.exit(1)
 PY
 )"
-[ -n "$APP_DMG_NAME" ] || { echo "ERROR: Cryptex1,AppOS not found in $MAC_IPSW" >&2; exit 1; }
+[ -n "$APP_DMG_NAME" ] || { echo "Error: Cryptex1,AppOS not found in $MAC_IPSW" >&2; exit 1; }
 
 unzip -o -j "$MAC_IPSW" "$APP_DMG_NAME" "Firmware/${APP_DMG_NAME}.root_hash" -d "$TMP_WORK" >/dev/null
 mv "$TMP_WORK/$(basename "$APP_DMG_NAME")" "$OUT_DIR/app.dmg"
@@ -56,10 +56,22 @@ rm -f "$OUT_DIR/os.dmg" "$OUT_DIR/os.dmg.root_hash"
 dd if=/dev/zero of="$OUT_DIR/os.dmg" bs=1m count="$DMG_MB" 2>/dev/null
 /System/Library/Filesystems/apfs.fs/Contents/Resources/newfs_apfs -D -v SystemCryptex "$OUT_DIR/os.dmg" >/dev/null
 
-DEV_OS="$(hdiutil attach -nomount "$OUT_DIR/os.dmg" | awk '{print $1; exit}')"
+DEV_OS="$(diskutil image attach --noMount "$OUT_DIR/os.dmg" 2>/dev/null | awk '/\/dev\/disk/{print $1; exit}' || true)"
+if [ -z "$DEV_OS" ]; then
+    DEV_OS="$(hdiutil attach -nomount "$OUT_DIR/os.dmg" | awk '{print $1; exit}')"
+fi
+[ -n "$DEV_OS" ] || { echo "Error: failed to attach $OUT_DIR/os.dmg" >&2; exit 1; }
 sleep 1
-VOL_OS="$(diskutil apfs list | awk '/APFS Volume Disk/{dev=$5} /SystemCryptex/{print dev; exit}')"
-[ -n "$VOL_OS" ] || { echo "ERROR: failed to locate synthesized SystemCryptex volume for $DEV_OS" >&2; exit 1; }
+# Locate the SystemCryptex volume strictly inside the APFS container backed by $DEV_OS
+# (never match an unrelated SystemCryptex volume elsewhere on the host Mac).
+DEV_BASE="${DEV_OS#/dev/}"
+VOL_OS="$(diskutil apfs list | awk -v base="$DEV_BASE" '
+    /^\|-- Container / { in_c = 0 }
+    /APFS Physical Store Disk:/ && index($0, base) { in_c = 1 }
+    in_c && /APFS Volume Disk/ { dev = $5 }
+    in_c && /Name:/ && /SystemCryptex/ { print dev; exit }
+')"
+[ -n "$VOL_OS" ] || { echo "Error: failed to locate synthesized SystemCryptex volume for $DEV_OS" >&2; exit 1; }
 
 diskutil mount -mountPoint "$MNT_OS" "/dev/$VOL_OS" >/dev/null
 if [ "$(id -u)" -eq 0 ]; then
@@ -73,7 +85,7 @@ sync
 diskutil unmount "/dev/$VOL_OS" >/dev/null
 
 /System/Library/Filesystems/apfs.fs/Contents/Resources/apfs_prepare_cryptex -p -M "$OUT_DIR/os.dmg.root_hash" "/dev/$VOL_OS"
-hdiutil detach "$DEV_OS" -force >/dev/null
+diskutil eject "$DEV_OS" >/dev/null 2>&1 || hdiutil detach "$DEV_OS" -force >/dev/null
 DEV_OS=""
 
 chmod 644 "$OUT_DIR/app.dmg" "$OUT_DIR/app.dmg.root_hash" "$OUT_DIR/os.dmg" "$OUT_DIR/os.dmg.root_hash"

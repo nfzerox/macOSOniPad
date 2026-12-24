@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -44,7 +45,7 @@ typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
 typedef void (*IOHIDEventSystemClientEventCallback)(
     void *target, void *refcon, IOHIDServiceClientRef service, IOHIDEventRef event);
-
+typedef void (*IOHIDEventSystemClientResetCallback)(void *target, void *refcon);
 /* Returns true to drop the event before anyone else sees it */
 typedef bool (*HIDEventFilterCallback)(void *target, void *refcon, void *sender, IOHIDEventRef event);
 
@@ -55,6 +56,9 @@ extern void IOHIDEventSystemClientSetMatching(
 extern void IOHIDEventSystemClientRegisterEventCallback(
     IOHIDEventSystemClientRef client, IOHIDEventSystemClientEventCallback cb,
     void *target, void *refcon);
+extern void IOHIDEventSystemClientRegisterResetCallback(
+    IOHIDEventSystemClientRef client, IOHIDEventSystemClientResetCallback cb,
+    void *target, void *refcon);
 extern void IOHIDEventSystemClientScheduleWithRunLoop(
     IOHIDEventSystemClientRef client, CFRunLoopRef runloop, CFStringRef mode);
 extern void IOHIDEventSystemClientUnscheduleWithRunLoop(
@@ -63,12 +67,17 @@ extern void IOHIDEventSystemClientRegisterEventFilterCallback(
     IOHIDEventSystemClientRef client, HIDEventFilterCallback cb, void *target, void *refcon);
 extern void IOHIDEventSystemClientUnregisterEventFilterCallback(
     IOHIDEventSystemClientRef client, HIDEventFilterCallback cb, void *target, void *refcon);
+extern Boolean IOHIDEventSystemClientSetProperty(
+    IOHIDEventSystemClientRef client, CFStringRef key, CFTypeRef value);
+extern CFTypeRef IOHIDEventSystemClientCopyProperty(
+    IOHIDEventSystemClientRef client, CFStringRef key);
 extern CFArrayRef IOHIDEventSystemClientCopyServices(IOHIDEventSystemClientRef client);
 extern Boolean IOHIDServiceClientSetProperty(IOHIDServiceClientRef service, CFStringRef key, CFTypeRef value);
 
 extern uint32_t IOHIDEventGetType(IOHIDEventRef event);
 extern CFIndex IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field);
 
+#define kIOHIDEventSystemClientTypeAdmin   0
 #define kIOHIDEventSystemClientTypeMonitor 1
 #define kIOHIDEventTypeKeyboard            3
 #define kIOHIDEventTypeDigitizer           11
@@ -80,8 +89,9 @@ extern CFIndex IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field);
 #define USAGE_PAGE_CONSUMER 0x0C
 #define USAGE_POWER         0x30
 #define USAGE_VOL_UP        0xE9
+#define USAGE_VOL_DOWN      0xEA
 
-#define CHORD_WINDOW_NS     (400ULL * 1000000ULL)
+#define CHORD_WINDOW_NS     (800ULL * 1000000ULL)
 #define COOLDOWN_NS         (1200ULL * 1000000ULL)
 #define SHORT_PRESS_MAX_NS  (1000ULL * 1000000ULL)
 #define SLEEP_COOLDOWN_NS   (2500ULL * 1000000ULL)
@@ -106,12 +116,15 @@ extern CFIndex IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field);
 
 static mach_timebase_info_data_t g_tb;
 static io_connect_t g_pm_root = 0;
+static IOPMAssertionID g_wake_aid = 0;
+static CFDictionaryRef g_consumer_match = NULL;
 static bool g_in_sleep = false;
 static uint64_t g_last_wake_ts = 0;
-static bool g_volup_down = false;
+static bool g_vol_up_down = false;
+static bool g_vol_down_down = false;
 static bool g_power_down = false;
 static bool g_power_chord_used = false;
-static uint64_t g_volup_ts = 0;
+static uint64_t g_vol_ts = 0;
 static uint64_t g_power_ts = 0;
 static uint64_t g_last_shot_ts = 0;
 static uint64_t g_last_sleep_ts = 0;
@@ -122,8 +135,10 @@ static CFRunLoopRef g_filter_loop;      /* the next two belong to its thread */
 static bool g_key_dropped[256];
 static IOHIDEventSystemClientRef g_input_filters[3];
 static int g_display_off_fd = -1;
+static pid_t g_display_off_pid = 0;
 static uint64_t g_last_display_off_ts = 0;
 
+static void configure_button_repeat_delays(CFDictionaryRef match);
 static void cover_check(int64_t delay);
 static void cover_event(bool closed);
 static bool cover_is_closed(void);
@@ -133,12 +148,11 @@ static void on_filter_thread(void (^block)(void));
 static void silence_input(bool on);
 
 static void wake_display(void) {
-    IOPMAssertionID aid = 0;
-    IOPMAssertionDeclareUserActivity(CFSTR("iPadWake"), kIOPMUserActiveLocal, &aid);
+    IOPMAssertionDeclareUserActivity(CFSTR("iPadWake"), kIOPMUserActiveLocal, &g_wake_aid);
 }
 
 static uint64_t now_ns(void) {
-    return mach_absolute_time() * g_tb.numer / g_tb.denom;
+    return (uint64_t)(((__uint128_t)mach_absolute_time() * g_tb.numer) / g_tb.denom);
 }
 
 static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type, void *msg_arg) {
@@ -150,6 +164,8 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
         break;
     case kIOMessageSystemWillSleep:
         g_in_sleep = true;
+        g_vol_up_down = false;
+        g_vol_down_down = false;
         g_power_down = false;
         g_power_chord_used = true;
         /* powerd blocks dark wake -> sleep for 5 s after this message. The iPadOS kernel answers
@@ -162,6 +178,8 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
     case kIOMessageSystemWillPowerOn:
         g_in_sleep = false;
         g_last_wake_ts = now_ns();
+        g_vol_up_down = false;
+        g_vol_down_down = false;
         g_power_down = false;
         g_power_chord_used = true;
         /* The cover may have closed during sleep, so drop the touches before they keep it awake */
@@ -180,6 +198,8 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
     case kIOMessageSystemHasPoweredOn: {
         g_in_sleep = false;
         g_last_wake_ts = now_ns();
+        g_vol_up_down = false;
+        g_vol_down_down = false;
         g_power_down = false;
         g_power_chord_used = true;
         /* macOS drops the event that woke it, so the cover may have moved unnoticed */
@@ -188,9 +208,15 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
         if (g_cover_closed) {
             display_off();
             cover_check(COVER_SETTLE_NS);
-        }
-        else
+        } else {
             wake_display();
+        }
+        if (g_consumer_match) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                if (g_consumer_match) configure_button_repeat_delays(g_consumer_match);
+            });
+        }
         break;
     }
     default:
@@ -208,52 +234,66 @@ static uid_t console_uid(void) {
 
 static void trigger_screenshot(void) {
     uid_t uid = console_uid();
+    struct passwd *pw = getpwuid(uid);
+    gid_t gid = (pw) ? pw->pw_gid : 20;
+    const char *home_dir = (pw && pw->pw_dir && pw->pw_dir[0]) ? pw->pw_dir : "/tmp";
+
     time_t t = time(NULL);
     struct tm tm_now;
     localtime_r(&t, &tm_now);
 
-    struct passwd *pw = getpwuid(uid);
-    if (!pw || !pw->pw_name || !pw->pw_dir) {
-        fprintf(stderr, "ipad_buttond: no account for uid %u, screenshot skipped\n", (unsigned)uid);
-        fflush(stderr);
-        return;
-    }
-    char user[256];
-    snprintf(user, sizeof(user), "%s", pw->pw_name);
-
-    char path[1024];
-    snprintf(path, sizeof(path),
+    char *path = malloc(512);
+    if (!path) return;
+    snprintf(path, 512,
              "%s/Desktop/Screenshot %04d-%02d-%02d at %02d.%02d.%02d.png",
-             pw->pw_dir, tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+             home_dir,
+             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
              tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
 
-    char uid_str[32];
-    snprintf(uid_str, sizeof(uid_str), "%u", (unsigned)uid);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char uid_str[32];
+        snprintf(uid_str, sizeof(uid_str), "%u", (unsigned)uid);
 
-    char *argv[] = {
-        "/bin/launchctl",
-        "asuser",
-        uid_str,
-        "/usr/bin/sudo",
-        "-u",
-        user,
-        "/usr/sbin/screencapture",
-        path,
-        NULL,
-    };
+        /* Run directly as root inside gui/<uid> Mach bootstrap (avoids sudo PAM/TTY failures)
+         * and chown the resulting PNG to the console user so Desktop owns it cleanly. */
+        char *argv[] = {
+            "/bin/launchctl",
+            "asuser",
+            uid_str,
+            "/usr/sbin/screencapture",
+            "-x",
+            path,
+            NULL,
+        };
 
-    pid_t pid = 0;
-    int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
-    fprintf(stderr, "ipad_buttond: screenshot -> %s (rc=%d pid=%d)\n", path, rc, pid);
-    fflush(stderr);
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
+        int status = 0;
+        if (rc == 0 && pid > 0) {
+            (void)waitpid(pid, &status, 0);
+            if (access(path, F_OK) == 0) {
+                (void)chown(path, uid, gid);
+                (void)chmod(path, 0644);
+            }
+        }
+        fprintf(stderr, "ipad_buttond: screenshot -> %s (rc=%d pid=%d status=0x%x)\n",
+                path, rc, pid, status);
+        fflush(stderr);
+        free(path);
+    });
 }
 
 static void trigger_sleep(void) {
-    char *argv[] = { "/usr/bin/pmset", "sleepnow", NULL };
-    pid_t pid = 0;
-    int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
-    fprintf(stderr, "ipad_buttond: pmset sleepnow (rc=%d pid=%d)\n", rc, pid);
-    fflush(stderr);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *argv[] = { "/usr/bin/pmset", "sleepnow", NULL };
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
+        int status = 0;
+        if (rc == 0 && pid > 0) (void)waitpid(pid, &status, 0);
+        fprintf(stderr, "ipad_buttond: pmset sleepnow (rc=%d pid=%d status=0x%x)\n",
+                rc, pid, status);
+        fflush(stderr);
+    });
 }
 
 /* `pmset displaysleepnow` needs over a second right after a wake, most of it for loading SkyLight.
@@ -280,8 +320,12 @@ static void prepare_display_off(void) {
     int rc = posix_spawn(&pid, "/usr/local/bin/ipad_buttond", &actions, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
     close(fds[0]);
-    if (rc == 0) g_display_off_fd = fds[1];
-    else close(fds[1]);
+    if (rc == 0 && pid > 0) {
+        g_display_off_fd = fds[1];
+        g_display_off_pid = pid;
+    } else {
+        close(fds[1]);
+    }
 }
 
 static void display_off(void) {
@@ -291,6 +335,14 @@ static void display_off(void) {
     bool sent = write(g_display_off_fd, "1", 1) == 1;
     close(g_display_off_fd);
     g_display_off_fd = -1;
+    pid_t old_pid = g_display_off_pid;
+    g_display_off_pid = 0;
+    if (old_pid > 0) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            int st = 0;
+            (void)waitpid(old_pid, &st, 0);
+        });
+    }
     fprintf(stderr, "ipad_buttond: display off%s\n", sent ? "" : " failed");
     fflush(stderr);
     prepare_display_off();
@@ -534,11 +586,15 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
     if (page != USAGE_PAGE_CONSUMER) return;
 
     uint64_t ts = now_ns();
-    if (usage == USAGE_VOL_UP) {
-        g_volup_down = (down != 0);
-        if (g_volup_down) g_volup_ts = ts;
+    if (usage == USAGE_VOL_UP || usage == USAGE_VOL_DOWN) {
+        bool now_down = (down != 0);
+        bool was_any = g_vol_up_down || g_vol_down_down;
+        if (usage == USAGE_VOL_UP) g_vol_up_down = now_down;
+        else g_vol_down_down = now_down;
+        if (now_down && !was_any) g_vol_ts = ts;
     } else if (usage == USAGE_POWER) {
         bool now_down = (down != 0);
+        bool any_vol_down = g_vol_up_down || g_vol_down_down;
         if (now_down && g_in_sleep) wake_display();
         if (now_down && !g_power_down) {
             g_power_ts = ts;
@@ -551,7 +607,7 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
             uint64_t held = (ts >= g_power_ts) ? (ts - g_power_ts) : 0;
             bool in_wake_grace = g_in_sleep ||
                 (g_last_wake_ts != 0 && ts >= g_last_wake_ts && (ts - g_last_wake_ts) < WAKE_GRACE_NS);
-            if (!in_wake_grace && !g_power_chord_used && !g_volup_down &&
+            if (!in_wake_grace && !g_power_chord_used && !any_vol_down &&
                 held <= SHORT_PRESS_MAX_NS &&
                 (g_last_sleep_ts == 0 || (ts - g_last_sleep_ts) >= SLEEP_COOLDOWN_NS)) {
                 g_last_sleep_ts = ts;
@@ -563,8 +619,8 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
         return;
     }
 
-    if (g_volup_down && g_power_down) {
-        uint64_t diff = (g_volup_ts > g_power_ts) ? (g_volup_ts - g_power_ts) : (g_power_ts - g_volup_ts);
+    if ((g_vol_up_down || g_vol_down_down) && g_power_down) {
+        uint64_t diff = (g_vol_ts > g_power_ts) ? (g_vol_ts - g_power_ts) : (g_power_ts - g_vol_ts);
         if (diff <= CHORD_WINDOW_NS && (ts - g_last_shot_ts) >= COOLDOWN_NS) {
             g_last_shot_ts = ts;
             g_power_chord_used = true;
@@ -573,10 +629,69 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
     }
 }
 
+static void on_hid_reset(void *target, void *refcon) {
+    (void)target;
+    (void)refcon;
+    /* WindowServer / IOHIDEventSystem restarted: exit cleanly so launchd (KeepAlive=true)
+     * respawns ipad_buttond onto the fresh HID session and re-applies repeat delays. */
+    fprintf(stderr, "ipad_buttond: IOHIDEventSystem reset detected; exiting for clean launchd respawn\n");
+    fflush(stderr);
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
+static void configure_button_repeat_delays(CFDictionaryRef match) {
+    /* Without IOHIDSystem, macOS IOHIDEventSystem leaves HIDInitialKeyRepeat/HIDKeyRepeat
+     * unset (0 ns), causing a single tap on AppleM68Buttons Volume Up/Down to repeat
+     * multiple notches immediately. Set Apple's default repeat delays both system-wide
+     * (when unset) and on every matched Consumer (0x0C:0x01) service. */
+    IOHIDEventSystemClientRef admin = IOHIDEventSystemClientCreateWithType(
+        kCFAllocatorDefault, kIOHIDEventSystemClientTypeAdmin, NULL);
+    if (!admin) return;
+    int64_t init_ns = 500000000LL;   /* 500 ms initial delay */
+    int64_t rep_ns  = 150000000LL;   /* 150 ms repeat interval */
+    CFNumberRef n_init = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &init_ns);
+    CFNumberRef n_rep  = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &rep_ns);
+
+    CFTypeRef cur_init = IOHIDEventSystemClientCopyProperty(admin, CFSTR("HIDInitialKeyRepeat"));
+    int64_t cur_init_val = 0;
+    if (cur_init && CFGetTypeID(cur_init) == CFNumberGetTypeID()) {
+        CFNumberGetValue(cur_init, kCFNumberSInt64Type, &cur_init_val);
+    }
+    if (cur_init) CFRelease(cur_init);
+    if (cur_init_val <= 0) {
+        IOHIDEventSystemClientSetProperty(admin, CFSTR("HIDInitialKeyRepeat"), n_init);
+    }
+
+    CFTypeRef cur_rep = IOHIDEventSystemClientCopyProperty(admin, CFSTR("HIDKeyRepeat"));
+    int64_t cur_rep_val = 0;
+    if (cur_rep && CFGetTypeID(cur_rep) == CFNumberGetTypeID()) {
+        CFNumberGetValue(cur_rep, kCFNumberSInt64Type, &cur_rep_val);
+    }
+    if (cur_rep) CFRelease(cur_rep);
+    if (cur_rep_val <= 0) {
+        IOHIDEventSystemClientSetProperty(admin, CFSTR("HIDKeyRepeat"), n_rep);
+    }
+
+    IOHIDEventSystemClientSetMatching(admin, match);
+    CFArrayRef svcs = IOHIDEventSystemClientCopyServices(admin);
+    if (svcs) {
+        CFIndex n = CFArrayGetCount(svcs);
+        for (CFIndex i = 0; i < n; i++) {
+            IOHIDServiceClientRef svc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(svcs, i);
+            IOHIDServiceClientSetProperty(svc, CFSTR("HIDInitialKeyRepeat"), n_init);
+            IOHIDServiceClientSetProperty(svc, CFSTR("HIDKeyRepeat"), n_rep);
+        }
+        CFRelease(svcs);
+    }
+    CFRelease(n_init);
+    CFRelease(n_rep);
+    CFRelease(admin);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--display-off") == 0) return display_off_helper();
     mach_timebase_info(&g_tb);
-    signal(SIGCHLD, SIG_IGN);
+    /* Do NOT ignore SIGCHLD because trigger_screenshot() uses waitpid(). */
     signal(SIGPIPE, SIG_IGN);
     pthread_t thread;
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
@@ -620,20 +735,69 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    configure_button_repeat_delays(match);
+    g_consumer_match = match;
+
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    dispatch_source_t sig_int = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+    dispatch_source_t sig_term = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    if (sig_int) {
+        dispatch_source_set_event_handler(sig_int, ^{ CFRunLoopStop(CFRunLoopGetMain()); });
+        dispatch_resume(sig_int);
+    }
+    if (sig_term) {
+        dispatch_source_set_event_handler(sig_term, ^{ CFRunLoopStop(CFRunLoopGetMain()); });
+        dispatch_resume(sig_term);
+    }
+
+    IOHIDEventSystemClientRegisterResetCallback(client, on_hid_reset, NULL, NULL);
     IOHIDEventSystemClientRegisterEventCallback(client, on_hid_event, NULL, NULL);
     IOHIDEventSystemClientScheduleWithRunLoop(client, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
 
     fprintf(stderr, "ipad_buttond: Monitor active, matched %ld consumer service(s)\n", (long)matched);
     fflush(stderr);
 
-    CFRelease(match);
     prepare_display_off();
-    if (!add_filter(USAGE_PAGE_CONSUMER, 0x01, on_button_filter))
+    IOHIDEventSystemClientRef btn_filter = add_filter(USAGE_PAGE_CONSUMER, 0x01, on_button_filter);
+    if (!btn_filter)
         fprintf(stderr, "ipad_buttond: no event filter, closing the cover will wake the display\n");
 
     /* Only noted, so that opening it works. The iPad may have been started with a closed cover. */
     g_cover_closed = cover_is_closed();
     if (!g_cover_closed) silence_input(false);
+
     CFRunLoopRun();
+
+    on_filter_thread(^{
+        block_input(false);
+        if (btn_filter) {
+            IOHIDEventSystemClientUnregisterEventFilterCallback(btn_filter, on_button_filter, NULL, NULL);
+            IOHIDEventSystemClientUnscheduleWithRunLoop(btn_filter, g_filter_loop, kCFRunLoopDefaultMode);
+            CFRelease(btn_filter);
+        }
+        CFRunLoopStop(g_filter_loop);
+    });
+    if (g_display_off_fd >= 0) {
+        close(g_display_off_fd);
+        g_display_off_fd = -1;
+    }
+    g_consumer_match = NULL;
+    if (sig_int) dispatch_source_cancel(sig_int);
+    if (sig_term) dispatch_source_cancel(sig_term);
+    if (g_wake_aid) {
+        IOPMAssertionRelease(g_wake_aid);
+        g_wake_aid = 0;
+    }
+    if (g_pm_root) {
+        IODeregisterForSystemPower(&pm_notifier);
+        IOServiceClose(g_pm_root);
+        if (pm_port) IONotificationPortDestroy(pm_port);
+        g_pm_root = 0;
+    }
+    CFRelease(client);
+    CFRelease(match);
     return 0;
 }

@@ -1,6 +1,6 @@
 """Binary Apple DeviceTree (ADT) parser, patcher, and lossless serializer.
 
-Modifies an iPadOS 27.3 DeviceTree (j417ap / j420ap) in-place for macOS 27.3 boot:
+Modifies an iPadOS DeviceTree (j417ap / j420ap) in-place for macOS boot:
   - /product/artwork-device-idiom = "mac"
   - /chosen/amfi-allows-trust-cache-load = 1
   - /chosen/amfi-only-platform-code = 0
@@ -142,7 +142,7 @@ def patch_devicetree_for_macos(
     enable_aop: bool = False,
     enable_macaudio: bool = False,
 ) -> list[str]:
-    """Apply macOS 27.3 DeviceTree mutations onto an iPadOS 27.3 ADT."""
+    """Apply macOS DeviceTree mutations onto an iPadOS ADT."""
     raw = Path(in_path).read_bytes()
     root = parse_adt(raw)
     # Sanity check: lossless roundtrip before mutation
@@ -157,9 +157,46 @@ def patch_devicetree_for_macos(
     product.set_prop("artwork-device-idiom", b"mac\x00")
     product.set_prop("partition-style", b"macOS\x00")
     product.set_prop("has-round-cornered-mac-display", struct.pack("<I", 1))
+    product.set_prop("upgradeable-memory", struct.pack("<I", 0))
+    # IOKit.framework IOPowerSources reads /product/builtin-battery (1 on MacBooks, omitted on iPadOS)
+    # and MobileGestalt / App Store reads /product/compatible-app-variant ("MacFamily20,1" on Apple Silicon Macs).
+    product.set_prop("builtin-battery", struct.pack("<I", 1))
+    product.set_prop("compatible-app-variant", b"MacFamily20,1\x00")
     changes.append(
-        '/product/artwork-device-idiom = "mac", partition-style = "macOS", has-round-cornered-mac-display = 1'
+        '/product/artwork-device-idiom = "mac", partition-style = "macOS", '
+        'has-round-cornered-mac-display = 1, upgradeable-memory = 0, '
+        'builtin-battery = 1, compatible-app-variant = "MacFamily20,1"'
     )
+
+    # Enable full encrypted compressed swap, disable aggressive iOS Jetsam reaper, and raise
+    # desktop vnode/fsevents/socket-buffer ceilings in /defaults (stock iPadOS DT sets
+    # kern.vm_compressor = 32 which otherwise overrides vm_compressor_mode=4 via TUNABLE_DT;
+    # desktop macOS workloads also saturate 65,536 vnodes and 1,024 fsevents rapidly).
+    defaults = root.resolve("/defaults")
+    if defaults is not None:
+        defaults.set_prop("kern.vm_compressor", struct.pack("<I", 4))
+        defaults.set_prop("kern.swap_all_apps", struct.pack("<I", 1))
+        defaults.set_prop("kern.memstat_reaper_enabled", struct.pack("<I", 0))
+        defaults.set_prop("kern.max_task_pmem", struct.pack("<I", 0))
+        defaults.set_prop("kern.maxvnodes", struct.pack("<I", 131072))
+        defaults.set_prop("kern.maxkfsevents", struct.pack("<I", 4096))
+        defaults.set_prop("kern.ipc.maxsockbuf", struct.pack("<I", 8388608))
+        # Match real Apple Silicon macOS (j293ap) 16-bit ASID pool (default iPadOS 0x800 = 2048
+        # clamps XNU max_tasks/pmap limits and increases TLB ASID churn under desktop process counts).
+        defaults.set_prop("pmap-max-asids", struct.pack("<I", 16384))
+        # Match real macOS /defaults: disable iOS USB/Accessory Transport Restricted Mode
+        # (IOAccessoryManager reads /defaults/trm-enabled and locks out USB-C / Smart Connector /
+        # Inductive port features without iOS SpringBoard TRM unlocks) and iOS HID Resource Manager,
+        # and enable macOS USB mass-storage recovery workaround (read by IOUSBMassStorageDriver).
+        defaults.set_prop("trm-enabled", struct.pack("<I", 0))
+        defaults.set_prop("hidrm-enabled", struct.pack("<I", 0))
+        defaults.set_prop("usb-storage-workaround", struct.pack("<I", 1))
+        changes.append(
+            "/defaults: kern.vm_compressor = 4, kern.swap_all_apps = 1, "
+            "kern.memstat_reaper_enabled = 0, kern.max_task_pmem = 0, "
+            "kern.maxvnodes = 131072, kern.maxkfsevents = 4096, kern.ipc.maxsockbuf = 8388608, "
+            "pmap-max-asids = 16384, trm-enabled = 0, hidrm-enabled = 0, usb-storage-workaround = 1"
+        )
 
     # Populate macOS SoC / CPU topology / DRAM identity so About This Mac,
     # machdep.cpu.brand_string, and System Information report real hardware values.
@@ -196,7 +233,7 @@ def patch_devicetree_for_macos(
         changes.append("/backlight/force-brightness-control = 1 (macOS brightness slider)")
 
     # PROLED XDR MacBook Pro (Mac17,11 k114cap / Mac17,12 k116sap) native touchscreen pairing:
-    # macOS 27.3 HSTouchHIDService.plugin searches up the IOService plane from AppleMultitouchDevice
+    # macOS HSTouchHIDService.plugin searches up the IOService plane from AppleMultitouchDevice
     # for `service-display` (<AAPL,phandle> of /arm-io/disp0), reads `IOMFBUUID` from disp0, and
     # exposes `displayUUID` so SkyLight's WSHIDDisplayEventListener activates BKHIDDirectTouchEventProcessor.
     disp0 = root.resolve("/arm-io/disp0")
@@ -230,8 +267,17 @@ def patch_devicetree_for_macos(
     chosen.set_prop("allow-whitelist-disable", struct.pack("<I", 1))
     changes.append("/chosen/amfi-allows-trust-cache-load = 1, amfi-only-platform-code = 0")
 
+    if boot_uuid and not restore_ramdisk:
+        # Expose System Volume UUID under /chosen/macos-boot-uuid (read by kernel patch
+        # `bsd.kern_bootuuid`) AND /chosen/apfs-preboot-uuid (read natively by XNU's
+        # _IOGetApfsPrebootUUID -> kern.apfsprebootuuid & kern.targetsystemvolgroupuuid)
+        # WITHOUT setting /chosen/boot-uuid, which would override rd=disk1s8 and hang
+        # bsd_init waiting for boot-uuid-media.
+        uuid_upper = boot_uuid.upper()
+        chosen.set_prop("macos-boot-uuid", uuid_upper.encode("ascii") + b"\x00")
+        chosen.set_prop("apfs-preboot-uuid", uuid_upper.encode("ascii") + b"\x00")
+        changes.append(f"/chosen/macos-boot-uuid = /chosen/apfs-preboot-uuid = {uuid_upper}")
     if boot_uuid and boot_manifest_hash:
-        # Note: Do NOT set /chosen/boot-uuid (overrides rd=disk1s8 and hangs bsd_init waiting for boot-uuid-media).
         bop = f"/{boot_uuid}/boot/{boot_manifest_hash.upper()}"
         chosen.set_prop("boot-objects-path", bop.encode("ascii") + b"\x00")
         changes.append(f"/chosen/boot-objects-path = {bop}")

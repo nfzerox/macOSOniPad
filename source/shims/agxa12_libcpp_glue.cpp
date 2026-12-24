@@ -1,8 +1,8 @@
 /*
  * agxa12_libcpp_glue.cpp - Provides the 8 libc++ ABI-tag B9fqe220106 /
  * __assign_external inline-deduplicated symbols imported as flat-namespace
- * weak binds by uncached iPadOS 27.3 (24C69) AGXMetalA12 and
- * AGXCompilerCoreG9G12 on macOS 27.3 (26C62).
+ * weak binds by uncached iPadOS AGXMetalA12 and
+ * AGXCompilerCoreG9G12 on macOS.
  */
 
 #include <cstddef>

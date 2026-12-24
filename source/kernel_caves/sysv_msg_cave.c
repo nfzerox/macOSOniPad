@@ -1,7 +1,7 @@
 /*
  * sysv_msg_cave.c — In-kernel System V Message Queues & legacy IPC multiplexers
  *
- * Implements macOS BSD syscalls missing from iPadOS 27.3 (24C69):
+ * Implements macOS BSD syscalls missing from iPadOS:
  *   #251 semsys(which, ...)   -> semctl / semget / semop
  *   #252 msgsys(which, ...)   -> msgctl / msgget / msgsnd / msgrcv
  *   #258 msgctl(msqid, cmd, buf)
@@ -63,6 +63,7 @@ extern int bsd_tsleep(void *chan, int pri, const char *wmsg, int timo);
 extern void bsd_wakeup(void *chan);
 extern void *k_kalloc_data(uint64_t size, uint32_t flags);
 extern void k_kfree_data(void *addr, uint64_t size);
+extern void *k_proc_ucred(void *p);
 extern int cave_semctl(void *p, void *uap, int32_t *retval);
 extern int cave_semget(void *p, void *uap, int32_t *retval);
 extern int cave_semop(void *p, void *uap, int32_t *retval);
@@ -90,31 +91,43 @@ struct msg_queue {
     uint8_t  used;
     uint8_t  _pad;
     uint16_t mode;
+    uint16_t seq;
+    int16_t  head;
+    int16_t  tail;
+    uint16_t _pad2;
     int32_t  key;
     int32_t  msqid;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t cuid;
+    uint32_t cgid;
     int32_t  lspid;
     int32_t  lrpid;
     uint32_t qnum;
     uint32_t cbytes;
     uint32_t qbytes;
-    int16_t  head;
-    int16_t  tail;
 };
 
 static volatile uint32_t g_msg_lock;
+static uint64_t g_msg_saved_daif;
 static uint32_t g_msg_next_seq;
 static struct msg_queue g_msg_queues[MSG_MAX_QUEUES];
 static struct msg_node  g_msg_nodes[MSG_MAX_NODES];
 static const char k_msg_wmsg[] = "sysvmsg";
 
 __attribute__((noinline)) static void msg_lock(void) {
+    uint64_t daif;
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #2" : "=r"(daif) :: "memory");
     while (__atomic_exchange_n(&g_msg_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
         __asm__ volatile("yield");
     }
+    g_msg_saved_daif = daif;
 }
 
 __attribute__((noinline)) static void msg_unlock(void) {
+    uint64_t daif = g_msg_saved_daif;
     __atomic_store_n(&g_msg_lock, 0u, __ATOMIC_RELEASE);
+    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
 }
 
 static inline int32_t cur_pid(void *p) {
@@ -149,10 +162,12 @@ static int msg_alloc_node(void) {
 
 /* #259 msgget(key_t key, int msgflg) */
 int cave_msgget(void *p, void *uap, int32_t *retval) {
-    (void)p;
     const uint64_t *args = (const uint64_t *)uap;
     int32_t key = (int32_t)args[0];
     int32_t flg = (int32_t)args[1];
+    const uint8_t *cr = p ? (const uint8_t *)k_proc_ucred(p) : (const uint8_t *)0;
+    uint32_t uid = cr ? *(const uint32_t *)(cr + 0x18u) : 0u;
+    uint32_t gid = cr ? *(const uint32_t *)(cr + 0x28u) : 0u;
 
     msg_lock();
     if (key != IPC_PRIVATE) {
@@ -194,8 +209,13 @@ int cave_msgget(void *p, void *uap, int32_t *retval) {
     zero_bytes(q, (uint32_t)sizeof(*q));
     q->used = 1;
     q->mode = (uint16_t)(flg & 0x01ff);
+    q->seq = (uint16_t)seq;
     q->key = key;
     q->msqid = id;
+    q->uid = uid;
+    q->gid = gid;
+    q->cuid = uid;
+    q->cgid = gid;
     q->qbytes = MSG_DEFAULT_QBYTES;
     q->head = -1;
     q->tail = -1;
@@ -265,7 +285,11 @@ int cave_msgctl(void *p, void *uap, int32_t *retval) {
             return EINVAL;
         }
         if (cmd == IPC_STAT) {
-            ds[4] = q->mode;
+            ds[0] = q->uid;
+            ds[1] = q->gid;
+            ds[2] = q->cuid;
+            ds[3] = q->cgid;
+            ds[4] = (uint32_t)q->mode | ((uint32_t)q->seq << 16);
             ds[5] = (uint32_t)q->key;
             ds[8] = q->cbytes;
             ds[10] = q->qnum;
@@ -278,6 +302,8 @@ int cave_msgctl(void *p, void *uap, int32_t *retval) {
             uint64_t qb64 = (uint64_t)ds[12] | ((uint64_t)ds[13] << 32);
             uint32_t qb = (qb64 > MSG_MAX_QBYTES) ? MSG_MAX_QBYTES : (uint32_t)qb64;
             if (qb == 0u) qb = MSG_DEFAULT_QBYTES;
+            q->uid = ds[0];
+            q->gid = ds[1];
             q->mode = (uint16_t)(ds[4] & 0x01ffu);
             q->qbytes = qb;
             msg_unlock();

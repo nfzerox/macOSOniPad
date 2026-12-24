@@ -2,7 +2,7 @@
 """On-demand Apple TSS ApImg4Ticket (IM4M / SHSH2) fetcher using the NEWEST signed IPSW.
 
 Why decoupled from the kernel base?
-  Apple closes signing windows for older iPadOS builds (e.g. 24C69 / 23H226) whenever
+  Apple closes signing windows for older iPadOS builds (e.g. older builds) whenever
   newer point releases ship. Our patched iBSS/iBEC chain skips signature checks on
   loaded payloads, so ANY currently-signed ApImg4Ticket for your board's (CPID, BDID,
   ECID, ApNonce) works as the IM4M wrapper.

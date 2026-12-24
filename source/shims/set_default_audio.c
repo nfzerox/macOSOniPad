@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 static int cf_to_cstr(CFStringRef s, char *buf, size_t len) {
     if (!s) return 0;
@@ -87,6 +89,7 @@ int main(int argc, char **argv) {
     const char *out_q = NULL;
     const char *in_q = NULL;
     int list_only = 0;
+    int wait_secs = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--list") == 0) {
             list_only = 1;
@@ -94,6 +97,9 @@ int main(int argc, char **argv) {
             out_q = argv[++i];
         } else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
             in_q = argv[++i];
+        } else if (strcmp(argv[i], "--wait") == 0 && i + 1 < argc) {
+            wait_secs = atoi(argv[++i]);
+            if (wait_secs < 0) wait_secs = 0;
         }
     }
     if (list_only) {
@@ -102,19 +108,47 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    int rc = 0;
+    const char *out_prefs[] = { "BuiltInSpeakerDevice", "iPad Pro Speakers", "Built-in Speaker", "Speaker" };
+    const char *in_prefs[]  = { "BuiltInMicrophoneDevice", "iPad Pro Microphone", "Built-in Microphone", "Digital Mic", "Hawking" };
+    const size_t n_out_prefs = sizeof(out_prefs) / sizeof(out_prefs[0]);
+    const size_t n_in_prefs  = sizeof(in_prefs) / sizeof(in_prefs[0]);
+
     AudioDeviceID out_dev = kAudioObjectUnknown;
+    AudioDeviceID in_dev = kAudioObjectUnknown;
     const char *out_name = out_q;
-    if (out_q) {
-        out_dev = find_device(out_q, 0, 0);
-    } else {
-        const char *out_prefs[] = { "iPad Pro Speakers", "Built-in Speaker", "Speaker" };
-        for (size_t i = 0; i < 3 && out_dev == kAudioObjectUnknown; i++) {
-            out_dev = find_device(out_prefs[i], 0, 0);
-            if (out_dev != kAudioObjectUnknown) out_name = out_prefs[i];
+    const char *in_name = in_q;
+
+    time_t deadline = time(NULL) + wait_secs;
+    for (;;) {
+        if (out_dev == kAudioObjectUnknown) {
+            if (out_q) {
+                out_dev = find_device(out_q, 0, 0);
+            } else {
+                for (size_t i = 0; i < n_out_prefs && out_dev == kAudioObjectUnknown; i++) {
+                    out_dev = find_device(out_prefs[i], 0, 0);
+                    if (out_dev != kAudioObjectUnknown) out_name = out_prefs[i];
+                }
+            }
         }
-        if (!out_name) out_name = "Speaker";
+        if (in_dev == kAudioObjectUnknown) {
+            if (in_q) {
+                in_dev = find_device(in_q, 1, 0);
+            } else {
+                for (size_t i = 0; i < n_in_prefs && in_dev == kAudioObjectUnknown; i++) {
+                    in_dev = find_device(in_prefs[i], 1, 0);
+                    if (in_dev != kAudioObjectUnknown) in_name = in_prefs[i];
+                }
+            }
+        }
+        if ((out_dev != kAudioObjectUnknown && in_dev != kAudioObjectUnknown) ||
+            wait_secs <= 0 || time(NULL) >= deadline) {
+            break;
+        }
+        usleep(500000);
     }
+
+    int rc = 0;
+    if (!out_name) out_name = "Speaker";
     if (out_dev != kAudioObjectUnknown) {
         int e1 = set_default(kAudioHardwarePropertyDefaultOutputDevice, out_dev);
         int e2 = set_default(kAudioHardwarePropertyDefaultSystemOutputDevice, out_dev);
@@ -124,18 +158,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "output device '%s' not found\n", out_name);
         rc = 1;
     }
-    AudioDeviceID in_dev = kAudioObjectUnknown;
-    const char *in_name = in_q;
-    if (in_q) {
-        in_dev = find_device(in_q, 1, 0);
-    } else {
-        const char *in_prefs[] = { "iPad Pro Microphone", "Built-in Microphone", "Digital Mic", "Hawking" };
-        for (size_t i = 0; i < 4 && in_dev == kAudioObjectUnknown; i++) {
-            in_dev = find_device(in_prefs[i], 1, 0);
-            if (in_dev != kAudioObjectUnknown) in_name = in_prefs[i];
-        }
-        if (!in_name) in_name = "Hawking";
-    }
+    if (!in_name) in_name = "Hawking";
     if (in_dev != kAudioObjectUnknown) {
         int e3 = set_default(kAudioHardwarePropertyDefaultInputDevice, in_dev);
         printf("default_input=%s (id=%u) rc=%d\n", in_name, (unsigned)in_dev, e3);

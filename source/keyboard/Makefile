@@ -1,12 +1,15 @@
-# Build real iPadOS 27.3 UIKeyboard host (Mac Catalyst) -> ../out/keyboard/iPadKeyboard.app
+# Build native virtual Keyboard.app (Mac Catalyst, com.mac.touchkeyboard) -> ../out/keyboard/Keyboard.app
 SDK := $(shell xcrun --show-sdk-path --sdk macosx)
 SCRATCH_DIR ?= $(shell bash -c 'REPO=..; [ -f ../config.env ] && source ../config.env >/dev/null 2>&1; echo "$${SCRATCH_DIR:-../scratch}"')
-APP := ../out/keyboard/iPadKeyboard.app
-BIN := $(APP)/Contents/MacOS/iPadKeyboard
+APP := ../out/keyboard/Keyboard.app
+BIN := $(APP)/Contents/MacOS/Keyboard
 RES := $(APP)/Contents/Resources
+ICON := $(RES)/Assets.car
+ICON_SRC := AppIcon.icon/icon.json AppIcon.icon/Assets/keyboard.svg
+PARTIAL_PLIST := ../out/keyboard/.icon_partial.plist
 
-SRCS := IPKInjector.m IPKInputSources.m IPKCandidateEngine.m IPKFocusMonitor.m IPKFloatingButton.m IPKTopBar.m IPKMagicOverlay.m IPKEmojiView.m IPKMain.m
-HDRS := IPKInjector.h IPKInputSources.h IPKFocusMonitor.h IPKFloatingButton.h IPKMagicOverlay.h IPKEmojiView.h
+SRCS := TKInjector.m TKInputSources.m TKCandidateEngine.m TKFocusMonitor.m TKFloatingButton.m TKTopBar.m TKKeyboardView.m TKEmojiView.m TKMain.m
+HDRS := TKInjector.h TKInputSources.h TKCandidateEngine.h TKFocusMonitor.h TKFloatingButton.h TKTopBar.h TKKeyboardView.h TKEmojiView.h
 
 CFLAGS := -target arm64-apple-ios18.0-macabi \
           -isysroot "$(SDK)" \
@@ -18,41 +21,36 @@ LDFLAGS := -framework UIKit \
            -framework Foundation \
            -framework CoreGraphics \
            -framework ApplicationServices \
-           -framework QuartzCore
+           -framework QuartzCore \
+           -framework IOKit
 
 .PHONY: all clean run
 
-all: $(BIN) stage-layouts
-	codesign -f -s - --timestamp=none "$(APP)"
+all: $(BIN) $(ICON) Keyboard.entitlements
+	codesign -f -s - --timestamp=none --entitlements Keyboard.entitlements "$(APP)"
 	@echo "[OK] Built $(APP)"
+
+$(ICON): $(ICON_SRC)
+	mkdir -p "$(RES)"
+	xcrun actool "$(CURDIR)/AppIcon.icon" \
+		--compile "$(abspath $(RES))" \
+		--output-format human-readable-text --warnings --errors \
+		--output-partial-info-plist "$(abspath $(PARTIAL_PLIST))" \
+		--app-icon AppIcon --include-all-app-icons \
+		--enable-on-demand-resources NO \
+		--development-region en \
+		--target-device mac \
+		--minimum-deployment-target 26.0 \
+		--platform macosx
+	rm -f "$(PARTIAL_PLIST)"
 
 $(BIN): $(SRCS) $(HDRS) Info.plist
 	mkdir -p "$(APP)/Contents/MacOS" "$(RES)"
 	cp Info.plist "$(APP)/Contents/Info.plist"
 	clang $(CFLAGS) $(SRCS) $(LDFLAGS) -o "$(BIN)"
 
-stage-layouts:
-	@mkdir -p "$(RES)"
-	@if [ ! -f "$(RES)/KBLayouts_iPad.dat" ]; then \
-		if [ -f "$(SCRATCH_DIR)/kbdat_24C69/KBLayouts_iPad.dat" ]; then \
-			cp "$(SCRATCH_DIR)/kbdat_24C69/KBLayouts_iPad.dat" "$(RES)/"; \
-			[ -f "$(SCRATCH_DIR)/kbdat_24C69/KBLayouts_Dynamic.dat" ] && cp "$(SCRATCH_DIR)/kbdat_24C69/KBLayouts_Dynamic.dat" "$(RES)/"; \
-			echo "[OK] Staged 24C69 KBLayouts_iPad.dat from $(SCRATCH_DIR)/kbdat_24C69"; \
-		else \
-			SIM_DAT="$$(find /Library/Developer/CoreSimulator -name 'KBLayouts_iPad.dat' 2>/dev/null | head -n 1 || true)"; \
-			if [ -n "$$SIM_DAT" ]; then \
-				cp "$$SIM_DAT" "$(RES)/"; \
-				SIM_DIR="$$(dirname "$$SIM_DAT")"; \
-				[ -f "$$SIM_DIR/KBLayouts_Dynamic.dat" ] && cp "$$SIM_DIR/KBLayouts_Dynamic.dat" "$(RES)/"; \
-				echo "[OK] Staged KBLayouts_iPad.dat from Xcode Simulator runtime"; \
-			else \
-				echo "WARNING: KBLayouts_iPad.dat not found; copy it from iPadOS TextInputUI.framework into $(RES)/"; \
-			fi; \
-		fi; \
-	fi
-
 run: all
-	"$(BIN)" --trigger=mouse
+	/usr/bin/open -W -n "$(APP)" --args --trigger=mouse --show
 
 clean:
-	rm -rf "$(APP)"
+	rm -rf "$(APP)" "$(PARTIAL_PLIST)"

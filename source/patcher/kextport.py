@@ -1,8 +1,8 @@
 """macOS KDK arm64e MH_KEXT_BUNDLE -> iPadOS MH_FILESET kext relocator.
 
-Ports unlinked macOS 27.3 (26C62) KDK kexts (e.g. IOBluetoothFamily,
+Ports unlinked macOS KDK kexts (e.g. IOBluetoothFamily,
 AppleVPCredentialManager, AppleVPKeyStore, Quarantine) into a stripped
-iPadOS 27.3 (24C69) arm64e MH_FILESET kernelcache without shifting any
+iPadOS arm64e MH_FILESET kernelcache without shifting any
 existing kernel or kext virtual addresses.
 
 Layout transformation (zero existing VAs moved):
@@ -37,8 +37,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from patcher.macho_fileset import FilesetKernel
-from patcher.symmap import (
+from .config import discover_kdk_root, get_release_builds, get_scratch_dir, resolve_symmap_path
+from .macho_fileset import FilesetKernel
+from .symmap import (
     KDK_DEFAULT_ROOT,
     _parse_macho_arm64e,
     _parse_segs,
@@ -60,7 +61,7 @@ LC_DYLD_EXPORTS_TRIE = 0x80000033
 LC_DYLD_CHAINED_FIXUPS = 0x80000034
 LC_FILESET_ENTRY = 0x80000035
 
-# Legacy KPI aliases on iPadOS 27.3 (verified identical KHEAP_DEFAULT allocator)
+# Legacy KPI aliases on iPadOS (verified identical KHEAP_DEFAULT allocator)
 SYMBOL_ALIASES: dict[str, str] = {
     "_IOMalloc": "__ZN8OSObjectnwEm",
     "_IOFree": "__ZN8OSObjectdlEPvm",
@@ -79,6 +80,9 @@ VCALL_REF_KEXTS = (
     "CoreAnalyticsFamily",
     "AppleMobileFileIntegrity",
     "IOCryptoAcceleratorFamily",
+    "IOHDIXController",
+    "AppleDiskImagesKernelBacked",
+    "IOSCSIArchitectureModelFamily",
 )
 
 # Stock iPadOS kexts replaced by macOS ports (removed from _PrelinkInfoDictionary & LC_FILESET_ENTRY;
@@ -94,15 +98,29 @@ SEP_REPLACEMENTS = KEXT_REPLACEMENTS  # backwards-compatible alias
 # be reclaimed when porting the full macOS kext pack (verified 0 reverse deps & 0 external b/bl):
 #   - AppleConvergedIPCBBControl: cellular baseband control (416 KB ROX, absent on Wi-Fi J417)
 #   - ApplePearlSEPDriver: FaceID SEP driver (256 KB ROX, SEP unbooted on AP-only boot)
+#   - AppleBasebandI19: Intel LTE cellular baseband driver (108 KB ROX, unused by macOS)
 EXTRA_RECLAIM_BIDS: tuple[str, ...] = (
     "com.apple.driver.AppleConvergedIPCBBControl",
     "com.apple.driver.ApplePearlSEPDriver",
+    "com.apple.driver.AppleBasebandI19",
 )
 
-# Filesystem kexts that lack OSBundleRequired=Local-Root in their macOS Info.plist (normally
-# loaded on-demand by kernelmanagerd) — mark Local-Root so XNU auto-starts them at boot in
-# MH_FILESET (matching HFS.kext) and registers their VFS entries immediately.
-AUTO_START_KEXTS: set[str] = {"exfat", "msdosfs", "smbfs"}
+# Non-IOKit / filesystem / security kexts that lack OSBundleRequired=Local-Root and
+# IOKitPersonalities in their macOS Info.plist (normally loaded on-demand by kernelmanagerd).
+# Marking Local-Root + synthesizing a minimal IOResources/IOBSD IOService personality lets
+# IOKit start the kext at boot in MH_FILESET so VFS entries (exfat, msdos, smbfs) and ALF
+# register immediately without requiring kernelmanagerd.
+AUTO_START_KEXTS: set[str] = {
+    "exfat",
+    "msdosfs",
+    "cd9660",
+    "udf",
+    "webdav_fs",
+    "smbfs",
+    "ALF",
+    "UVCService",
+    "PPPoE",
+}
 
 
 def _align_up(val: int, align: int = PAGE_SIZE) -> int:
@@ -141,11 +159,13 @@ def _encode_pfmt8(base_va: int, target_va: int, auth: int, key: int, addr_div: i
 
 
 def _build_global_vcall_map(
-    kdk_root: Path = KDK_DEFAULT_ROOT,
+    kdk_root: Path | None = None,
     kdk_kernel_name: str = "kernel.release.t8103",
     fk: FilesetKernel | None = None,
 ) -> dict[tuple[int, int], set[int]]:
     """Build complete (mac_byte_off, div) -> {ipad_byte_off} from KDK kernel + shared kexts."""
+    if kdk_root is None:
+        kdk_root = discover_kdk_root()
     vmap: dict[tuple[int, int], set[int]] = defaultdict(set)
     kpath = kdk_root / "Kernels" / kdk_kernel_name
     kdsym = kdk_root / "Kernels" / f"{kdk_kernel_name}.dSYM/Contents/Resources/DWARF/{kdk_kernel_name}"
@@ -176,12 +196,15 @@ def _build_global_vcall_map(
                 nr += 1
 
     for kn in VCALL_REF_KEXTS:
-        kdir = kdk_root / "Extensions" / f"{kn}.kext"
-        kp = kdir / "Contents/MacOS" / kn
+        try:
+            kdir = _resolve_kext_dir(kn, kdk_root)
+            ip = plistlib.loads((kdir / "Contents/Info.plist").read_bytes())
+            kp = kdir / "Contents/MacOS" / ip["CFBundleExecutable"]
+        except Exception:
+            continue
         if not kp.is_file():
             continue
         try:
-            ip = plistlib.loads((kdir / "Contents/Info.plist").read_bytes())
             bid = ip.get("CFBundleIdentifier", "")
             buf = _parse_macho_arm64e(kp)
             segs = _parse_segs(buf)
@@ -355,17 +378,52 @@ def _prepare_kext(
     if dc_seg[0] != d_seg[0] + _align_up(d_seg[1]):
         raise ValueError(f"{name}: expected contiguous __DATA + __DATA_CONST")
 
-    # Strip imported _RESERVED* slots from this kext's own vtables (in-place shrink, zero tail)
+    # Strip imported _RESERVED* slots from this kext's own vtables (in-place shrink, zero tail).
+    # Collect both __ZTV*-named vtables and stripped/local C++ vtables in __DATA_CONST
+    # (starting with two zero qwords followed by >= 3 consecutive auth=1,key=0 fixups).
     vmap_sets: dict[tuple[int, int], set[int]] = defaultdict(set, {k: set(v) for k, v in global_vcall_map.items()})
     stripped_slots: set[int] = set()
     remapped_fixups: dict[int, tuple] = {}
-    for zva, nms in sorted(va_nm.items()):
-        if not any(n.startswith("__ZTV") for n in nms):
-            continue
-        if not (dc_seg[0] <= zva < dc_seg[0] + dc_seg[3] - 24):
-            continue
-        if struct.unpack_from("<QQ", buf, dc_seg[2] + (zva - dc_seg[0])) != (0, 0):
-            continue
+    vtable_zvas: list[int] = [
+        zva
+        for zva, nms in sorted(va_nm.items())
+        if any(n.startswith("__ZTV") for n in nms)
+        and dc_seg[0] <= zva < dc_seg[0] + dc_seg[3] - 24
+        and struct.unpack_from("<QQ", buf, dc_seg[2] + (zva - dc_seg[0])) == (0, 0)
+    ]
+    vtable_zva_set = set(vtable_zvas)
+    if any("_RESERVED" in b[0] for b in binds.values()):
+        o_scan = 0
+        while o_scan <= dc_seg[3] - 24:
+            zva_s = dc_seg[0] + o_scan
+            if struct.unpack_from("<QQ", buf, dc_seg[2] + o_scan) == (0, 0):
+                s_cnt = 2
+                has_res = False
+                while True:
+                    sva_s = zva_s + s_cnt * 8
+                    if sva_s in binds:
+                        bnm_s, auth_s, key_s, _, _, _ = binds[sva_s]
+                        if not auth_s or key_s != 0:
+                            break
+                        if "_RESERVED" in bnm_s:
+                            has_res = True
+                    elif sva_s in rebases:
+                        _, auth_s, key_s, _, _ = rebases[sva_s]
+                        if not auth_s or key_s != 0:
+                            break
+                    else:
+                        break
+                    s_cnt += 1
+                if s_cnt >= 5:
+                    if has_res and zva_s not in vtable_zva_set:
+                        vtable_zvas.append(zva_s)
+                        vtable_zva_set.add(zva_s)
+                    o_scan += s_cnt * 8
+                    continue
+            o_scan += 8
+        vtable_zvas.sort()
+
+    for zva in vtable_zvas:
         s = 2
         kept: list[tuple[int, str, tuple]] = []
         all_svas: list[int] = []
@@ -799,8 +857,22 @@ def _emit_stub_cave(
         "_dqlock", "_dqreclaim", "_dqrele", "_dqsync", "_dqsync_orphans", "_dqunlock", "_qf_put",
     ):
         add_fn(nm, ret_zero)
-    for nm in ("_dqfileopen", "_dqget", "_qf_get"):
+    for nm in ("_dqfileopen", "_dqget", "_qf_get", "_fifo_advlock"):
         add_fn(nm, ret_enotsup)
+
+    # Exact macOS _buf_bread(vp, blkno, size, cred, bpp) wrapper for cd9660.kext ->
+    # _buf_breadn(vp, blkno, size, NULL, NULL, 0, cred, bpp) (identical to XNU vfs_bio.c).
+    if symbols and "_buf_breadn" in symbols:
+        bb_base = cave_va + len(insns) * 4
+        syms["_buf_bread"] = bb_base
+        insns.extend([
+            0xAA0303E6,  # mov x6, x3   (cred)
+            0xAA0403E7,  # mov x7, x4   (bpp)
+            0xD2800003,  # mov x3, #0   (rablks = NULL)
+            0xD2800004,  # mov x4, #0   (rasizes = NULL)
+            0x52800005,  # mov w5, #0   (nrablks = 0)
+            _encode_b(bb_base + 0x14, symbols["_buf_breadn"], link=False),
+        ])
 
     # Legacy BSD __MALLOC(size, type, flags) / __FREE(addr, type) for ALF.kext (compiled out on iPadOS).
     # Stores 16-byte size header before returned buffer and delegates to _kalloc_ext / _kfree_ext on KHEAP_DEFAULT.
@@ -911,65 +983,178 @@ def _emit_stub_cave(
         insns.extend(h_words)
 
     # Sandbox match_superclasses() hook (used by ALL Seatbelt iokit-registry-entry-class*,
-    # iokit-user-client-class*, and iokit-connection filters): when an AGX* or IOGPU* class
-    # does not match directly, also test "IOAccelerator" (which matches both exact
-    # "IOAccelerator" and prefix "IOAccel" rules in WindowServer.sb and system.sb).
+    # iokit-user-client-class*, and iokit-connection filters):
+    #   1) When an AGX* or IOGPU* class does not match directly, also test "IOAccelerator"
+    #      (matches both exact "IOAccelerator" and prefix "IOAccel" rules in WindowServer.sb/system.sb).
+    #   2) When AppleMultitouchTimestampSyncUC or AppleEmbeddedBluetoothForce does not match
+    #      directly, also test "IOHIDEventServiceUserClient" (which WindowServer.sb permits for
+    #      both iokit-open via prefix "IOHID" and unconditional iokit-set-properties, unblocking
+    #      Apple Pencil 2 FireflyManager "Timestamp Sync Period" & "FireflyMessage" handshakes).
     if sandbox_superclass_targets is not None and symbols and "__ZNK11OSMetaClass12getClassNameEv" in symbols:
         va_next, va_matched = sandbox_superclass_targets
         get_cn_va = symbols["__ZNK11OSMetaClass12getClassNameEv"]
         s_base = cave_va + len(insns) * 4
         syms["__sandbox_iokit_superclass_hook"] = s_base
 
-        def _b_cond_sc(cond: int, delta_insns: int) -> int:
-            return 0x54000000 | ((delta_insns & 0x7FFFF) << 5) | (cond & 0xF)
+        # Small two-pass assembler for clean symbolic local labels
+        ops: list[tuple] = []
+        lbls: dict[str, int] = {}
 
-        s_words = [
-            0x35000000 | (39 << 5) | 25,                             #  0: cbnz w25, 39 (.Lnext)
-            0xAA1603E0,                                              #  1: mov x0, x22
-            _encode_b(s_base + 2 * 4, get_cn_va, link=True),         #  2: bl OSMetaClass::getClassName
-            0xB4000000 | (36 << 5) | 0,                              #  3: cbz x0, 39 (.Lnext)
-            0x79400008,                                              #  4: ldrh w8, [x0]
-            0x5288E829,                                              #  5: mov w9, #0x4741 ("AG")
-            0x6B09011F,                                              #  6: cmp w8, w9
-            _b_cond_sc(0x1, 4),                                      #  7: b.ne 11 (.Lchk_iogpu)
-            0x39400808,                                              #  8: ldrb w8, [x0, #2] ('X')
-            0x7101611F,                                              #  9: cmp w8, #0x58
-            _b_cond_sc(0x0, 9),                                      # 10: b.eq 19 (.Lalias)
-            0xB9400008,                                              # 11: ldr w8, [x0]
-            0x5289E929,                                              # 12: mov w9, #0x4f49 ("IO")
-            0x72AA08E9,                                              # 13: movk w9, #0x5047, lsl #16 ("GP")
-            0x6B09011F,                                              # 14: cmp w8, w9
-            _b_cond_sc(0x1, 24),                                     # 15: b.ne 39 (.Lnext)
-            0x39401008,                                              # 16: ldrb w8, [x0, #4] ('U')
-            0x7101551F,                                              # 17: cmp w8, #0x55
-            _b_cond_sc(0x1, 21),                                     # 18: b.ne 39 (.Lnext)
-            # 19 (.Lalias): push "IOAccelerator\0\0\0" on stack and invoke match_fn
-            0xD289E928,                                              # 19: movz x8, #0x4f49 ("IO")
-            0xF2AC6828,                                              # 20: movk x8, #0x6341, lsl #16 ("Ac")
-            0xF2CCAC68,                                              # 21: movk x8, #0x6563, lsl #32 ("ce")
-            0xF2ECAD88,                                              # 22: movk x8, #0x656c, lsl #48 ("le")
-            0xD28C2E49,                                              # 23: movz x9, #0x6172 ("ra")
-            0xF2ADEE89,                                              # 24: movk x9, #0x6f74, lsl #16 ("to")
-            0xF2C00E49,                                              # 25: movk x9, #0x0072, lsl #32 ("r\0")
-            0xA9BF27E8,                                              # 26: stp x8, x9, [sp, #-16]!
-            0xAA1803E0,                                              # 27: mov x0, x24 (bool *matched)
-            0xAA1703E1,                                              # 28: mov x1, x23 (profile)
-            0xAA1503E2,                                              # 29: mov x2, x21 (filter_context)
-            0xAA1403E3,                                              # 30: mov x3, x20 (pattern_id)
-            0x910003E4,                                              # 31: mov x4, sp ("IOAccelerator")
-            0xD28001A5,                                              # 32: mov x5, #13
-            0xD28DD631,                                              # 33: mov x17, #0x6eb1
-            0xD73F0A71,                                              # 34: blraa x19, x17
-            0x910043FF,                                              # 35: add sp, sp, #16
-            0x35000000 | (3 << 5) | 0,                               # 36: cbnz w0, 39 (.Lnext)
-            0x39400308,                                              # 37: ldrb w8, [x24]
-            0x37000000 | (3 << 5) | 8,                               # 38: tbnz w8, #0, 41 (.Lmatched)
-            # 39 (.Lnext)
-            0xAA1603E0,                                              # 39: mov x0, x22
-            _encode_b(s_base + 40 * 4, va_next, link=False),         # 40: b va_next (+0x80)
-            # 41 (.Lmatched)
-            _encode_b(s_base + 41 * 4, va_matched, link=False),      # 41: b va_matched (+0x90)
-        ]
+        def _lbl(name: str) -> None:
+            lbls[name] = len(ops)
+
+        def _w(word: int) -> None:
+            ops.append(("raw", word))
+
+        def _br(kind: str, target: str | int, cond: int = 0, reg: int = 0) -> None:
+            ops.append((kind, target, cond, reg))
+
+        def _mov64(rd: int, val: int) -> None:
+            _w(0xD2800000 | (((val >> 0) & 0xFFFF) << 5) | rd)
+            for sh, hw in ((16, 1), (32, 2), (48, 3)):
+                part = (val >> sh) & 0xFFFF
+                if part:
+                    _w(0xF2800000 | (hw << 21) | (part << 5) | rd)
+
+        def _mov32(rd: int, val: int) -> None:
+            _w(0x52800000 | ((val & 0xFFFF) << 5) | rd)
+            hi = (val >> 16) & 0xFFFF
+            if hi:
+                _w(0x72A00000 | (hi << 5) | rd)
+
+        _br("cbnz", "next", reg=25)                           # if (*matched) -> next
+        _w(0xAA1603E0)                                        # mov x0, x22
+        _br("bl_abs", get_cn_va)                              # bl OSMetaClass::getClassName
+        _br("cbz", "next", reg=0)                             # if (!name) -> next
+        # Check "AGX"
+        _w(0x79400008)                                        # ldrh w8, [x0]
+        _w(0x5288E829)                                        # mov w9, #0x4741 ("AG")
+        _w(0x6B09011F)                                        # cmp w8, w9
+        _br("bcond", "chk_iogpu", cond=0x1)                   # b.ne chk_iogpu
+        _w(0x39400808)                                        # ldrb w8, [x0, #2] ('X')
+        _w(0x7101611F)                                        # cmp w8, #0x58
+        _br("bcond", "alias_ioaccel", cond=0x0)               # b.eq alias_ioaccel
+        # Check "IOGPU"
+        _lbl("chk_iogpu")
+        _w(0xB9400008)                                        # ldr w8, [x0]
+        _mov32(9, 0x50474F49)                                 # "IOGP"
+        _w(0x6B09011F)                                        # cmp w8, w9
+        _br("bcond", "chk_apple", cond=0x1)                   # b.ne chk_apple
+        _w(0x39401008)                                        # ldrb w8, [x0, #4] ('U')
+        _w(0x7101551F)                                        # cmp w8, #0x55
+        _br("bcond", "alias_ioaccel", cond=0x0)               # b.eq alias_ioaccel
+        # Check "Appl" prefix shared by AppleMultitouchTimestampSyncUC & AppleEmbeddedBluetoothForce
+        _lbl("chk_apple")
+        _w(0xB9400008)                                        # ldr w8, [x0, #0] ("Appl")
+        _mov32(9, 0x6C707041)
+        _w(0x6B09011F)
+        _br("bcond", "next", cond=0x1)
+        # Check "AppleMultitouchT" (AppleMultitouchTimestampSyncUC)
+        _w(0xB9400408)                                        # ldr w8, [x0, #4] ("eMul")
+        _mov32(9, 0x6C754D65)
+        _w(0x6B09011F)
+        _br("bcond", "chk_ebforce", cond=0x1)
+        _w(0xB9400808)                                        # ldr w8, [x0, #8] ("tito")
+        _mov32(9, 0x6F746974)
+        _w(0x6B09011F)
+        _br("bcond", "next", cond=0x1)
+        _w(0xB9400C08)                                        # ldr w8, [x0, #12] ("uchT")
+        _mov32(9, 0x54686375)
+        _w(0x6B09011F)
+        _br("bcond", "alias_iohid_uc", cond=0x0)
+        _br("b_lbl", "next")
+        # Check "AppleEmbeddedBluetoothFo" (AppleEmbeddedBluetoothForce)
+        _lbl("chk_ebforce")
+        _w(0xB9400408)                                        # ldr w8, [x0, #4] ("eEmb")
+        _mov32(9, 0x626D4565)
+        _w(0x6B09011F)
+        _br("bcond", "next", cond=0x1)
+        _w(0xB9400808)                                        # ldr w8, [x0, #8] ("edde")
+        _mov32(9, 0x65646465)
+        _w(0x6B09011F)
+        _br("bcond", "next", cond=0x1)
+        _w(0xB9400C08)                                        # ldr w8, [x0, #12] ("dBlu")
+        _mov32(9, 0x756C4264)
+        _w(0x6B09011F)
+        _br("bcond", "next", cond=0x1)
+        _w(0xB9401008)                                        # ldr w8, [x0, #16] ("etoo")
+        _mov32(9, 0x6F6F7465)
+        _w(0x6B09011F)
+        _br("bcond", "next", cond=0x1)
+        _w(0xB9401408)                                        # ldr w8, [x0, #20] ("thFo")
+        _mov32(9, 0x6F466874)
+        _w(0x6B09011F)
+        _br("bcond", "next", cond=0x1)
+        # Alias -> "IOHIDEventServiceUserClient" (27 chars + NUL = 32B on stack)
+        _lbl("alias_iohid_uc")
+        _mov64(8, 0x6576454449484F49)                         # "IOHIDEve"
+        _mov64(9, 0x636976726553746E)                         # "ntServic"
+        _mov64(10, 0x696C437265735565)                        # "eUserCli"
+        _mov64(11, 0x0000000000746E65)                        # "ent\0"
+        _w(0xA9BE27E8)                                        # stp x8, x9, [sp, #-32]!
+        _w(0xA9012FEA)                                        # stp x10, x11, [sp, #16]
+        _w(0xAA1803E0)                                        # mov x0, x24 (bool *matched)
+        _w(0xAA1703E1)                                        # mov x1, x23 (profile)
+        _w(0xAA1503E2)                                        # mov x2, x21 (filter_context)
+        _w(0xAA1403E3)                                        # mov x3, x20 (pattern_id)
+        _w(0x910003E4)                                        # mov x4, sp
+        _w(0xD2800365)                                        # mov x5, #27
+        _w(0xD28DD631)                                        # mov x17, #0x6eb1
+        _w(0xD73F0A71)                                        # blraa x19, x17
+        _w(0x910083FF)                                        # add sp, sp, #32
+        _br("cbnz", "next", reg=0)
+        _w(0x39400308)                                        # ldrb w8, [x24]
+        _br("tbnz0", "matched", reg=8)
+        _br("b_lbl", "next")
+        # Alias -> "IOAccelerator" (13 chars + NUL = 16B on stack)
+        _lbl("alias_ioaccel")
+        _mov64(8, 0x656C656363414F49)                         # "IOAccele"
+        _mov64(9, 0x000000726F746172)                         # "rator\0"
+        _w(0xA9BF27E8)                                        # stp x8, x9, [sp, #-16]!
+        _w(0xAA1803E0)                                        # mov x0, x24 (bool *matched)
+        _w(0xAA1703E1)                                        # mov x1, x23 (profile)
+        _w(0xAA1503E2)                                        # mov x2, x21 (filter_context)
+        _w(0xAA1403E3)                                        # mov x3, x20 (pattern_id)
+        _w(0x910003E4)                                        # mov x4, sp ("IOAccelerator")
+        _w(0xD28001A5)                                        # mov x5, #13
+        _w(0xD28DD631)                                        # mov x17, #0x6eb1
+        _w(0xD73F0A71)                                        # blraa x19, x17
+        _w(0x910043FF)                                        # add sp, sp, #16
+        _br("cbnz", "next", reg=0)
+        _w(0x39400308)                                        # ldrb w8, [x24]
+        _br("tbnz0", "matched", reg=8)
+        _lbl("next")
+        _w(0xAA1603E0)                                        # mov x0, x22
+        _br("b_abs", va_next)
+        _lbl("matched")
+        _br("b_abs", va_matched)
+
+        s_words: list[int] = []
+        for idx, op in enumerate(ops):
+            pc = s_base + idx * 4
+            kind = op[0]
+            if kind == "raw":
+                s_words.append(op[1])
+            elif kind == "bl_abs":
+                s_words.append(_encode_b(pc, op[1], link=True))
+            elif kind == "b_abs":
+                s_words.append(_encode_b(pc, op[1], link=False))
+            elif kind == "b_lbl":
+                s_words.append(_encode_b(pc, s_base + lbls[op[1]] * 4, link=False))
+            elif kind == "bcond":
+                delta = lbls[op[1]] - idx
+                s_words.append(0x54000000 | ((delta & 0x7FFFF) << 5) | (op[2] & 0xF))
+            elif kind == "cbz":
+                delta = lbls[op[1]] - idx
+                s_words.append(0xB4000000 | ((delta & 0x7FFFF) << 5) | op[3])
+            elif kind == "cbnz":
+                delta = lbls[op[1]] - idx
+                s_words.append(0x35000000 | ((delta & 0x7FFFF) << 5) | op[3])
+            elif kind == "tbnz0":
+                delta = lbls[op[1]] - idx
+                s_words.append(0x37000000 | ((delta & 0x3FFF) << 5) | op[3])
+            else:
+                raise ValueError(f"Unknown op {op}")
         insns.extend(s_words)
 
     # AppleVirtualPlatformSealedRegisters::metaClassE -> zero slot in data_stub_va
@@ -1011,6 +1196,10 @@ def _rewrite_inner_macho_header(
         if cmd == LC_SEGMENT_64:
             sn = bytes(chunk[8:24]).rstrip(b"\x00").decode()
             vm, vs, fo, fs, mp, ip, ns, sfl = struct.unpack_from("<QQQQIIII", chunk, 24)
+            if sn == "__LINKINFO":
+                # Build-time kmutil symbolset metadata (stripped in MH_FILESET kernelcaches)
+                off += csz
+                continue
             if sn == "__LINKEDIT":
                 struct.pack_into("<QQQQIIII", chunk, 24, linkedit_vm, linkedit_vs, linkedit_fo, linkedit_fs, 1, 1, 0, 0)
                 chunk = chunk[:72]
@@ -1121,18 +1310,22 @@ def port_kexts(
     fk: FilesetKernel,
     kext_names: list[str],
     symmap_path: Path | None = None,
-    kdk_root: Path = KDK_DEFAULT_ROOT,
+    kdk_root: Path | None = None,
     verbose: bool = True,
 ) -> dict:
     """Relocate and link `kext_names` into `fk` in-place."""
     if not kext_names:
         return {"ported": []}
+    if kdk_root is None:
+        kdk_root = discover_kdk_root()
+    if symmap_path is None:
+        symmap_path = resolve_symmap_path(fk.source_path)
 
     if symmap_path and symmap_path.is_file():
         sm_data = json.loads(symmap_path.read_text())
         symbols: dict[str, int] = dict(sm_data["symbols"])
     else:
-        from patcher.symmap import build_symbol_map
+        from .symmap import build_symbol_map
         if not fk.source_path:
             raise ValueError("symmap_path required when FilesetKernel has no source_path")
         sm_data = build_symbol_map(fk.source_path, kdk_root=kdk_root, verbose=verbose)
@@ -1257,6 +1450,147 @@ def port_kexts(
                         print(f"[kextport] corrected __ZN9IOServiceC1Ev: {c2_va:#x} (C2) -> {c1_hits[0]:#x}")
                     symbols["__ZN9IOServiceC1Ev"] = c1_hits[0]
 
+    # Dynamically resolve missing non-virtual IOPMPowerSource getters/setters (used by
+    # AppleCallbackPowerSource / IOHIDPowerSource) from IOPMPowerSource::init key-slot
+    # offsets and the contiguous setter/getter blocks after setPSProperty / externalConnected.
+    ps_need = {
+        "__ZN15IOPMPowerSource19setBatteryInstalledEb": ("setter", "BatteryInstalled"),
+        "__ZN15IOPMPowerSource14setMaxCapacityEj": ("setter", "MaxCapacity"),
+        "__ZN15IOPMPowerSource15currentCapacityEv": ("getter", "CurrentCapacity"),
+        "__ZN15IOPMPowerSource11maxCapacityEv": ("getter", "MaxCapacity"),
+    }
+    if any(k not in symbols for k in ps_need):
+        ps_init = symbols.get("__ZN15IOPMPowerSource4initEv")
+        ps_setp = symbols.get("__ZN15IOPMPowerSource13setPSPropertyEPK8OSSymbolP8OSObject")
+        ps_extc = symbols.get("__ZN15IOPMPowerSource17externalConnectedEv")
+        if ps_init and ps_setp and ps_extc:
+            key_offs: dict[str, int] = {}
+            init_fo = fk.va_to_off(ps_init)
+            last_str: str | None = None
+            for off in range(0, 0x240, 4):
+                w = struct.unpack_from("<I", fk.buf, init_fo + off)[0]
+                pc = ps_init + off
+                if (w & 0x9F00001F) == 0x90000000 and off + 4 < 0x240:
+                    w2 = struct.unpack_from("<I", fk.buf, init_fo + off + 4)[0]
+                    if (w2 & 0xFFC003FF) == 0x91000000:
+                        imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 0x3)
+                        if imm & (1 << 20):
+                            imm -= 1 << 21
+                        sva = (pc & ~0xFFF) + (imm << 12) + ((w2 >> 10) & 0xFFF)
+                        sfo = fk.va_to_off(sva)
+                        if sfo is not None and 0 <= sfo < len(fk.buf):
+                            end = fk.buf.find(b"\x00", sfo, sfo + 64)
+                            if end > sfo:
+                                last_str = bytes(fk.buf[sfo:end]).decode("ascii", "ignore")
+                elif (w & 0xFFC003FF) == 0xF9000260 and last_str:
+                    field_off = ((w >> 10) & 0xFFF) * 8
+                    if 0x98 <= field_off <= 0x130:
+                        key_offs[last_str] = field_off
+                    last_str = None
+
+            def _scan_ps_block(start_va: int, end_va: int) -> dict[int, int]:
+                fn_by_key: dict[int, int] = {}
+                cur_fn: int | None = None
+                cur_keys: set[int] = set()
+
+                def _flush() -> None:
+                    if cur_fn is not None and len(cur_keys) == 1:
+                        koff = next(iter(cur_keys))
+                        fn_by_key.setdefault(koff, cur_fn)
+
+                sfo = fk.va_to_off(start_va)
+                for off in range(0, end_va - start_va, 4):
+                    w = struct.unpack_from("<I", fk.buf, sfo + off)[0]
+                    if w == 0xD503237F:  # pacibsp
+                        _flush()
+                        cur_fn = start_va + off
+                        cur_keys = set()
+                    elif cur_fn is not None and (w & 0xFFC00000) == 0xF9400000:
+                        rn = (w >> 5) & 31
+                        imm = ((w >> 10) & 0xFFF) * 8
+                        if rn in (0, 19, 20) and 0x98 <= imm <= 0x120:
+                            cur_keys.add(imm)
+                _flush()
+                return fn_by_key
+
+            setters = _scan_ps_block(ps_setp + 4, ps_extc)
+            getters = _scan_ps_block(ps_extc + 4, ps_extc + 0x900)
+            for sym_name, (kind, key_name) in ps_need.items():
+                if sym_name in symbols:
+                    continue
+                koff = key_offs.get(key_name)
+                if koff is None:
+                    continue
+                va = (setters if kind == "setter" else getters).get(koff)
+                if va is not None:
+                    symbols[sym_name] = va
+                    if verbose:
+                        print(f"[kextport] anchored {sym_name} -> {va:#x} (key {key_name} @ +{koff:#x})")
+
+    # Dynamically anchor duplicate-body endian involutions in AppleDiskImagesKernelBacked
+    # (BigToHost and HostToBig have identical 84-byte rev32/rev64 bodies, so symmap's
+    # unique-hash pass skips them; needed by AppleDiskImagesSparseDiskImage.kext).
+    di_need = (
+        "_DI_SparseFileHeaderNode_BigToHost",
+        "_DI_SparseFileHeaderNode_HostToBig",
+        "_DI_SparseFileIndexNode_BigToHost",
+        "_DI_SparseFileIndexNode_HostToBig",
+    )
+    if any(k not in symbols for k in di_need) and "com.apple.driver.DiskImages.KernelBacked" in fk.entries:
+        kb_seg = fk.entries["com.apple.driver.DiskImages.KernelBacked"].segments["__TEXT_EXEC"]
+        kb_bytes = bytes(fk.buf[kb_seg.fileoff : kb_seg.fileoff + kb_seg.filesize])
+        # First 32 bytes uniquely identify the HeaderNode vs IndexNode rev32/rev/rev64 swapper.
+        for pair_syms, pat_hex in (
+            (
+                ("_DI_SparseFileHeaderNode_BigToHost", "_DI_SparseFileHeaderNode_HostToBig"),
+                "5f2403d50000c03d0008206e0000803d081040b90809c05a081000b90040c13c",
+            ),
+            (
+                ("_DI_SparseFileIndexNode_BigToHost", "_DI_SparseFileIndexNode_HostToBig"),
+                "5f2403d5000040fd0008202e000000fd080840b90809c05a080800b908c040f8",
+            ),
+        ):
+            pat = bytes.fromhex(pat_hex)
+            hits: list[int] = []
+            pos = 0
+            while True:
+                idx = kb_bytes.find(pat, pos)
+                if idx == -1:
+                    break
+                hits.append(kb_seg.vmaddr + idx)
+                pos = idx + 4
+            if len(hits) >= 1:
+                for i, sn in enumerate(pair_syms):
+                    if sn not in symbols:
+                        va = hits[i] if i < len(hits) else hits[0]
+                        symbols[sn] = va
+                        if verbose:
+                            print(f"[kextport] anchored {sn} -> {va:#x}")
+
+    # Dynamically anchor 4 trivial SCSITask leaf accessors in IOSCSIArchitectureModelFamily
+    # (needed by SCSITaskUserClient.kext for external USB/UAS SMART & SCSI pass-through).
+    scsi_need = (
+        ("__ZN8SCSITask13GetDataBufferEv", "5f2403d5003040f9c0035fd6"),
+        ("__ZN8SCSITask20GetAutoSenseDataSizeEv", "5f2403d500484339c0035fd6"),
+        ("__ZN8SCSITask28SetApplicationLayerReferenceEPv", "5f2403d5017c00f920008052c0035fd6"),
+        ("__ZN8SCSITask28GetApplicationLayerReferenceEv", "5f2403d5007c40f9c0035fd6"),
+    )
+    if (
+        any(sn not in symbols for sn, _ in scsi_need)
+        and "com.apple.iokit.IOSCSIArchitectureModelFamily" in fk.entries
+    ):
+        scsi_seg = fk.entries["com.apple.iokit.IOSCSIArchitectureModelFamily"].segments["__TEXT_EXEC"]
+        scsi_bytes = bytes(fk.buf[scsi_seg.fileoff : scsi_seg.fileoff + scsi_seg.filesize])
+        for sn, pat_hex in scsi_need:
+            if sn in symbols:
+                continue
+            idx = scsi_bytes.find(bytes.fromhex(pat_hex))
+            if idx != -1:
+                va = scsi_seg.vmaddr + idx
+                symbols[sn] = va
+                if verbose:
+                    print(f"[kextport] anchored {sn} -> {va:#x}")
+
     global_vcall_map = _build_global_vcall_map(kdk_root, fk=fk)
     # Pre-collect all exported symbols (including _RESERVED*) across the ported batch so
     # _prepare_kext keeps _RESERVED* vtable slots inherited from a ported base class.
@@ -1314,6 +1648,21 @@ def port_kexts(
                     ro_p.append([f"{bid}.__TEXT", lo, hi - lo])
             if eseg is not None:
                 lo, hi = _align_up(eseg.vmaddr, ADRP_ALIGN), _align_down(eseg.vmaddr + eseg.vmsize, ADRP_ALIGN)
+                # Exclude any range already claimed by earlier kernel caves (e.g. rosetta_cave,
+                # sysv_shm_cave, arm64_emu_fhm_cave). Sort by start VA so multiple interior
+                # exclusions in the same reclaimed kext pool never overlap.
+                for alo, ahi in sorted(getattr(fk, "_allocated_caves", ())):
+                    if not (ahi <= lo or alo >= hi):
+                        alo_a = _align_down(alo, ADRP_ALIGN)
+                        ahi_a = _align_up(ahi, ADRP_ALIGN)
+                        if alo_a <= lo:
+                            lo = max(lo, ahi_a)
+                        elif ahi_a >= hi:
+                            hi = min(hi, alo_a)
+                        else:
+                            if alo_a > lo:
+                                rox_p.append([f"{bid}.__TEXT_EXEC", lo, alo_a - lo])
+                            lo = ahi_a
                 if hi > lo:
                     rox_p.append([f"{bid}.__TEXT_EXEC", lo, hi - lo])
         return ro_p, rox_p
@@ -1476,6 +1825,33 @@ def port_kexts(
         entry_dict["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
         if pk.name in AUTO_START_KEXTS:
             entry_dict["OSBundleRequired"] = "Local-Root"
+            if not entry_dict.get("IOKitPersonalities"):
+                bid = entry_dict["CFBundleIdentifier"]
+                entry_dict["IOKitPersonalities"] = {
+                    bid: {
+                        "CFBundleIdentifier": bid,
+                        "CFBundleIdentifierKernel": bid,
+                        "IOClass": "IOService",
+                        "IOMatchCategory": bid,
+                        "IOProviderClass": "IOResources",
+                        "IOResourceMatch": "IOBSD",
+                    }
+                }
+        # Populate CFBundleIdentifier on any personality dict that omits it (e.g. AppleVPKeyStore,
+        # IOHIDPowerSource, AppleCallbackPowerSource, AppleUSBEEM, AppleUSBWCM), matching kmutil
+        # prelinked kernelcache output (100% of stock personalities carry CFBundleIdentifier)
+        # while preserving explicit cross-kext publishers via setdefault.
+        pers = entry_dict.get("IOKitPersonalities")
+        if isinstance(pers, dict):
+            norm_pers = {}
+            for pn, pv in pers.items():
+                if isinstance(pv, dict):
+                    pv_copy = dict(pv)
+                    pv_copy.setdefault("CFBundleIdentifier", pk.bundle_id)
+                    norm_pers[pn] = pv_copy
+                else:
+                    norm_pers[pn] = pv
+            entry_dict["IOKitPersonalities"] = norm_pers
         # Strip stubbed-out dependencies (e.g. AppleVirtualPlatform, IOHIDSystem, triggers) absent
         # from stock __PRELINK_INFO so OSKext::resolveDependencies starts the kext cleanly.
         libs = entry_dict.get("OSBundleLibraries")
@@ -2093,7 +2469,26 @@ def verify_kextport(fk: FilesetKernel, ported_names: list[str] | None = None) ->
     s_pt = fk.segments_by_name["__PRELINK_TEXT"]
     s_te = fk.segments_by_name["__TEXT_EXEC"]
     pl = plistlib.loads(bytes(buf[s_pi.fileoff : s_pi.fileoff + s_pi.filesize]).rstrip(b"\x00"))
-    bids = {d.get("CFBundleIdentifier") for d in pl["_PrelinkInfoDictionary"]}
+    bid_list = [d.get("CFBundleIdentifier") for d in pl["_PrelinkInfoDictionary"] if d.get("CFBundleIdentifier")]
+    bids = set(bid_list)
+    assert len(bids) == len(bid_list), (
+        f"Duplicate CFBundleIdentifier in __PRELINK_INFO: "
+        f"{sorted({b for b in bid_list if bid_list.count(b) > 1})}"
+    )
+    # Guard against macOS vs embedded-iPadOS duplicate OSMetaClass kext pairs
+    # (e.g. com.apple.driver.mDNSOffloadUserClient vs ...-Embedded, or
+    # com.apple.macos.driver.AppleUSBEthernetHost vs com.apple.driver.AppleUSBEthernetHost).
+    for b in sorted(bids):
+        if f"{b}-Embedded" in bids:
+            raise AssertionError(
+                f"Duplicate macOS/embedded kext pair in __PRELINK_INFO: {b} and {b}-Embedded"
+            )
+        if b.startswith("com.apple.macos.driver."):
+            alt = "com.apple.driver." + b[len("com.apple.macos.driver.") :]
+            if alt in bids:
+                raise AssertionError(
+                    f"Duplicate macOS/iPadOS driver pair in __PRELINK_INFO: {b} and {alt}"
+                )
     bpaths = {d.get("_PrelinkBundlePath", "") for d in pl["_PrelinkInfoDictionary"]}
     if ported_names:
         for nm in ported_names:
@@ -2102,6 +2497,17 @@ def verify_kextport(fk: FilesetKernel, ported_names: list[str] | None = None) ->
             )
     for d in pl["_PrelinkInfoDictionary"]:
         bid = d.get("CFBundleIdentifier")
+        bpath = d.get("_PrelinkBundlePath", "")
+        if ported_names and any(f"/{nm}.kext" in bpath for nm in ported_names):
+            libs = d.get("OSBundleLibraries") or {}
+            miss_libs = [k for k in libs if k not in bids]
+            assert not miss_libs, f"Ported kext {bid} references missing OSBundleLibraries: {miss_libs}"
+            for pn, pv in (d.get("IOKitPersonalities") or {}).items():
+                if isinstance(pv, dict):
+                    pbid = pv.get("CFBundleIdentifier")
+                    assert pbid and pbid in bids, (
+                        f"Ported kext {bid} personality {pn!r} has missing/unknown CFBundleIdentifier={pbid!r}"
+                    )
         if bid and bid in fk.entries:
             ent = fk.entries[bid]
             magic = struct.unpack_from("<I", buf, ent.fileoff)[0]
@@ -2121,14 +2527,13 @@ def verify_kextport(fk: FilesetKernel, ported_names: list[str] | None = None) ->
 
 
 if __name__ == "__main__":
-    import os
     import sys
-    from patcher.config import get_scratch_dir
 
     scratch = get_scratch_dir()
-    kc_in = Path(sys.argv[1]) if len(sys.argv) > 1 else scratch / "fw/dec/ipad_24C69/kernelcache.release.ipad8b.decompressed"
+    _, default_ib, _ = get_release_builds()
+    kc_in = Path(sys.argv[1]) if len(sys.argv) > 1 else scratch / f"fw/dec/ipad_{default_ib}/kernelcache.release.ipad8b.decompressed"
     names = sys.argv[2].split(",") if len(sys.argv) > 2 else ["IOBluetoothFamily", "AppleVPCredentialManager"]
-    sym_p = Path(os.environ.get("MACOSONIPAD_SYMMAP") or (scratch / "symmap_24C69_ipad8b.json"))
+    sym_p = resolve_symmap_path(kc_in)
     fk = FilesetKernel.from_file(kc_in)
     res = port_kexts(fk, names, symmap_path=sym_p, verbose=True)
     ver = verify_kextport(fk, names)

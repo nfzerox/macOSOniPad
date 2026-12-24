@@ -1,13 +1,15 @@
 """Apple Static TrustCache v1 / v2 parser, merger, and generator.
 
-Merges macOS 27.3 (26C60) static trustcaches (System + SystemOS + AppOS) plus
-cdhashes of any transplanted/patched binaries (e.g. AGXMetalA12, libagxa12_macos_glue.dylib,
-absentd, patched DSC subcaches .01/.05) into a single sorted TrustCache v2 binary ready for IMG4 rtsc wrapping.
+Merges macOS static trustcaches (System + SystemOS + AppOS) plus iPadOS firmware
+trustcaches and cdhashes of any transplanted/patched binaries (single-arch or universal
+arm64e+arm64) into a single sorted TrustCache v2 binary ready for IMG4 rtsc wrapping.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
+import shutil
 import struct
 import subprocess
 import uuid
@@ -15,6 +17,11 @@ from pathlib import Path
 
 TC_V1_ENTRY_SIZE = 22  # 20B cdhash + 1B hash_type + 1B flags
 TC_V2_ENTRY_SIZE = 24  # 20B cdhash + 1B hash_type + 1B flags + 2B reserved
+FAT_MAGICS = (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+
+
+def _ipsw_bin() -> str:
+    return os.environ.get("IPSW") or shutil.which("ipsw") or "/opt/homebrew/bin/ipsw"
 
 
 def _extract_im4p_payload(path: Path) -> bytes:
@@ -32,7 +39,7 @@ def _extract_im4p_payload(path: Path) -> bytes:
     with tempfile.TemporaryDirectory() as td:
         out_p = Path(td) / "tc.raw"
         subprocess.run(
-            ["ipsw", "img4", "im4p", "extract", str(path), "-o", str(out_p)],
+            [_ipsw_bin(), "img4", "im4p", "extract", str(path), "-o", str(out_p)],
             capture_output=True,
             check=True,
         )
@@ -61,14 +68,13 @@ def parse_trustcache(path: str | Path) -> dict[bytes, tuple[int, int]]:
     return out
 
 
-def compute_macho_cdhash(path: str | Path) -> bytes:
-    """Compute SHA-256 truncated 20-byte cdhash of a signed Mach-O via codesign."""
-    res = subprocess.run(
-        ["/usr/bin/codesign", "-dvvv", str(path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+def compute_macho_cdhash(path: str | Path, arch: str | None = None) -> bytes:
+    """Compute SHA-256 truncated 20-byte cdhash of a signed Mach-O (optionally for one fat slice)."""
+    cmd = ["/usr/bin/codesign"]
+    if arch:
+        cmd.append(f"--arch={arch}")
+    cmd.extend(["-dvvv", str(path)])
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     for line in (res.stderr + "\n" + res.stdout).splitlines():
         if line.startswith("CDHash="):
             h = bytes.fromhex(line.split("=", 1)[1].strip())
@@ -76,6 +82,26 @@ def compute_macho_cdhash(path: str | Path) -> bytes:
                 raise ValueError(f"Unexpected CDHash length for {path}: {len(h)}")
             return h
     raise RuntimeError(f"CDHash not found in codesign output for {path}")
+
+
+def compute_macho_cdhashes(path: str | Path) -> list[bytes]:
+    """Return unique 20-byte SHA-256 cdhashes across all slices of a thin or universal Mach-O."""
+    p = Path(path)
+    magic = p.read_bytes()[:4] if p.is_file() else b""
+    if magic in FAT_MAGICS:
+        lipo = subprocess.run(["/usr/bin/lipo", "-archs", str(p)], capture_output=True, text=True)
+        if lipo.returncode == 0:
+            hashes: list[bytes] = []
+            for arch in lipo.stdout.strip().split():
+                try:
+                    h = compute_macho_cdhash(p, arch=arch)
+                except subprocess.CalledProcessError:
+                    continue
+                if h not in hashes:
+                    hashes.append(h)
+            if hashes:
+                return hashes
+    return [compute_macho_cdhash(p)]
 
 
 def build_trustcache_v2(
@@ -112,7 +138,8 @@ def merge_trustcaches(
     for p in tc_paths:
         merged.update(parse_trustcache(p))
     for b in extra_binaries or []:
-        merged[compute_macho_cdhash(b)] = (2, 0)  # SHA-256, flags=0
+        for h in compute_macho_cdhashes(b):
+            merged[h] = (2, 0)  # SHA-256, flags=0
     for h in extra_cdhashes or []:
         if len(h) != 20:
             raise ValueError(f"Expected 20-byte cdhash, got {len(h)} bytes")

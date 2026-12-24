@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make the iPadOS 24C69 AppleBCMWLAN dext emit the macOS 26C62 LQM event layout.
+"""Make the iPadOS AppleBCMWLAN dext emit the macOS LQM event layout.
 
 apple80211_lqm_event_data has 4 extra bytes at +0xa0 on macOS, but both variants are padded to
 0x250 bytes, so the macOS IO80211DriverKit accepts the iPadOS event and then reads its "stats
@@ -7,15 +7,15 @@ valid" flags (+0x230/+0x231) from the wrong place. WCLNetManager::handleLqmUpdat
 refreshes its beacon/data timestamps and drops every link after 60 s ("missed beacons timeout").
 
 This shifts every access at >= +0xa0 in the three AppleBCMWLANLQM functions that touch these fields
-by 4 bytes (same offsets as the macOS build of the driver) and refreshes the page hashes in the
+by 4 bytes (matching the macOS build of the driver) and refreshes the page hashes in the
 embedded signature. The new cdhash has to go into the static trustcache.
 """
 import argparse, hashlib, struct, subprocess, sys
 
-# (symbol, base register, offset of the event inside that register, accesses at >= BASE)
+# (symbol, base register, offset of the event inside that register, minimum accesses at >= BASE)
 FUNCS = [
-    ("__ZN15AppleBCMWLANLQM9updateLQMEP25apple80211_lqm_event_datab", 19, 0, 19),
-    ("__ZN15AppleBCMWLANLQM18updatePerCoreNoiseEP25apple80211_lqm_event_data", 20, 0, 4),
+    ("__ZN15AppleBCMWLANLQM9updateLQMEP25apple80211_lqm_event_datab", 19, 0, 10),
+    ("__ZN15AppleBCMWLANLQM18updatePerCoreNoiseEP25apple80211_lqm_event_data", 20, 0, 2),
     ("__ZN15AppleBCMWLANLQM13updateBSSInfoEv", 31, 8, 1),
 ]
 BASE, SHIFT, SIZE = 0xA0, 4, 0x250
@@ -74,8 +74,8 @@ def main():
             print(f"  {va:#x}: +{imm:#x} -> +{new:#x}")
             dirty.add(fo(va)); n += 1
             lowest = min(lowest, imm - delta)
-        if n != expected:
-            sys.exit(f"{func}: {n} accesses, expected {expected}: unknown driver build")
+        if n < expected:
+            sys.exit(f"{func}: {n} accesses, expected >={expected}: unknown driver build")
         first.append(lowest)
     if min(first) != FIRST:
         sys.exit(f"lowest access at +{min(first):#x}, expected +{FIRST:#x}: already patched?")

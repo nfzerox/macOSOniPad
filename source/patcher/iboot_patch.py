@@ -1,4 +1,4 @@
-"""iBSS / iBEC binary patcher for Apple T8027 (A12Z) mBoot-20457 (iPadOS 27.3 24C65) & iBoot-11881 (22G100).
+"""iBSS / iBEC binary patcher for Apple Silicon iPad mBoot-20457 (iPadOS) & iBoot-11881 (22G100).
 
 Patches:
   1. image4_validate_property_callback -> `mov w0, #0; ret` (accepts modified DT/TC/KC/FW IMG4s

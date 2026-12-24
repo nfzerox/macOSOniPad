@@ -1,0 +1,42 @@
+{
+  "features" : [
+    "specular-location"
+  ],
+  "fill" : "system-light",
+  "groups" : [
+    {
+      "blur-material" : 0.25,
+      "layers" : [
+        {
+          "fill" : {
+            "linear-gradient" : [
+              "extended-srgb:0.22000,0.26000,0.32000,1.00000",
+              "extended-srgb:0.11000,0.13500,0.17500,1.00000"
+            ]
+          },
+          "glass" : true,
+          "image-name" : "keyboard.svg",
+          "name" : "Keyboard Symbol"
+        }
+      ],
+      "name" : "Keyboard",
+      "refractivity" : {
+        "depth" : 0,
+        "enabled" : false,
+        "strength" : 0.5
+      },
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.42
+      },
+      "specular" : "inside",
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.22
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}

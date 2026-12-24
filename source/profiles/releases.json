@@ -1,13 +1,83 @@
 {
-  "default_profile": "macos27.3",
+  "default_profile": "macos27.3.1",
   "profiles": {
+    "macos27.3.1": {
+      "description": "macOS 27.3.1 (26C91) paired with iPadOS 27.3.1 (24C101) on A12Z/A13 and iPadOS 26.7.5 (23H250) on A12X/A12",
+      "macos": {
+        "version": "27.3.1",
+        "build": "26C91",
+        "lookup_device": "VirtualMac2,1",
+        "url": "https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw",
+        "kdk_url": "https://github.com/dortania/KdkSupportPkg/releases/download/26C91/Kernel_Debug_Kit_27.3.1_build_26C91.dmg"
+      },
+      "families": {
+        "a12z": {
+          "version": "27.3.1",
+          "build": "24C101",
+          "lookup_device": "iPad8,9",
+          "fw_subdir": "ipad_{build}",
+          "dec_subdir": "ipad_{build}",
+          "kernel_candidates": [
+            "dec/ipad_{build}/kernelcache.release.ipad8b.decompressed",
+            "ipad_{build}/{build}__*/kernelcache.release.iPad8,9*"
+          ],
+          "url": "https://updates.cdn-apple.com/2026FallFCS/7e2f5792-ed13-4d29-93b1-804ab4d941ac/iPad_Pro_A12X_A12Z_27.3.1_24C101_Restore.ipsw"
+        },
+        "a12x": {
+          "version": "26.7.5",
+          "build": "23H250",
+          "lookup_device": "iPad8,1",
+          "fw_subdir": "a12x_{build}",
+          "dec_subdir": "a12x_{build}",
+          "kernel_from_family": "a12z",
+          "url": "https://updates.cdn-apple.com/2026FallFCS/f7289698-48a9-446b-83a1-0d6ee623307d/iPad_Pro_A12X_26.7.5_23H250_Restore.ipsw"
+        },
+        "a12_spring2019": {
+          "version": "26.7.5",
+          "build": "23H250",
+          "lookup_device": "iPad11,1",
+          "fw_subdir": "a12_spring2019_{build}",
+          "dec_subdir": "a12_{build}",
+          "kernel_candidates": [
+            "a12_spring2019_{build}/{build}__*/kernelcache.release.iPad11,1*",
+            "dec/a12_{build}/kernelcache.release.iPad11,1*"
+          ],
+          "url": "https://updates.cdn-apple.com/2026FallFCS/eec76c7f-9582-44d4-82f2-d72876f3055d/iPad_Spring_2019_26.7.5_23H250_Restore.ipsw"
+        },
+        "a12_102": {
+          "version": "26.7.5",
+          "build": "23H250",
+          "lookup_device": "iPad11,6",
+          "fw_subdir": "a12_102_{build}",
+          "dec_subdir": "a12_{build}",
+          "kernel_candidates": [
+            "a12_102_{build}/{build}__*/kernelcache.release.iPad11,6*",
+            "dec/a12_{build}/kernelcache.release.iPad11,6*"
+          ],
+          "url": "https://updates.cdn-apple.com/2026FallFCS/35e69f86-ca64-4691-9930-3ff272fc285f/iPad_10.2_2020_26.7.5_23H250_Restore.ipsw"
+        },
+        "a13": {
+          "version": "27.3.1",
+          "build": "24C101",
+          "lookup_device": "iPad12,1",
+          "fw_subdir": "a13_{build}",
+          "dec_subdir": "a13_{build}",
+          "kernel_candidates": [
+            "a13_{build}/{build}__*/kernelcache.release.iPad12,1*",
+            "dec/a13_{build}/kernelcache.release.iPad12,1*"
+          ],
+          "url": "https://updates.cdn-apple.com/2026FallFCS/85c64856-b2bc-4786-aea2-6a5f63233d8b/iPad_10.2_2021_27.3.1_24C101_Restore.ipsw"
+        }
+      }
+    },
     "macos27.3": {
       "description": "macOS 27.3 (26C62) paired with iPadOS 27.3 (24C69) on A12Z/A13 and iPadOS 26.7.4 (23H226) on A12X/A12",
       "macos": {
         "version": "27.3",
         "build": "26C62",
         "lookup_device": "VirtualMac2,1",
-        "url": "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw"
+        "url": "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw",
+        "kdk_url": "https://github.com/dortania/KdkSupportPkg/releases/download/26C62/Kernel_Debug_Kit_27.3_build_26C62.dmg"
       },
       "families": {
         "a12z": {

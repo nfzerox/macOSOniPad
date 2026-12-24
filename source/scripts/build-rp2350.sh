@@ -198,7 +198,7 @@ if [ -z "$TOOLCHAIN" ]; then
     case "$HOST_ARCH" in
         arm64)  ARM_ARCH="darwin-arm64" ;;
         x86_64) ARM_ARCH="darwin-x86_64" ;;
-        *) echo "ERROR: Unsupported host architecture: $HOST_ARCH" >&2; exit 1 ;;
+        *) echo "Error: Unsupported host architecture: $HOST_ARCH" >&2; exit 1 ;;
     esac
     TARBALL="arm-gnu-toolchain-${ARM_GCC_VER}-${ARM_ARCH}-arm-none-eabi.tar.xz"
     URL="https://developer.arm.com/-/media/Files/downloads/gnu/${ARM_GCC_VER}/binrel/${TARBALL}"
@@ -214,14 +214,14 @@ if [ -z "$TOOLCHAIN" ]; then
 fi
 
 if [ ! -x "$TOOLCHAIN/bin/arm-none-eabi-gcc" ]; then
-    echo "ERROR: arm-none-eabi-gcc not found under $TOOLCHAIN/bin" >&2
+    echo "Error: arm-none-eabi-gcc not found under $TOOLCHAIN/bin" >&2
     exit 1
 fi
 
 GCC_VER_STR="$("$TOOLCHAIN/bin/arm-none-eabi-gcc" --version | head -n 1)"
 echo "[*] Toolchain: $GCC_VER_STR ($TOOLCHAIN)"
 if [[ "$GCC_VER_STR" != *"15.2"* ]] && [ "${ALLOW_UNVERIFIED_GCC:-0}" != "1" ]; then
-    echo "ERROR: Refusing to build with unverified compiler: $GCC_VER_STR" >&2
+    echo "Error: Refusing to build with unverified compiler: $GCC_VER_STR" >&2
     echo "       GCC 16.x breaks RP2350 PIO/USB timing (stalls on solid blue LED)." >&2
     echo "       Unset PICO_TOOLCHAIN_PATH to auto-fetch pinned 15.2.rel1, or set ALLOW_UNVERIFIED_GCC=1." >&2
     exit 1

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Extract, uncache (slideInfo v5 + LC_DYLD_CHAINED_FIXUPS + ObjC localization),
 # and retag a Darwin 27 iPadOS dyld_shared_cache image into a standalone loadable
-# macOS 27.3 arm64e Mach-O binary.
+# macOS arm64e Mach-O binary.
 #
 # Attribution: Uses MIT-licensed Darwin 27 DyldExtractor patches and uncache.py
 # from VirtualMacOniPad (nfzerox/VirtualMacOniPad + liukaixiang817 codex/beta11-release),
-# extended for iPadOS 27.3 (24C69) __objc_opt_ro + direct adrp/add/br branch islands
+# extended for iPadOS __objc_opt_ro + direct adrp/add/br branch islands
 # + objc_class.cache._originalPreoptCache (div=0x9cff) zeroing.
 #
 # Usage:
@@ -39,7 +39,7 @@ bootstrap_venv() {
         fi
     done
     if [ -z "$py312" ]; then
-        echo "ERROR: python3.12 is required for DyldExtractor 2.2.2 (install via 'brew install python@3.12')" >&2
+        echo "Error: python3.12 is required for DyldExtractor 2.2.2 (install via 'brew install python@3.12')" >&2
         exit 1
     fi
     echo "[uncache] Bootstrapping $VENV with $py312..."
@@ -59,13 +59,15 @@ bootstrap_venv() {
         dyldextractor-2.2.2-ipad-objc-opt-ro.patch; do
         patch -d "$sp" -p1 -s < "$UNCACHE_DIR/patches/$p"
     done
+}
 
+ensure_ipsw_a2sb() {
     if command -v go >/dev/null 2>&1 && [ ! -x "$VENV/bin/ipsw-a2sb" ]; then
         echo "[uncache] Building single-open ipsw-a2sb helper..."
         local gosrc
         gosrc="$(mktemp -d /tmp/ipsw_a2sb_build.XXXXXX)"
         trap 'rm -rf "$gosrc"' RETURN
-        git -C "$gosrc" init --quiet
+        git init --quiet "$gosrc"
         git -C "$gosrc" fetch --quiet --depth 1 https://github.com/blacktop/ipsw.git b7229017247457d7cf310c942dd9910e485624b3
         git -C "$gosrc" checkout --quiet FETCH_HEAD
         cp "$UNCACHE_DIR/dyld_a2sb.go" "$gosrc/cmd/ipsw/cmd/dyld/dyld_a2sb.go"
@@ -76,6 +78,7 @@ bootstrap_venv() {
 if [ ! -x "$VENV/bin/dyldex" ]; then
     bootstrap_venv
 fi
+ensure_ipsw_a2sb
 
 WORK="$(mktemp -d /tmp/macosonipad_uncache_work.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
@@ -99,9 +102,9 @@ VZ_A2S_CACHE="$A2S_CACHE" \
 
 mkdir -p "$(dirname "$OUT_MACHO")"
 if [ -n "${RETAG_ARGS[*]-}" ]; then
-    python3 "$REPO/tools/retag_macos_macho.py" "${RETAG_ARGS[@]}" -o "$OUT_MACHO" "$WORK/uncached.macho"
+    "$VENV/bin/python3" "$REPO/tools/retag_macos_macho.py" "${RETAG_ARGS[@]}" -o "$OUT_MACHO" "$WORK/uncached.macho"
 else
-    python3 "$REPO/tools/retag_macos_macho.py" -o "$OUT_MACHO" "$WORK/uncached.macho"
+    "$VENV/bin/python3" "$REPO/tools/retag_macos_macho.py" -o "$OUT_MACHO" "$WORK/uncached.macho"
 fi
 
 xcrun dyld_info -validate_only "$OUT_MACHO" >/dev/null

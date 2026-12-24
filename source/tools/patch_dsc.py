@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dynamic, build-agnostic in-place patcher for macOS 27.3 (26Cxx) dyld_shared_cache subcaches.
+"""Dynamic, build-agnostic in-place patcher for macOS dyld_shared_cache subcaches.
 
 Resolves every target function and instruction VA dynamically from the target DSC
 (no hardcoded build VAs!), verifies exact ARM64 pre-images, patches in-place,
@@ -10,14 +10,14 @@ and writes the updated 20-byte cdhashes for TrustCache v2 merging:
        Replace _OSAtomicFifoEnqueue & _OSAtomicFifoDequeue with self-contained per-queue
        ldaxr/stlxr spinlocks (68 B / 72 B) so iPadOS commpage_pfz_base == 0 never aborts.
   2. IOSurface.framework (subcache .01):
-       Shift 12 IOSurfaceRootUserClient selectors (26Cxx -> 24Cxx) and neutralize 3 macOS-only
+       Shift 12 IOSurfaceRootUserClient selectors (macOS -> iPadOS) and neutralize 3 macOS-only
        GPU-policy/origin calls (#43, #44, #46).
   3. IOGPU.framework (subcache .05):
        - _IOGPUDeviceCreateWithOptions: mov w8, #5 -> mov w8, #1 (clear bit 4)
        - _IOGPUDeviceGetSurfaceInfo: zero 16-byte out struct & return 0 (macOS-only sel 3)
-       - All 47 IOGPUDeviceUserClient selectors (26Cxx -> 24Cxx)
+       - All 47 IOGPUDeviceUserClient selectors (macOS -> iPadOS)
   4. IOAccelerator.framework (subcache .05):
-       - All 12 IOAccelDeviceUserClient / IOAccelSharedUserClient selectors (26Cxx -> 24Cxx)
+       - All 12 IOAccelDeviceUserClient / IOAccelSharedUserClient selectors (macOS -> iPadOS)
   5. libobjc.A.dylib + libswiftCore.dylib (subcache .01):
        - Narrow 47-bit ISA_MASK (#0x7ffffffffff8) -> 43-bit (#0x7fffffffff8) for A12/A13 T0SZ=21.
   6. SkyLight.framework (subcache .01):
@@ -45,6 +45,13 @@ and writes the updated 20-byte cdhashes for TrustCache v2 merging:
   9. CoreBrightness.framework (subcache .15):
        - -[KeyboardBacklight builtIn]: return 1 (YES) so Magic Keyboard backlight (IOAccessoryIDBusHIDDevice)
          is exposed as built-in to System Settings -> Keyboard and Control Center.
+  10. PhotoLibraryServicesCore.framework (subcache .13):
+       - _PLDeviceSupportsASTC: return 1 (YES) instead of macOS hardcoded 0.
+       - ___51+[PLDeviceConfiguration defaultDeviceConfiguration]_block_invoke: pass supportsASTC=YES.
+       - +[PLThumbnailManagerCore supportedThumbnailFormatIDsForDeviceConfiguration:]: route Mac
+         thumbnail selection to the native hardware ASTC format list [5005, 4531, 3316, 3355]
+         (MTLPixelFormatASTC_4x4_LDR = 204) instead of BC7 (152), which AGXA12/A13 do not support
+         and which causes Photos.app to abort in -[MTLTextureDescriptorInternal validateWithDevice:].
 """
 
 from __future__ import annotations
@@ -389,28 +396,40 @@ def _find_mov_w1_in_func(
     fn_name: str,
     sel: int,
     fallback_sel: int | None = None,
+    exclude_vas: set[int] | None = None,
 ) -> int:
     insns = funcs.get(fn_name)
     if not insns:
         raise LookupError(f"Function {fn_name} not found in extracted DSC image")
+    excl = exclude_vas or set()
 
     def _search(val: int) -> list[int]:
         want = f"mov\tw1, #{val:#x}"
-        idxs = [i for i, (_va, text) in enumerate(insns) if text == want]
-        if len(idxs) > 1:
-            # Disambiguate IOConnectCall*Method (4+ args) from 2-arg calls like os_log_type_enabled(log, 0x11)
-            filtered = []
-            for idx in idxs:
-                for j in range(idx + 1, min(len(insns), idx + 12)):
+        idxs = [i for i, (va, text) in enumerate(insns) if text == want and va not in excl]
+        # Filter to IOConnectCall*Method (6+ args, touches x2/w2..x7/w7 at the same call site)
+        # so 2-arg calls like os_log_type_enabled(log, 0x11) are never matched on fresh OR re-run passes.
+        arg_regs = ("\tw2,", "\tx2,", "\tw3,", "\tx3,", "\tw4,", "\tx4,", "\tw5,", "\tx5,", "\tw6,", "\tx6,", "\tw7,", "\tx7,")
+        filtered = []
+        for idx in idxs:
+            has_extra_args = False
+            for j in range(idx + 1, min(len(insns), idx + 14)):
+                t = insns[j][1]
+                if t.startswith(("bl\t", "b\t", "blr\t", "br\t")):
+                    break
+                if any(r in t for r in arg_regs):
+                    has_extra_args = True
+                    break
+            if not has_extra_args:
+                for j in range(idx - 1, max(-1, idx - 10), -1):
                     t = insns[j][1]
-                    if t.startswith("bl\t") or t.startswith("b\t"):
+                    if t.startswith(("bl\t", "b\t", "blr\t", "br\t", "cbz\t", "cbnz\t", "b.")):
                         break
-                    if any(r in t for r in ("\tw2,", "\tx2,", "\tw3,", "\tx3,", "\tw4,", "\tx4,", "\tx5,", "\tx6,", "\tx7,")):
-                        filtered.append(idx)
+                    if any(r in t for r in arg_regs):
+                        has_extra_args = True
                         break
-            if len(filtered) == 1:
-                idxs = filtered
-        return [insns[i][0] for i in idxs]
+            if has_extra_args:
+                filtered.append(idx)
+        return [insns[i][0] for i in filtered]
 
     hits = _search(sel)
     if not hits and fallback_sel is not None:
@@ -502,7 +521,7 @@ def patch_dsc_dir(
         raise FileNotFoundError(f"No dyld_shared_cache_arm64e* files found in {dsc_dir}")
     ref = ref_dsc if ref_dsc is not None else (dsc_dir / "dyld_shared_cache_arm64e")
 
-    print(f"Patching macOS 27.3 dyld_shared_cache subcaches in {dsc_dir} (dynamic VA resolution)...")
+    print(f"Patching macOS dyld_shared_cache subcaches in {dsc_dir} (dynamic VA resolution)...")
     dirty_by_file: dict[Path, set[int]] = {}
     meta_by_file = {p: (cs_off, cs_sz) for p, _maps, cs_off, cs_sz in subcaches}
     handles: dict[Path, object] = {}
@@ -556,8 +575,10 @@ def patch_dsc_dir(
 
         # 2. IOSurface.framework: 12 shifted selectors + 3 macOS-only BL neutralizations
         iso_funcs = _disasm_dsc_image(ref, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", ipsw)
+        iso_used: set[int] = set()
         for fn_name, mac_sel, ipad_sel in IOSURFACE_SELECTORS:
-            va = _find_mov_w1_in_func(iso_funcs, fn_name, mac_sel, fallback_sel=ipad_sel)
+            va = _find_mov_w1_in_func(iso_funcs, fn_name, mac_sel, fallback_sel=ipad_sel, exclude_vas=iso_used)
+            iso_used.add(va)
             patch_u32_va(va, enc_movz_w(1, mac_sel), enc_movz_w(1, ipad_sel), fn_name)
         print(f"  [OK] Patched all {len(IOSURFACE_SELECTORS)} IOSurfaceRootUserClient selectors")
         for fn_name, mac_sel, repl in IOSURFACE_MACONLY_BLS:
@@ -569,8 +590,10 @@ def patch_dsc_dir(
         iogpu_funcs = _disasm_dsc_image(ref, "/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU", ipsw)
         cwo_insns = iogpu_funcs["_IOGPUDeviceCreateWithOptions"]
         cwo_hits = [va for va, t in cwo_insns if t in ("mov\tw8, #0x5", "mov\tw8, #0x1")]
+        if not cwo_hits:
+            raise LookupError("Could not find `mov w8, #0x5/#0x1` in _IOGPUDeviceCreateWithOptions")
         # First `mov w8, #0x5` (or already-patched #0x1 at the same prologue offset before IOServiceOpen)
-        cwo_va = next(va for va, t in cwo_insns if t == "mov\tw8, #0x5") if any(t == "mov\tw8, #0x5" for _, t in cwo_insns) else cwo_hits[0]
+        cwo_va = next((va for va, t in cwo_insns if t == "mov\tw8, #0x5"), cwo_hits[0])
         patch_u32_va(cwo_va, enc_movz_w(8, 5), enc_movz_w(8, 1), "_IOGPUDeviceCreateWithOptions")
         print(f"  [OK] _IOGPUDeviceCreateWithOptions @ {cwo_va:#x}: type 5 -> 1")
 
@@ -598,20 +621,24 @@ def patch_dsc_dir(
         mark_dirty(p_gsi, foff_gsi, 12)
         print(f"  [OK] _IOGPUDeviceGetSurfaceInfo    @ {gsi_va:#x}: zero out16 + return 0")
 
+        iogpu_used: set[int] = set()
         for fn_name, mac_sel, ipad_sel in IOGPU_SELECTORS:
-            va = _find_mov_w1_in_func(iogpu_funcs, fn_name, mac_sel, fallback_sel=ipad_sel)
+            va = _find_mov_w1_in_func(iogpu_funcs, fn_name, mac_sel, fallback_sel=ipad_sel, exclude_vas=iogpu_used)
+            iogpu_used.add(va)
             patch_u32_va(va, enc_movz_w(1, mac_sel), enc_movz_w(1, ipad_sel), fn_name)
         print(f"  [OK] Patched all {len(IOGPU_SELECTORS)} IOGPUDeviceUserClient selectors")
 
         # 4. IOAccelerator.framework: 12 shifted selectors
         ioa_funcs = _disasm_dsc_image(ref, "/System/Library/PrivateFrameworks/IOAccelerator.framework/Versions/A/IOAccelerator", ipsw)
+        ioa_used: set[int] = set()
         for fn_name, mac_sel, ipad_sel in IOACCEL_SELECTORS:
-            va = _find_mov_w1_in_func(ioa_funcs, fn_name, mac_sel, fallback_sel=ipad_sel)
+            va = _find_mov_w1_in_func(ioa_funcs, fn_name, mac_sel, fallback_sel=ipad_sel, exclude_vas=ioa_used)
+            ioa_used.add(va)
             patch_u32_va(va, enc_movz_w(1, mac_sel), enc_movz_w(1, ipad_sel), fn_name)
         print(f"  [OK] Patched all {len(IOACCEL_SELECTORS)} IOAccelerator UserClient selectors")
 
         # 5. libobjc.A.dylib + libswiftCore.dylib: narrow 47-bit ISA/FAST_DATA mask
-        #    (#0x7ffffffffff8, bits 46..3) -> 43-bit (#0x7fffffffff8, bits 42..3) for A12/A12X/A12Z/A13
+        #    (#0x7ffffffffff8, bits 46..3) -> 43-bit (#0x7fffffffff8, bits 42..3) for 43-bit VA SoCs
         #    hardware where TCR_EL1.T0SZ=21 puts PAC signature bits in [55:43].
         for img_path in ("/usr/lib/libobjc.A.dylib", "/usr/lib/swift/libswiftCore.dylib"):
             t_start, t_end = _find_dsc_image_text_range(ref, subcaches, img_path)
@@ -622,6 +649,7 @@ def patch_dsc_dir(
             buf = bytearray(f_img.read(t_len))
             patched_cnt = 0
             already_cnt = 0
+            first_already_off: int | None = None
             for o in range(0, t_len, 4):
                 w = struct.unpack_from("<I", buf, o)[0]
                 op_masked = w & 0x9FFFFC00
@@ -631,12 +659,16 @@ def patch_dsc_dir(
                     mark_dirty(p_img, foff_img + o, 4)
                     patched_cnt += 1
                 elif op_masked == 0x927D9C00 and (w >> 24) in (0x92, 0xB2, 0xF2):
+                    if first_already_off is None:
+                        first_already_off = foff_img + o
                     already_cnt += 1
             if patched_cnt:
                 f_img.seek(foff_img)
                 f_img.write(buf)
                 print(f"  [OK] {Path(img_path).name:24s}: narrowed {patched_cnt} 47-bit ISA_MASK -> 43-bit (#0x7fffffffff8)")
             elif already_cnt:
+                assert first_already_off is not None
+                mark_dirty(p_img, first_already_off, 4)
                 print(f"  [SKIP] {Path(img_path).name:22s}: already 43-bit ({already_cnt} sites)")
             else:
                 raise LookupError(f"Found 0 47-bit ISA_MASK sites in {img_path} ({t_start:#x}..{t_end:#x})")
@@ -775,6 +807,18 @@ def patch_dsc_dir(
             for va, text in evg_insns
             if (m := re.match(r"mov\tx(\d+),\s*#0x3f70000000000000$", text))
         ]
+        if not site4_hits:
+            # Idempotent re-run when ref_dsc itself is already patched: match `mov xR, #1.0`
+            # immediately followed by `fmov dN, xR` + `fmul`.
+            for idx in range(len(evg_insns) - 2):
+                m = re.match(r"mov\tx(\d+),\s*#0x3ff0000000000000$", evg_insns[idx][1])
+                if m:
+                    r_num = int(m.group(1))
+                    if (
+                        re.match(rf"fmov\td\d+,\s*x{r_num}$", evg_insns[idx + 1][1])
+                        and evg_insns[idx + 2][1].startswith("fmul\t")
+                    ):
+                        site4_hits.append((evg_insns[idx][0], r_num))
         if len(site4_hits) != 1:
             raise LookupError(f"Expected 1 `mov xR, #0x3f70000000000000` in __EVGSetMouseLocation, found {len(site4_hits)}")
         site4_va, site4_reg = site4_hits[0]
@@ -812,6 +856,21 @@ def patch_dsc_dir(
                     tcc_site_va = tcc_insns[i + 1][0]
                     tcc_dst_reg = int(m_mv.group(1))
                     break
+                m_br = re.match(r"b\t(0x[0-9a-fA-F]+)$", tcc_insns[i + 1][1])
+                if m_br:
+                    cand_va = tcc_insns[i + 1][0]
+                    cand_tgt = int(m_br.group(1), 16)
+                    p_cand, _ = _locate_va(subcaches, cand_va)
+                    c_maps = next(maps for p, maps, _co, _cs in subcaches if p == p_cand)
+                    c_a, c_b, c_fo = next((a, b, fo) for a, b, fo in c_maps if a <= cand_va < b)
+                    if cand_tgt == c_b - 0x40:
+                        fh_c = get_fh(p_cand)
+                        fh_c.seek(c_fo + (cand_tgt - c_a))
+                        w_first = struct.unpack("<I", fh_c.read(4))[0]
+                        if (w_first & 0xFFFFFFE0) == 0xAA0003E0:
+                            tcc_site_va = cand_va
+                            tcc_dst_reg = w_first & 31
+                            break
         for i in range(len(tcc_insns) - 1):
             if tcc_insns[i][1] == "mov\tx0, x19" and tcc_insns[i + 1][1].startswith("ldp\tx29, x30,"):
                 tcc_epilogue_va = tcc_insns[i + 1][0]
@@ -852,7 +911,9 @@ def patch_dsc_dir(
         setp_insns = _disasm_dsc_func(ref, iokit_img, "_IOHIDSetParameter", ipsw)
         setcf_insns = _disasm_dsc_func(ref, iokit_img, "_IOHIDSetCFTypeParameter", ipsw)
 
-        def _find_ioconn_bypass(insns: list[tuple[int, str]], target_sym: str, fn_label: str) -> tuple[int, int, int]:
+        def _find_ioconn_bypass(
+            insns: list[tuple[int, str]], target_sym: str, fn_label: str, cave_tail_off: int
+        ) -> tuple[int, int, int]:
             site_va = reg = prop_va = None
             for i in range(1, len(insns)):
                 if re.match(r"bl\t_IOConnectGetService\b", insns[i][1]):
@@ -861,6 +922,21 @@ def patch_dsc_dir(
                         site_va = insns[i - 1][0]
                         reg = int(m_mv.group(1))
                         break
+                    m_br = re.match(r"b\t(0x[0-9a-fA-F]+)$", insns[i - 1][1])
+                    if m_br:
+                        cand_va = insns[i - 1][0]
+                        cand_tgt = int(m_br.group(1), 16)
+                        p_cand, _ = _locate_va(subcaches, cand_va)
+                        c_maps = next(maps for p, maps, _co, _cs in subcaches if p == p_cand)
+                        c_a, c_b, c_fo = next((a, b, fo) for a, b, fo in c_maps if a <= cand_va < b)
+                        if cand_tgt == c_b - cave_tail_off:
+                            fh_c = get_fh(p_cand)
+                            fh_c.seek(c_fo + (cand_tgt - c_a) + 8)
+                            w_mov = struct.unpack("<I", fh_c.read(4))[0]
+                            if (w_mov & 0xFFE0FFFF) == 0xAA0003E0:
+                                site_va = cand_va
+                                reg = (w_mov >> 16) & 31
+                                break
             for i in range(1, len(insns)):
                 if re.match(rf"bl\t{re.escape(target_sym)}\b", insns[i][1]):
                     for j in range(i - 1, max(-1, i - 5), -1):
@@ -885,7 +961,7 @@ def patch_dsc_dir(
             mark_dirty(p_file, cave_fo_addr, len(words) * 4)
 
         copy_site_va, copy_reg, copy_prop_va = _find_ioconn_bypass(
-            copy_insns, "_IOHIDEventSystemClientCopyProperty", "_IOHIDCopyHIDParameterFromEventSystem"
+            copy_insns, "_IOHIDEventSystemClientCopyProperty", "_IOHIDCopyHIDParameterFromEventSystem", 0x60
         )
         p_io, _ = _locate_va(subcaches, copy_site_va)
         io_maps = next(maps for p, maps, _co, _cs in subcaches if p == p_io)
@@ -910,7 +986,7 @@ def patch_dsc_dir(
         print(f"  [OK] IOKit CopyHIDParameter        @ {copy_site_va:#x} -> cave {cave_copy_va:#x} (handle=0 -> {copy_prop_va:#x})")
 
         set_site_va, set_reg, set_prop_va = _find_ioconn_bypass(
-            set_insns, "_IOHIDEventSystemClientSetProperty", "_IOHIDSetHIDParameterToEventSystem"
+            set_insns, "_IOHIDEventSystemClientSetProperty", "_IOHIDSetHIDParameterToEventSystem", 0x70
         )
         cave_set_va = io_rx_b - 0x70
         cave_set_fo = io_rx_fo + (cave_set_va - io_rx_a)
@@ -930,12 +1006,18 @@ def patch_dsc_dir(
         patch_u32_va(set_site_va, orig_set_mov, enc_b(set_site_va, cave_set_va), "_IOHIDSetHIDParameterToEventSystem")
         print(f"  [OK] IOKit SetHIDParameter         @ {set_site_va:#x} -> cave {cave_set_va:#x} (handle=0 -> {set_prop_va:#x})")
 
-        setp_bl_va = next((va for va, t in setp_insns if re.match(r"bl\t_IOConnectSetCFProperty\b", t)), None)
-        setcf_b_va = next((va for va, t in setcf_insns if re.match(r"b\t_IOConnectSetCFProperty\b", t)), None)
-        if setp_bl_va is None or setcf_b_va is None:
-            raise LookupError("Could not locate _IOConnectSetCFProperty calls in _IOHIDSetParameter / _IOHIDSetCFTypeParameter")
         cave_setprop_va = io_rx_b - 0x80
         cave_setprop_fo = io_rx_fo + (cave_setprop_va - io_rx_a)
+        setp_bl_va = next(
+            (va for va, t in setp_insns if re.match(r"bl\t_IOConnectSetCFProperty\b", t) or t == f"bl\t{cave_setprop_va:#x}"),
+            None,
+        )
+        setcf_b_va = next(
+            (va for va, t in setcf_insns if re.match(r"b\t_IOConnectSetCFProperty\b", t) or t == f"b\t{cave_setprop_va:#x}"),
+            None,
+        )
+        if setp_bl_va is None or setcf_b_va is None:
+            raise LookupError("Could not locate _IOConnectSetCFProperty calls in _IOHIDSetParameter / _IOHIDSetCFTypeParameter")
         p_sp, fo_sp = _locate_va(subcaches, setp_bl_va)
         p_scf, fo_scf = _locate_va(subcaches, setcf_b_va)
         fh_io = get_fh(p_sp)
@@ -991,6 +1073,77 @@ def patch_dsc_dir(
             f_kb.write(struct.pack("<II", *kb_new))
         mark_dirty(p_kb, foff_kb, 8)
         print(f"  [OK] CoreBrightness KB builtIn=1   @ {kb_va:#x} ({p_kb.name})")
+
+        # 10. PhotoLibraryServicesCore.framework (subcache .13): use native hardware ASTC
+        #     thumbnails (MTLPixelFormatASTC_4x4_LDR = 204) instead of macOS BC7 (152), which
+        #     AGXA12/A13 lack and which aborts Photos.app in validateWithDevice:.
+        plsc_img = "/System/Library/PrivateFrameworks/PhotoLibraryServicesCore.framework/Versions/A/PhotoLibraryServicesCore"
+        astc_insns = _disasm_dsc_func(ref, plsc_img, "_PLDeviceSupportsASTC", ipsw)
+        astc_va = astc_insns[0][0]
+        patch_u32_va(astc_va, 0x52800000, 0x52800020, "_PLDeviceSupportsASTC")
+
+        cfg_insns = _disasm_dsc_func(
+            ref,
+            plsc_img,
+            "___51+[PLDeviceConfiguration defaultDeviceConfiguration]_block_invoke",
+            ipsw,
+        )
+        cfg_mov_va = None
+        for i in range(len(cfg_insns) - 1):
+            if cfg_insns[i][1] in ("mov\tw3, #0x0", "mov\tw3, #0x1") and cfg_insns[i + 1][1].startswith("bl\t"):
+                cfg_mov_va = cfg_insns[i][0]
+                break
+        if cfg_mov_va is None:
+            raise LookupError("Could not locate supportsASTC mov w3, #0 in defaultDeviceConfiguration")
+        patch_u32_va(cfg_mov_va, 0x52800003, 0x52800023, "PLDeviceConfiguration supportsASTC")
+
+        thumb_insns = _disasm_dsc_func(
+            ref,
+            plsc_img,
+            "+[PLThumbnailManagerCore supportedThumbnailFormatIDsForDeviceConfiguration:]",
+            ipsw,
+        )
+        thumb_va_map = {va: text for va, text in thumb_insns}
+        thumb_site_va = None
+        thumb_astc_va = None
+        thumb_orig_w = None
+        for i, (va, text) in enumerate(thumb_insns):
+            m_cbz = re.match(r"cbz\tw0,\s*(0x[0-9a-fA-F]+)$", text)
+            if m_cbz:
+                pad_check_va = int(m_cbz.group(1), 16)
+                cand_astc_va = pad_check_va + 12
+                if (
+                    thumb_va_map.get(pad_check_va + 8, "").startswith("tbz\tw0, #0x0,")
+                    and thumb_va_map.get(cand_astc_va, "").startswith("adrp\tx20,")
+                ):
+                    thumb_site_va = va
+                    thumb_astc_va = cand_astc_va
+                    thumb_orig_w = enc_cbz_w(0, va, pad_check_va)
+                    break
+            m_b = re.match(r"b\t(0x[0-9a-fA-F]+)$", text)
+            if m_b and i > 0 and thumb_insns[i - 1][1].startswith("bl\t"):
+                cand_astc_va = int(m_b.group(1), 16)
+                if (
+                    thumb_va_map.get(cand_astc_va - 4, "").startswith("tbz\tw0, #0x0,")
+                    and thumb_va_map.get(cand_astc_va, "").startswith("adrp\tx20,")
+                ):
+                    thumb_site_va = va
+                    thumb_astc_va = cand_astc_va
+                    thumb_orig_w = enc_b(va, cand_astc_va)
+                    break
+        if thumb_site_va is None or thumb_astc_va is None or thumb_orig_w is None:
+            raise LookupError("Could not locate isMac->isPad ASTC branch in supportedThumbnailFormatIDsForDeviceConfiguration:")
+        patch_u32_va(
+            thumb_site_va,
+            thumb_orig_w,
+            enc_b(thumb_site_va, thumb_astc_va),
+            "PLThumbnailManagerCore ASTC formats",
+        )
+        p_plsc, _ = _locate_va(subcaches, thumb_site_va)
+        print(
+            f"  [OK] PhotoLibraryServicesCore ASTC @ {astc_va:#x}, {cfg_mov_va:#x}, "
+            f"{thumb_site_va:#x}->{thumb_astc_va:#x} ({p_plsc.name})"
+        )
     finally:
         for fh in handles.values():
             fh.close()
@@ -999,6 +1152,7 @@ def patch_dsc_dir(
     for p in sorted(dirty_by_file):
         cs_off, cs_sz = meta_by_file[p]
         h = _update_subcache_codesign(p, cs_off, cs_sz, dirty_by_file[p])
+        os.chmod(p, 0o755)
         res[p.name] = h.hex()
 
     out_file = cdhash_out or (dsc_dir / "patched_dsc_cdhashes.txt")
@@ -1008,7 +1162,7 @@ def patch_dsc_dir(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Dynamically patch macOS 27.3 DSC subcaches in-place")
+    ap = argparse.ArgumentParser(description="Dynamically patch macOS DSC subcaches in-place")
     ap.add_argument("dsc_dir", type=Path, help="Directory containing staged dyld_shared_cache_arm64e.*")
     ap.add_argument("--ref-dsc", type=Path, default=None, help="Full reference DSC (for --minimal-test subsets)")
     ap.add_argument("--cdhash-out", type=Path, default=None, help="Output file for updated 20-byte hex cdhashes")

@@ -1,5 +1,5 @@
 /*
- * xnu_parity_cave.c — macOS XNU parity helpers for iPadOS 27.3 (24C69) on A12Z
+ * xnu_parity_cave.c — macOS XNU parity helpers for iPadOS
  *
  * Lives in its own __TEXT_EXEC zero-padding cave alongside macos_compat_cave.c
  * (which is near the 12 KB ceiling of the largest single com.apple.kernel gap).
@@ -44,11 +44,11 @@ int cave_csrctl(void *p, void *uap, int32_t *retval) {
         int err = copyin(u_ptr, &mask, sizeof(mask));
         if (err) return err;
         if ((cfg & mask) != mask) return EPERM;
-    } else if (op == 1) {
+    } else if (op == 1 || (op == 2 && u_ptr)) {
         if (!u_ptr || u_sz != 4) return EINVAL;
         int err = copyout(&cfg, u_ptr, sizeof(cfg));
         if (err) return err;
-    } else {
+    } else if (op != 2) {
         return ENOSYS;
     }
     retval[0] = 0;
@@ -91,27 +91,47 @@ uint32_t cave_proc_read_task_asid(void *p, uint32_t cur_pid) {
 }
 
 /*
- * ABI translation shim for AppleAVDUserClient::createDecoder (selector 0).
+ * Dual-ABI dispatcher for AppleAVDUserClient::createDecoder (selector 0).
  *
- * macOS 27.3 (26C62) VTDecoderXPCService passes _sAppleAVDCreateDecoderIn = 464 B
- * (0x1d0) and expects _sAppleAVDCreateDecoderOut = 200 B (0xc8), whereas iPadOS 27.3
- * (24C69) AppleAVD expects 456 B (0x1c8) in and 192 B (0xc0) out (selectors 1..9 are
- * byte-for-byte identical). Compared directly against KDK AppleAVD:
- *   - Input:  macOS inserts 8 bytes at +0x130..+0x137 (u32 + bool + 3 pad)
- *   - Output: macOS inserts 8 bytes at +0xb4..+0xbb (two u32 flags, zeroed here)
+ * Hooked at `_createDecoder + 4` (right after `bti c`) with `sMethods[0]` sizes
+ * widened to `kIOUCVariableStructureSize` (`0xffffffff`):
+ *   - Native iPadOS `AVD.videodecoder` (`456 B` in / `192 B` out): zero-copy
+ *     passthrough straight into `k_avd_create_decoder`.
+ *   - Stock macOS `AppleVideoDecoder` (`464 B` in / `200 B` out): translates
+ *     macOS +8 B input (+0x130..+0x137) and +8 B output (+0xb4..+0xbb).
  */
-uint32_t cave_avd_create_decoder(void *target, const uint8_t *in_mac, uint8_t *out_mac) {
-    if (!in_mac || !out_mac) return 0xe00002c2u; /* kIOReturnBadArgument */
-    uint8_t in_ipad[456];
-    uint8_t out_ipad[192];
-    for (uint32_t i = 0; i < 0x130u; i++) in_ipad[i] = in_mac[i];
-    for (uint32_t i = 0; i < 456u - 0x130u; i++) in_ipad[0x130u + i] = in_mac[0x138u + i];
-    for (uint32_t i = 0; i < 192u; i++) out_ipad[i] = 0;
-    uint32_t rc = k_avd_create_decoder(target, in_ipad, out_ipad);
-    for (uint32_t i = 0; i < 0xb4u; i++) out_mac[i] = out_ipad[i];
-    for (uint32_t i = 0; i < 8u; i++) out_mac[0xb4u + i] = 0;
-    for (uint32_t i = 0; i < 192u - 0xb4u; i++) out_mac[0xbcu + i] = out_ipad[0xb4u + i];
-    return rc;
+struct avd_ext_args {
+    uint8_t        _pad0[0x30];
+    const uint8_t *structureInput;      /* +0x30 */
+    uint32_t       structureInputSize;  /* +0x38 */
+    uint32_t       _pad1;
+    uint8_t        _pad2[0x18];
+    uint8_t       *structureOutput;     /* +0x58 */
+    uint32_t       structureOutputSize; /* +0x60 */
+};
+
+uint32_t cave_avd_create_decoder(void *target, void *reference, const struct avd_ext_args *args) {
+    (void)reference;
+    if (!args || !args->structureInput || !args->structureOutput)
+        return 0xe00002c2u; /* kIOReturnBadArgument */
+    if (args->structureInputSize == 456u && args->structureOutputSize == 192u) {
+        return k_avd_create_decoder(target, (void *)args->structureInput, args->structureOutput);
+    }
+    if (args->structureInputSize == 464u && args->structureOutputSize == 200u) {
+        const uint8_t *in_mac = args->structureInput;
+        uint8_t *out_mac = args->structureOutput;
+        uint8_t in_ipad[456];
+        uint8_t out_ipad[192];
+        for (uint32_t i = 0; i < 0x130u; i++) in_ipad[i] = in_mac[i];
+        for (uint32_t i = 0; i < 456u - 0x130u; i++) in_ipad[0x130u + i] = in_mac[0x138u + i];
+        for (uint32_t i = 0; i < 192u; i++) out_ipad[i] = 0;
+        uint32_t rc = k_avd_create_decoder(target, in_ipad, out_ipad);
+        for (uint32_t i = 0; i < 0xb4u; i++) out_mac[i] = out_ipad[i];
+        for (uint32_t i = 0; i < 8u; i++) out_mac[0xb4u + i] = 0;
+        for (uint32_t i = 0; i < 192u - 0xb4u; i++) out_mac[0xbcu + i] = out_ipad[0xb4u + i];
+        return rc;
+    }
+    return 0xe00002c2u;
 }
 
 /* ============================================================================
@@ -210,12 +230,20 @@ int cave_sendfile(void *p, void *uap, int32_t *retval) {
         if (err) goto out;
     }
 
-    int64_t want = (req_len > 0) ? req_len : 0x7fffffffffffffffLL;
+    /* Match Darwin XNU sendfile(2): when req_len > 0 and headers were sent,
+     * req_len bounds headers + file bytes combined (never trailers). */
+    int64_t want = 0;
+    if (req_len == 0) {
+        want = 0x7fffffffffffffffLL;
+    } else if (req_len > sent_total) {
+        want = req_len - sent_total;
+    }
+    int64_t file_sent = 0;
     uint8_t kbuf[2048];
-    while (sent_total < want) {
+    while (file_sent < want) {
         uint64_t chunk = sizeof(kbuf);
-        if ((int64_t)chunk > (want - sent_total)) {
-            chunk = (uint64_t)(want - sent_total);
+        if ((int64_t)chunk > (want - file_sent)) {
+            chunk = (uint64_t)(want - file_sent);
         }
         uint8_t ruio[0x48];
         init_stack_uio(ruio, cur_off, 2 /* UIO_SYSSPACE */, 0 /* UIO_READ */);
@@ -237,6 +265,7 @@ int cave_sendfile(void *p, void *uap, int32_t *retval) {
             if (err) goto out;
             if (nw <= 0) { err = EAGAIN; goto out; }
             off_w += nw;
+            file_sent += nw;
             sent_total += nw;
         }
         cur_off += nread;
@@ -248,7 +277,39 @@ int cave_sendfile(void *p, void *uap, int32_t *retval) {
     }
 
 out:
-    (void)copyout(&sent_total, u_lenp, sizeof(sent_total));
+    {
+        int cerr = copyout(&sent_total, u_lenp, sizeof(sent_total));
+        if (!err && cerr) err = cerr;
+    }
     retval[0] = 0;
     return err;
+}
+
+/*
+ * macOS task_policy_set() parity: iPadOS rejects macOS desktop policy flavors
+ * TASK_SUPPRESSION_POLICY (3), TASK_BASE_QOS_POLICY (4), TASK_OVERRIDE_QOS_POLICY (5),
+ * and TASK_BASE_LATENCY_QOS_POLICY (7) with KERN_INVALID_ARGUMENT (4), causing
+ * Chrome/Electron/AppKit task policy errors. Accept them cleanly as KERN_SUCCESS (0).
+ *
+ * Hooked at `cmp w1, #1 ; b.ne epilogue` inside _task_policy_set (w8 already holds 4).
+ */
+__attribute__((naked)) void cave_task_policy_set_compat(void) {
+    __asm__ volatile(
+        "cmp w1, #1\n"
+        "b.ne 1f\n"
+        "b task_policy_set_cat_resume\n"
+        "1:\n"
+        "cmp w1, #3\n"
+        "b.eq 2f\n"
+        "cmp w1, #4\n"
+        "b.eq 2f\n"
+        "cmp w1, #5\n"
+        "b.eq 2f\n"
+        "cmp w1, #7\n"
+        "b.eq 2f\n"
+        "b task_policy_set_epilogue\n"
+        "2:\n"
+        "mov w8, #0\n"
+        "b task_policy_set_epilogue\n"
+    );
 }

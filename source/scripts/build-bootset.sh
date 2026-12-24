@@ -23,18 +23,21 @@ fi
 [ -n "$_ENV_BOOT_ARGS" ] && BOOT_ARGS="$_ENV_BOOT_ARGS"
 export SYSTEM_SPEC DATA_SPEC PREBOOT_SPEC VM_SPEC
 
-NAME="${1:-macos27.3-${BOARD}}"
+NAME="${1:-${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}}"
 OUT="$REPO/out/boot/$NAME"
 mkdir -p "$OUT"
 
-IB="${IPAD_BUILD:-24C69}"
-MB="${MAC_BUILD:-26C62}"
+IB="${IPAD_BUILD:?IPAD_BUILD unset}"
+MB="${MAC_BUILD:?MAC_BUILD unset}"
 DEC_IPAD="$SCRATCH_DIR/fw/dec/ipad_${IB}"
 MAC_FW="$SCRATCH_DIR/fw/mac_${MB}/${MB}__MacOS/Firmware"
 G9G12_RETAG="$SCRATCH_DIR/retagged_g9g12_${IB}"
 
-echo "[1/5] Building arm64e+arm64 userspace shims & host tools..."
+echo "[1/5] Building arm64e+arm64 userspace shims, virtual keyboard & host tools..."
 make -C "$REPO/shims" all
+if [ -d "$REPO/keyboard" ]; then
+    make -C "$REPO/keyboard" SCRATCH_DIR="$SCRATCH_DIR" all >/dev/null
+fi
 
 echo "[2/5] Patching iBSS, iBEC, DeviceTree, TrustCache v2, and KernelCache..."
 "$PYTHON" - "$REPO" "$SCRATCH_DIR" "$MAC_FW" "$OUT" "$BOARD" "$BOOT_ARGS" "${SYSTEM_SPEC:-}" "${IBSS_FALLBACK_RAW:-}" "${IBEC_FALLBACK_RAW:-}" "$G9G12_RETAG" "${FILLER_IM4M:-}" "${SYSTEM_UUID:-61706673-7575-6964-0000-766F6C756D07}" <<'PY'
@@ -63,11 +66,15 @@ r_ibss = patch_iboot(ibss_src, out / "iBSS.patched.raw")
 r_ibec = patch_iboot(ibec_src, out / "iBEC.patched.raw", bootargs=bootargs)
 single_bootargs = f"-s {bootargs}" if "-s " not in f"{bootargs} " else bootargs
 patch_iboot(ibec_src, out / "iBEC-single.patched.raw", bootargs=single_bootargs)
-r_stick = patch_iboot(ibss_src, out / "iBSS-stick.patched.raw", bootargs=bootargs, stick_fsboot=True)
+r_stick = None
+try:
+    r_stick = patch_iboot(ibss_src, out / "iBSS-stick.patched.raw", bootargs=bootargs, stick_fsboot=True)
+except LookupError as exc:
+    print(f"  [!] Skipping iBSS-stick.patched.raw ({ibss_src.name} is not 22G100 iBoot-11881: {exc})")
 print(
     f"  iBSS ({ibss_src.name}) img4_cb={r_ibss.img4_cb_off:#x}; "
     f"iBEC ({ibec_src.name}) boot-args={r_ibec.bootargs_site_off:#x} -> {r_ibec.bootargs_cave_off:#x} (+ single-user -s); "
-    f"iBSS-stick fsboot patches={len(r_stick.stick_fsboot_patches or {})}"
+    f"iBSS-stick fsboot patches={len(r_stick.stick_fsboot_patches) if r_stick and r_stick.stick_fsboot_patches else 0}"
 )
 
 bmh = None
@@ -91,12 +98,12 @@ for c in dt_changes:
     print(f"  DT: {c}")
 
 tcs = sorted(p for p in mac_fw.glob("*.trustcache") if not p.name.startswith("._"))
-# Also merge iPadOS rootfs/firmware trustcaches so Apple-signed 24C69 dexts/daemons (e.g. DriverKit-AppleBCMWLAN) are trusted
-ipad_fw_base = scratch_dir / "fw" / f"ipad_{spec.release_build}" if hasattr(spec, "release_build") else (scratch_dir / "fw")
+# Also merge this release's iPadOS rootfs/firmware trustcaches so Apple-signed dexts/daemons (e.g. DriverKit-AppleBCMWLAN) are trusted
+ipad_fw_dir = paths["manifest_dir"] / "Firmware"
 ipad_tcs = sorted(
-    p for p in ipad_fw_base.rglob("Firmware/*.trustcache")
-    if not p.name.startswith("._") and not any(part.startswith("._") for part in p.parts)
-)
+    p for p in ipad_fw_dir.glob("*.trustcache")
+    if not p.name.startswith("._")
+) if ipad_fw_dir.is_dir() else []
 tcs.extend(p for p in ipad_tcs if p not in tcs)
 extras = [
     repo / "out/shims/libagxa12_macos_glue.dylib",
@@ -106,8 +113,8 @@ extras = [
     repo / "out/shims/mt_probe",
     repo / "out/shims/smc_dump",
     repo / "out/shims/hdiutil_shim",
-    repo / "out/shims/no_biometrics",
     repo / "out/shims/ipad_buttond",
+    repo / "out/shims/hid_prefs_sync",
     repo / "out/shims/cameracaptured_h10",
     repo / "out/shims/libAppleCVHWA_ipad.dylib",
     repo / "out/shims/AccessoryiAP2Shim",
@@ -118,8 +125,11 @@ extras = [
     repo / "out/shims/trackpad_bridge",
     repo / "out/shims/libbt_btsync.dylib",
     repo / "out/shims/libbtleserver_stub.dylib",
+    repo / "out/shims/libbtleserver_stub_bb.dylib",
+    repo / "out/shims/libbtleserver_stub_sl.dylib",
+    repo / "out/shims/libbtleserver_stub_vv.dylib",
 ]
-kb_bin = repo / "out/keyboard/iPadKeyboard.app/Contents/MacOS/iPadKeyboard"
+kb_bin = repo / "out/keyboard/Keyboard.app/Contents/MacOS/Keyboard"
 if kb_bin.is_file():
     extras.append(kb_bin)
 transplanted_dir = scratch_dir / "transplanted"
@@ -128,23 +138,40 @@ if transplanted_dir.is_dir():
         if p.is_file() and not p.name.startswith("._"):
             extras.append(p)
 extra_cdhashes: list[bytes] = []
+mb = os.environ.get("MAC_BUILD", "")
+cdhash_candidates = [
+    scratch_dir / f"dsc_mac_{mb}" / "patched_dsc_cdhashes.txt",
+    Path(g9g12_dir) / f"patched_dsc_cdhashes_{mb}.txt",
+    Path(g9g12_dir) / "patched_dsc_cdhashes.txt",
+]
+for cf in cdhash_candidates:
+    if cf.is_file():
+        for line in cf.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                extra_cdhashes.append(bytes.fromhex(line.split()[0]))
+        if extra_cdhashes:
+            break
 if g9g12_dir and Path(g9g12_dir).is_dir():
     for p in sorted(Path(g9g12_dir).iterdir()):
-        if not p.is_file() or p.name.startswith("._"):
+        if not p.is_file() or p.name.startswith("._") or p.name.startswith("patched_dsc_cdhashes"):
             continue
-        if p.name == "patched_dsc_cdhashes.txt":
-            for line in p.read_text().splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    extra_cdhashes.append(bytes.fromhex(line.split()[0]))
-        else:
-            extras.append(p)
-if not extra_cdhashes:
-    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C62 subcaches (.01, .05, .15)
+        extras.append(p)
+if not extra_cdhashes and mb == "26C62":
+    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C62 subcaches (.01, .05, .13, .15)
     extra_cdhashes = [
         bytes.fromhex("4e8d6b9160dfdf09eac65523879760fdbb8e4993"),
         bytes.fromhex("1657f5ab7c909af3ac810c24cf5b848106f408ee"),
+        bytes.fromhex("e802bda3981317eba4cf4fb4530c02065e0ecfeb"),
         bytes.fromhex("c83d0be971b623edbbeb001cfa9c9bdb7c5688b0"),
+    ]
+elif not extra_cdhashes and mb == "26C91":
+    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C91 subcaches (.01, .05, .13, .15)
+    extra_cdhashes = [
+        bytes.fromhex("d0fa457f00d05359cb8106695df3e8bb5e0832ba"),
+        bytes.fromhex("6b212865a3effd2c12ed8c1941a7be352e4d6113"),
+        bytes.fromhex("9d72595b81714a9709eb4077da683b7245368a69"),
+        bytes.fromhex("9c044597a68be6ca9bcf292614135a4648165a6d"),
     ]
 # Optionally stage & re-sign host Apple CLT debugserver with task_for_pid-allow for remote LLDB
 dbg_src = Path("/Library/Developer/CommandLineTools/Library/PrivateFrameworks/LLDB.framework/Versions/A/Resources/debugserver")
@@ -190,7 +217,13 @@ fk = apply_all_kernel_patches(
 print(f"  KernelCache ({paths['kernel'].name}): {len(fk.patches)} patches applied, corecrypto FIPS={fk.verify_corecrypto_fips()}")
 (out / "BOOTARGS.txt").write_text(bootargs + "\n")
 (out / "BOOTARGS-single.txt").write_text(single_bootargs + "\n")
-(out / "BOARD.txt").write_text(f"{spec.board}\n{paths['gfx_fw']}\n{paths['sio_fw']}\n")
+(out / "BOARD.txt").write_text(
+    f"{spec.board}\n{paths['gfx_fw']}\n{paths['sio_fw']}\n"
+    f"{paths['aop_fw'] if spec.aop_fw else ''}\n"
+    f"{paths['isp_fw'] if spec.isp_fw else ''}\n"
+    f"{paths['ave_fw'] if spec.ave_fw else ''}\n"
+    f"{paths['ane_fw'] if spec.ane_fw else ''}\n"
+)
 PY
 
 echo "[3/5] Wrapping IMG4 components..."
@@ -203,6 +236,34 @@ if [ ! -s "$IM4M" ]; then
     "$IPSW" img4 im4p create --type rtsc "$OUT/trustcache.raw" -o "$OUT/trustcache.im4p"
     "$IPSW" img4 im4p create --type rkrn --compress lzfse_iboot "$OUT/kernelcache.raw" -o "$OUT/kernelcache.im4p"
 else
+    # Wrap a kernelcache IM4P+IMG4 whose final byte size is never a multiple of 64
+    # (iBoot rejects 64-byte-aligned IMG4 kernelcaches) without mutating kernelcache.raw.
+    wrap_kc_non64() {
+        local ktype="$1" raw_in="$2" out_im4p="$3" out_img4="$4"
+        local src="$raw_in" pad_tmp="" tries=0 sz=0
+        while :; do
+            "$IPSW" img4 im4p create --type "$ktype" --compress lzfse_iboot "$src" -o "$out_im4p"
+            "$IPSW" img4 create --im4p "$out_im4p" --im4m "$IM4M" --output "$out_img4"
+            sz="$(stat -f%z "$out_img4")"
+            [ $((sz % 64)) -ne 0 ] && break
+            tries=$((tries + 1))
+            if [ "$tries" -gt 8 ]; then
+                [ -n "$pad_tmp" ] && rm -f "$pad_tmp"
+                echo "Error: $out_img4 remained 64-byte aligned after $tries pad attempts" >&2
+                exit 1
+            fi
+            if [ -z "$pad_tmp" ]; then
+                pad_tmp="$(mktemp "${TMPDIR:-/tmp}/kc-pad.XXXXXX.raw")"
+                cp "$raw_in" "$pad_tmp"
+                src="$pad_tmp"
+            fi
+            echo "  [!] $(basename "$out_img4") size ($sz) is a multiple of 64 — padding scratch copy (attempt ${tries}) and re-wrapping"
+            # The pad must not compress away; a single zero byte can vanish in LZFSE.
+            printf 'q7Z.kW2' >> "$pad_tmp"
+        done
+        [ -n "$pad_tmp" ] && rm -f "$pad_tmp" || true
+    }
+
     "$IPSW" img4 im4p create --type ibec "$OUT/iBEC.patched.raw" -o "$OUT/iBEC.im4p"
     "$IPSW" img4 create --im4p "$OUT/iBEC.im4p" --im4m "$IM4M" --output "$OUT/iBEC.img4"
     "$IPSW" img4 im4p create --type ibec "$OUT/iBEC-single.patched.raw" -o "$OUT/iBEC-single.im4p"
@@ -211,19 +272,7 @@ else
     "$IPSW" img4 create --im4p "$OUT/devicetree.im4p" --im4m "$IM4M" --output "$OUT/devicetree.img4"
     "$IPSW" img4 im4p create --type rtsc "$OUT/trustcache.raw" -o "$OUT/trustcache.im4p"
     "$IPSW" img4 create --im4p "$OUT/trustcache.im4p" --im4m "$IM4M" --output "$OUT/trustcache.img4"
-    "$IPSW" img4 im4p create --type rkrn --compress lzfse_iboot "$OUT/kernelcache.raw" -o "$OUT/kernelcache.im4p"
-    "$IPSW" img4 create --im4p "$OUT/kernelcache.im4p" --im4m "$IM4M" --output "$OUT/kernelcache.img4"
-
-    # iBoot rejects kernelcache.img4 whose exact byte size is a multiple of 64!
-    KC_SZ="$(stat -f%z "$OUT/kernelcache.img4")"
-    # The pad must not compress away, a single zero byte does.
-    while [ $((KC_SZ % 64)) -eq 0 ]; do
-        echo "  [!] kernelcache.img4 size ($KC_SZ) is a multiple of 64 — appending a pad before re-wrapping"
-        printf 'q7Z.kW2' >> "$OUT/kernelcache.raw"
-        "$IPSW" img4 im4p create --type rkrn --compress lzfse_iboot "$OUT/kernelcache.raw" -o "$OUT/kernelcache.im4p"
-        "$IPSW" img4 create --im4p "$OUT/kernelcache.im4p" --im4m "$IM4M" --output "$OUT/kernelcache.img4"
-        KC_SZ="$(stat -f%z "$OUT/kernelcache.img4")"
-    done
+    wrap_kc_non64 rkrn "$OUT/kernelcache.raw" "$OUT/kernelcache.im4p" "$OUT/kernelcache.img4"
 
     # Also emit fsboot-tagged IMG4s (dtre / trst / krnl) for standalone RP2350 NVMe stick boot
     mkdir -p "$OUT/fsboot"
@@ -231,8 +280,7 @@ else
     "$IPSW" img4 create --im4p "$OUT/fsboot/devicetree.im4p" --im4m "$IM4M" --output "$OUT/fsboot/devicetree.img4"
     "$IPSW" img4 im4p create --type trst "$OUT/trustcache.raw" -o "$OUT/fsboot/StaticTrustCache.im4p"
     "$IPSW" img4 create --im4p "$OUT/fsboot/StaticTrustCache.im4p" --im4m "$IM4M" --output "$OUT/fsboot/StaticTrustCache.img4"
-    "$IPSW" img4 im4p create --type krnl --compress lzfse_iboot "$OUT/kernelcache.raw" -o "$OUT/fsboot/kernelcache.im4p"
-    "$IPSW" img4 create --im4p "$OUT/fsboot/kernelcache.im4p" --im4m "$IM4M" --output "$OUT/fsboot/kernelcache"
+    wrap_kc_non64 krnl "$OUT/kernelcache.raw" "$OUT/fsboot/kernelcache.im4p" "$OUT/fsboot/kernelcache"
     rm -f "$OUT/fsboot"/*.im4p
 fi
 

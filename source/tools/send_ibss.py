@@ -62,7 +62,10 @@ def wait_pwned(timeout: float):
 
         st = find_status_dev()
         if st is not None:
-            slog = read_status_log(st)
+            try:
+                slog = read_status_log(st)
+            finally:
+                usb.util.dispose_resources(st)
             if "exploit FAILED" in slog:
                 return None, slog
             # If RP2350 succeeded and is simply waiting after user moved cable to Mac DFU port, keep waiting briefly

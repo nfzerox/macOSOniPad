@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # build-rp2350-stick.sh - Build standalone Waveshare RP2350-USB-A USB-stick firmware (.uf2)
-# that boots macOS 27.3 directly from the iPad's internal NVMe (via patched 22G100 iBSS fsboot)
+# that boots macOS directly from the iPad's internal NVMe (via patched 22G100 iBSS fsboot)
 # without needing a Mac connected.
 #
 # Flash layout:
@@ -14,10 +14,10 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$REPO/config.env" ] && source "$REPO/config.env" || source "$REPO/config.env.example"
 
-SET="${1:-macos27.3-${BOARD}}"
+SET="${1:-${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}}"
 IBSS_STICK="$REPO/out/boot/$SET/iBSS-stick.patched.raw"
 [ -s "$IBSS_STICK" ] || {
-    echo "ERROR: Missing $IBSS_STICK — run scripts/build-bootset.sh $SET first." >&2
+    echo "Error: Missing $IBSS_STICK — run scripts/build-bootset.sh $SET first." >&2
     exit 1
 }
 
@@ -55,7 +55,7 @@ git -C "$UPSTREAM_SRC" archive "$USBLITER8_STICK_COMMIT" | tar -C "$WORK_SRC" -x
 cp "$IBSS_STICK" "$WORK_IMG/iBSS.patched.raw"
 echo "[*] usbliter8-t8027 stick base commit: $USBLITER8_STICK_COMMIT"
 
-# 3. Patch stick source for dual-mode (BOOT button persisted in flash) + macOS NVMe fsboot + DFU settle + fast auto-rearm
+# 3. Patch stick source for dual-mode (BOOT button persisted in flash) + macOS NVMe fsboot + fast auto-rearm
 python3 - "$WORK_SRC/CMakeLists.txt" "$WORK_SRC/boot.c" "$WORK_SRC/main.c" "$WORK_SRC/passthrough.c" "$WORK_SRC/led.c" "$WORK_SRC/exploit.c" "$WORK_SRC/usb.c" "$WORK_SRC/led.h" <<'PY'
 import sys
 from pathlib import Path
@@ -166,13 +166,10 @@ assert old_led in bsrc, "Could not match led_set_state in boot_run"
 bsrc = bsrc.replace(old_led, new_led, 1)
 boot_p.write_text(bsrc)
 
-# 3c. main.c, passthrough.c, led.c: fast auto-rearm + 7.5s HW watchdog on LED_STATE_RUNNING only
-msrc = main_p.read_text()
 # 3c. main.c, passthrough.c, led.h, led.c, usb.c:
 #     - Persistent dual-mode (Stick Mode = AMBER, Dev Passthrough Mode = MAGENTA), toggled by pressing BOOT button
-#       and persisted in the last 4 KiB flash sector (0x1FF000) via pico_flash flash_safe_execute().
+#       and persisted in the last 4 KiB flash sector (0x1FF000) via pico_flash / SRAM core1 park.
 #     - Continuous DFU listening (never trapped in passthrough on booted iPadOS/macOS 05ac:12ab).
-#     - 1.5s DFU settle delay when a fresh DFU device appears mid-poll (hot-plug / button-DFU).
 #     - Fast auto-rearm + 7.5s HW watchdog on LED_STATE_RUNNING only.
 msrc = main_p.read_text()
 old_inc = '#include "led.h"'
@@ -191,7 +188,6 @@ typedef struct {
 } dual_mode_cfg_t;
 
 static bool dev_passthrough_mode = false;
-extern volatile bool stick_hotplug_wait;
 extern void usb_bus_ram_exec(void (*fn)(void *), void *arg);
 
 static bool read_persisted_passthrough_mode(void) {
@@ -261,7 +257,7 @@ static void toggle_mode_and_persist(bool core1_active) {
     watchdog_reboot(0, SRAM_END, 1);
     while (1) {}
 }"""
-assert old_inc in msrc, "Could not match watchdog.h include in main.c"
+assert old_inc in msrc, "Could not match led.h include in main.c"
 msrc = msrc.replace(old_inc, new_inc, 1)
 
 old_idle = """__attribute__((noreturn))
@@ -350,8 +346,6 @@ new_auto_ret2 = """        if (ret == -2) {
                 led_set_state(LED_STATE_SUCCESS);
                 go_passthrough();
             }
-            /* Record that we waited idle so a newly-arriving DFU gets a clean 1.5s settle delay */
-            stick_hotplug_wait = true;
             /* Poll BOOT button in 50ms slices during the 500ms idle wait for responsive mode toggle */
             for (int sl = 0; sl < 10; sl++) {
                 if (sample_bootsel_safe())
@@ -486,14 +480,13 @@ void usb_bus_ram_exec(void (*fn)(void *), void *arg) {
 assert old_usb_end in usrc, "Could not match usb_bus_start in usb.c"
 usb_p.write_text(usrc.replace(old_usb_end, new_usb_end, 1))
 
-# 3c-4. exploit.c: record last seen VID/PID/pwnd, return -2 on non-DFU, and settle 1.5s when DFU hot-appears mid-poll
+# 3c-4. exploit.c: record last seen VID/PID/pwnd and return -2 on non-DFU so do_auto() keeps polling
 esrc = exp_p.read_text()
 old_id_hdr = """static
 int device_identify_internal(bus_t *b, void *_ctx) {"""
 new_id_hdr = """volatile uint16_t stick_last_vid = 0;
 volatile uint16_t stick_last_pid = 0;
 volatile bool stick_last_pwnd = false;
-volatile bool stick_hotplug_wait = false;
 
 static
 int device_identify_internal(bus_t *b, void *_ctx) {"""
@@ -559,9 +552,8 @@ new_exp_ret = """    int ret = device_identify(&cpid, &pwnd);
         return -2;
     }
 
-    /* No post-device_identify sleep here: sleeping 1.5s after sending EP0 descriptors leaves the
+    /* No post-device_identify sleep here: sleeping after sending EP0 descriptors leaves the
        iPad SecureROM USB session stale and hangs PIO-USB mid-exploit in solid Blue. */
-    stick_hotplug_wait = false;
 
     led_set_state(LED_STATE_RUNNING);"""
 assert old_exp_ret in esrc, "Could not match exploit_run device_identify check in exploit.c"
@@ -659,12 +651,12 @@ new_states = """        case LED_STATE_RUNNING: {
         }"""
 assert old_states in lsrc, "Could not match LED states in led.c"
 led_p.write_text(lsrc.replace(old_states, new_states, 1))
-print("[*] Patched dual-mode stick firmware sources (BOOT-toggle persisted in flash + NVMe fsboot + 1.5s DFU settle + fast auto-rearm)")
+print("[*] Patched dual-mode stick firmware sources (BOOT-toggle persisted in flash + NVMe fsboot + fast auto-rearm)")
 PY
 
 # 4. Locate Pico SDK 2.2.0, pinned Arm GNU Toolchain 15.2.rel1, and xz
 command -v xz >/dev/null 2>&1 || {
-    echo "ERROR: 'xz' is required to compress iBSS-stick for RP2350 flash (install with: brew install xz)" >&2
+    echo "Error: 'xz' is required to compress iBSS-stick for RP2350 flash (install with: brew install xz)" >&2
     exit 1
 }
 
@@ -693,13 +685,13 @@ if [ ! -f "${PICO_SDK_PATH:-}/pico_sdk_init.cmake" ] || [ ! -x "${TOOLCHAIN:-}/b
     done
 fi
 
-[ -f "${PICO_SDK_PATH:-}/pico_sdk_init.cmake" ] || { echo "ERROR: Pico SDK 2.2.0 not found." >&2; exit 1; }
-[ -x "${TOOLCHAIN:-}/bin/arm-none-eabi-gcc" ] || { echo "ERROR: Pinned Arm GCC ${ARM_GCC_VER} not found." >&2; exit 1; }
+[ -f "${PICO_SDK_PATH:-}/pico_sdk_init.cmake" ] || { echo "Error: Pico SDK 2.2.0 not found." >&2; exit 1; }
+[ -x "${TOOLCHAIN:-}/bin/arm-none-eabi-gcc" ] || { echo "Error: Pinned Arm GCC ${ARM_GCC_VER} not found." >&2; exit 1; }
 
 GCC_VER_STR="$("$TOOLCHAIN/bin/arm-none-eabi-gcc" --version | head -n 1)"
 echo "[*] Toolchain: $GCC_VER_STR ($TOOLCHAIN)"
 if [[ "$GCC_VER_STR" != *"15.2"* ]] && [ "${ALLOW_UNVERIFIED_GCC:-0}" != "1" ]; then
-    echo "ERROR: Refusing to build with unverified compiler: $GCC_VER_STR (need 15.2.rel1)" >&2
+    echo "Error: Refusing to build with unverified compiler: $GCC_VER_STR (need 15.2.rel1)" >&2
     exit 1
 fi
 
@@ -708,7 +700,7 @@ for pair in "vdm:1" "fallback:0"; do
     tag="${pair%%:*}"
     lay="${pair#*:}"
     bdir="$WORK_BLD/$tag"
-    echo "[*] Building usbliter8-t8027 macOS NVMe STICK firmware ($tag, T8027_RELAY_DFU_LAYOUT=$lay)..."
+    echo "[*] Building usbliter8-t8027 macOS NVMe stick firmware ($tag, T8027_RELAY_DFU_LAYOUT=$lay)..."
     cmake -S "$WORK_SRC" -B "$bdir" -G Ninja \
         -DPICO_BOARD=waveshare_rp2350_usb_a \
         -DPICO_SDK_PATH="$PICO_SDK_PATH" \
@@ -724,7 +716,7 @@ for pair in "vdm:1" "fallback:0"; do
     MAX_SZ=$(( 2097152 - 4096 ))
     echo "[*] Binary size ($tag): $BIN_SZ bytes / $MAX_SZ bytes ($(( MAX_SZ - BIN_SZ )) bytes free before 4 KiB mode sector)"
     if [ "$BIN_SZ" -gt "$MAX_SZ" ]; then
-        echo "ERROR: Stick binary ($BIN_SZ B) overlaps 4 KiB persistent mode sector at 0x1FF000!" >&2
+        echo "Error: Stick binary ($BIN_SZ B) overlaps 4 KiB persistent mode sector at 0x1FF000!" >&2
         exit 1
     fi
     cp "$bdir/usbliter8.uf2" "$OUT/usbliter8.waveshare_rp2350_usb_a.stick264.${tag}.uf2"

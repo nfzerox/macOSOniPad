@@ -2,7 +2,7 @@
  * apfs_boot_util.c - Dual-mode (single-volume & split-volume) APFS boot helper
  * for macOS on iPad.
  *
- * macOS 27.3 launchd invokes:
+ * macOS launchd invokes:
  *   /System/Library/Filesystems/apfs.fs/Contents/Resources/apfs_boot_util 1
  *   /System/Library/Filesystems/apfs.fs/Contents/Resources/apfs_boot_util 2
  *

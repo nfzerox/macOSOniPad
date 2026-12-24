@@ -1,4 +1,4 @@
-#import "IPKInputSources.h"
+#import "TKInputSources.h"
 #import <dlfcn.h>
 #import <stdio.h>
 
@@ -32,120 +32,94 @@ static void init_tis(void) {
     });
 }
 
-@implementation IPKInputSource
+@implementation TKInputSource
 @end
 
-@interface IPKInputSources ()
+@interface TKInputSources ()
 @property (nonatomic, copy, nullable) NSString *lastSelectedID;
+@property (nonatomic, assign) NSTimeInterval lastSelectedAt;
 @end
 
-@implementation IPKInputSources
+@implementation TKInputSources
 
 + (instancetype)shared {
-    static IPKInputSources *s;
+    static TKInputSources *s;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         init_tis();
-        s = [IPKInputSources new];
+        s = [TKInputSources new];
     });
     return s;
 }
 
-static IPKInputSource *buildSourceInfo(NSString *sid, NSString *name, NSString *type) {
-    IPKInputSource *src = [IPKInputSource new];
+static TKInputSource *buildSourceInfo(NSString *sid, NSString *name, NSString *type) {
+    TKInputSource *src = [TKInputSource new];
     src.sourceID = sid ?: @"com.apple.keylayout.US";
     src.localizedName = name ?: @"U.S.";
     src.isInputMode = [type containsString:@"InputMode"];
     src.usesVirtualKeycodes = src.isInputMode;
-    src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTY";
+    src.layoutVariant = @"QWERTY";
     src.shortBadge = @"EN";
 
     NSString *lowID = sid.lowercaseString;
     NSString *lowNm = name.lowercaseString;
 
-    // Chinese (Simplified / Traditional)
     if ([lowID containsString:@"scim"] || [lowNm containsString:@"pinyin"] || [lowNm containsString:@"wubi"] || [lowNm containsString:@"shuangpin"]) {
         src.shortBadge = @"拼";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTY";
         src.usesVirtualKeycodes = YES;
     } else if ([lowID containsString:@"tcim.zhuyin"] || [lowNm containsString:@"zhuyin"]) {
         src.shortBadge = @"注";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Zhuyin";
         src.usesVirtualKeycodes = NO;
     } else if ([lowID containsString:@"cangjie"] || [lowNm containsString:@"cangjie"]) {
         src.shortBadge = @"倉";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Cangjie";
         src.usesVirtualKeycodes = NO;
     } else if ([lowID containsString:@"sucheng"] || [lowNm containsString:@"sucheng"]) {
         src.shortBadge = @"速";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Sucheng";
         src.usesVirtualKeycodes = NO;
     } else if ([lowID containsString:@"japanese"] || [lowID containsString:@"kotoeri"]) {
         src.shortBadge = @"あ";
-        if ([lowID containsString:@"kana"] && ![lowID containsString:@"romaji"]) {
-            src.ipadLayoutName = @"Wildcat-LandscapeFudge-Kana";
-            src.usesVirtualKeycodes = NO;
-        } else {
-            src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTY";
-            src.usesVirtualKeycodes = YES;
-        }
+        src.usesVirtualKeycodes = !([lowID containsString:@"kana"] && ![lowID containsString:@"romaji"]);
     } else if ([lowID containsString:@"korean"] || [lowNm containsString:@"korean"]) {
         src.shortBadge = @"한";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Korean";
-        src.usesVirtualKeycodes = NO; // UIKeyboardLayoutStar emits Hangul directly (or let macOS compose if needed)
+        src.usesVirtualKeycodes = NO;
     } else if ([lowID containsString:@"french"] || [lowID containsString:@"belgian"]) {
         src.shortBadge = @"FR";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-AZERTY-French";
-    } else if ([lowID containsString:@"swiss"]) {
+        src.layoutVariant = @"AZERTY";
+    } else if ([lowID containsString:@"swiss"] || [lowID containsString:@"german"] || [lowID containsString:@"austrian"]) {
         src.shortBadge = @"DE";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTZ-Swiss-German";
-    } else if ([lowID containsString:@"german"] || [lowID containsString:@"austrian"]) {
-        src.shortBadge = @"DE";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTZ-German";
+        src.layoutVariant = @"QWERTZ";
     } else if ([lowID containsString:@"russian"]) {
         src.shortBadge = @"RU";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Russian";
     } else if ([lowID containsString:@"arabic"]) {
         src.shortBadge = @"AR";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Arabic";
     } else if ([lowID containsString:@"hebrew"]) {
         src.shortBadge = @"HE";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Hebrew";
     } else if ([lowID containsString:@"greek"]) {
         src.shortBadge = @"EL";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Greek";
     } else if ([lowID containsString:@"thai"]) {
         src.shortBadge = @"TH";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Thai";
     } else if ([lowID containsString:@"czech"]) {
         src.shortBadge = @"CS";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Czech";
     } else if ([lowID containsString:@"slovak"]) {
         src.shortBadge = @"SK";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-Slovak";
     } else if ([lowID containsString:@"spanish"]) {
         src.shortBadge = @"ES";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTY-Spanish";
     } else if ([lowID containsString:@"italian"]) {
         src.shortBadge = @"IT";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTY-Italian";
     } else if ([lowID containsString:@"portuguese"] || [lowID containsString:@"brazil"]) {
         src.shortBadge = @"PT";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTY-Portuguese";
     } else if ([lowID containsString:@"british"]) {
         src.shortBadge = @"UK";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTY-British";
     } else if ([lowID containsString:@"australian"] || [lowID containsString:@"canadian"] || [lowID containsString:@".us"] || [lowID containsString:@".abc"]) {
         src.shortBadge = @"EN";
-        src.ipadLayoutName = @"Wildcat-LandscapeFudge-QWERTY";
     } else if (name.length >= 2) {
         src.shortBadge = [[name substringToIndex:2] uppercaseString];
     }
     return src;
 }
 
-- (NSArray<IPKInputSource *> *)enabledSources {
-    NSMutableArray<IPKInputSource *> *result = [NSMutableArray array];
+- (NSArray<TKInputSource *> *)enabledSources {
+    NSMutableArray<TKInputSource *> *result = [NSMutableArray array];
     if (!pTISCreateList || !pTISGetProp || !kCat || !kCatKB || !kSel || !kID) {
         [result addObject:buildSourceInfo(@"com.apple.keylayout.US", @"U.S.", @"TISTypeKeyboardLayout")];
         return result;
@@ -162,7 +136,6 @@ static IPKInputSource *buildSourceInfo(NSString *sid, NSString *name, NSString *
             NSString *nm   = kName ? (__bridge NSString *)pTISGetProp((__bridge void *)raw, kName) : sid;
             NSString *type = kType ? (__bridge NSString *)pTISGetProp((__bridge void *)raw, kType) : @"";
             if (!sid.length) continue;
-            // Skip internal non-typing system input methods (PressAndHold, CharacterPalette, Dictation)
             if ([sid containsString:@"CharacterPalette"] || [sid containsString:@"PressAndHold"] ||
                 [sid containsString:@"Dictation"] || [sid containsString:@"EmojiFunctionRow"]) {
                 continue;
@@ -176,14 +149,14 @@ static IPKInputSource *buildSourceInfo(NSString *sid, NSString *name, NSString *
     return result;
 }
 
-- (IPKInputSource *)currentSource {
+- (TKInputSource *)currentSource {
     if (pTISCopyCurrent && pTISGetProp && kID) {
         void *cur = pTISCopyCurrent();
         if (cur) {
             NSString *sid  = (__bridge NSString *)pTISGetProp(cur, kID);
             NSString *nm   = kName ? (__bridge NSString *)pTISGetProp(cur, kName) : sid;
             NSString *type = kType ? (__bridge NSString *)pTISGetProp(cur, kType) : @"";
-            IPKInputSource *info = buildSourceInfo(sid, nm, type);
+            TKInputSource *info = buildSourceInfo(sid, nm, type);
             CFRelease(cur);
             return info;
         }
@@ -208,23 +181,20 @@ static BOOL rawSelectSourceID(NSString *sourceID) {
 - (BOOL)selectSourceWithID:(NSString *)sourceID {
     if (!sourceID.length) return NO;
     self.lastSelectedID = sourceID;
+    self.lastSelectedAt = CFAbsoluteTimeGetCurrent();
 
-    // Check if target is a CJK / InputMode source (e.g. Pinyin SCIM, Japanese Kotoeri, Korean)
     BOOL isIME = NO;
     NSString *asciiFallbackID = @"com.apple.keylayout.US";
-    for (IPKInputSource *s in [self enabledSources]) {
+    for (TKInputSource *s in [self enabledSources]) {
         if ([s.sourceID isEqualToString:sourceID]) isIME = s.isInputMode;
         if (!s.isInputMode) asciiFallbackID = s.sourceID;
     }
 
-    // Dispatch on next main-queue tick (outside UIControl touch tracking) and for CJK InputModes
-    // perform the macOS HIToolbox IMK attach bounce (target -> ASCII -> target) so an already-focused
-    // app's NSTextInputContext attaches to SCIM/Kotoeri immediately without stealing window focus!
     NSString *targetCopy = [sourceID copy];
     NSString *asciiCopy  = [asciiFallbackID copy];
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL ok = rawSelectSourceID(targetCopy);
-        fprintf(stderr, "[IPKInputSources] TISSelectInputSource(%s) -> ok=%d (IME=%d)\n",
+        fprintf(stderr, "[TKInputSources] TISSelectInputSource(%s) -> ok=%d (IME=%d)\n",
                 targetCopy.UTF8String, ok, isIME);
         fflush(stderr);
         if (isIME && ![asciiCopy isEqualToString:targetCopy]) {
@@ -241,11 +211,12 @@ static BOOL rawSelectSourceID(NSString *sourceID) {
     return YES;
 }
 
-- (IPKInputSource *)cycleToNextSource {
-    NSArray<IPKInputSource *> *list = [self enabledSources];
+- (TKInputSource *)cycleToNextSource {
+    NSArray<TKInputSource *> *list = [self enabledSources];
     if (list.count <= 1) return list.firstObject;
-    // Prefer our tracked lastSelectedID if still valid so rapid Globe taps never stall on stale TIS cache
-    NSString *curID = self.lastSelectedID.length ? self.lastSelectedID : [self currentSource].sourceID;
+    BOOL recentTap = (self.lastSelectedID.length > 0 &&
+                      (CFAbsoluteTimeGetCurrent() - self.lastSelectedAt) < 0.5);
+    NSString *curID = recentTap ? self.lastSelectedID : [self currentSource].sourceID;
     NSUInteger idx = 0;
     for (NSUInteger i = 0; i < list.count; i++) {
         if ([list[i].sourceID isEqualToString:curID]) {
@@ -253,7 +224,7 @@ static BOOL rawSelectSourceID(NSString *sourceID) {
             break;
         }
     }
-    IPKInputSource *next = list[idx];
+    TKInputSource *next = list[idx];
     [self selectSourceWithID:next.sourceID];
     return next;
 }

@@ -1,7 +1,7 @@
 """KDK -> stripped iPadOS MH_FILESET symbol & vtable resolver.
 
-Matches unstripped macOS KDK (e.g. 26C62 kernel.release.t8103 + .dSYM + .kext)
-symbols against a stripped iPadOS 27.3 (24C69) arm64e MH_FILESET kernelcache using:
+Matches unstripped macOS KDK (e.g. macOS KDK kernel.release.t8103 + .dSYM + .kext)
+symbols against a stripped iPadOS arm64e MH_FILESET kernelcache using:
   1. Normalized ARM64 instruction-stream hashing (masking PC-rel & offset fields)
   2. Unique cstring-reference tuples and single long strings (>= 12 chars)
   3. PAC-diversity C++ vtable matching (stripping macOS-only _RESERVED* slots)
@@ -23,25 +23,15 @@ from pathlib import Path
 from typing import Callable
 
 import os
-from patcher.config import get_scratch_dir
-from patcher.macho_fileset import FilesetKernel
+from .config import discover_kdk_root, get_release_builds, get_scratch_dir, resolve_symmap_path
+from .macho_fileset import FilesetKernel
+
 
 def _discover_kdk_root() -> Path:
-    env = os.environ.get("MACOSONIPAD_KDK_ROOT", "").strip()
-    if env:
-        return Path(env)
-    scratch_kdk = get_scratch_dir() / "kdk_26C62/KDK.pkg/Payload/System/Library"
-    if (scratch_kdk / "Extensions").is_dir():
-        return scratch_kdk
-    sys_kdks = Path("/Library/Developer/KDKs")
-    if sys_kdks.is_dir():
-        for cand in sorted(sys_kdks.glob("KDK_*26C62*.kdk/System/Library"), reverse=True):
-            if (cand / "Extensions").is_dir():
-                return cand
-    return scratch_kdk
+    return discover_kdk_root()
 
 
-KDK_DEFAULT_ROOT = _discover_kdk_root()
+KDK_DEFAULT_ROOT = discover_kdk_root()
 
 
 def decode_uleb128_starts(buf: bytes | bytearray, off: int, size: int, base_va: int) -> list[int]:
@@ -533,7 +523,7 @@ def match_module(
                 lk, li = len(knw), len(inw)
                 if min(lk, li) * 3 < max(lk, li) and abs(lk - li) > 16:
                     return 0.0
-                # Opcode-multiset Dice similarity (naturally tolerates M1 LSE vs A12Z LL/SC atomics)
+                # Opcode-multiset Dice similarity (naturally tolerates ARMv8.1 LSE vs LL/SC atomics)
                 ck, ci = Counter(knw), Counter(inw)
                 inter = sum((ck & ci).values())
                 dice = (2.0 * inter) / (lk + li)
@@ -691,12 +681,14 @@ def read_vt(
 
 def build_symbol_map(
     ipad_kc_path: Path,
-    kdk_root: Path = KDK_DEFAULT_ROOT,
+    kdk_root: Path | None = None,
     kdk_kernel_name: str = "kernel.release.t8103",
     verbose: bool = True,
 ) -> dict:
     """Build complete symbol map and vtable shift map from KDK -> stripped iPadOS KC."""
     t0 = time.time()
+    if kdk_root is None:
+        kdk_root = discover_kdk_root()
     fk = FilesetKernel(ipad_kc_path.read_bytes())
 
     kpath = kdk_root / "Kernels" / kdk_kernel_name
@@ -1523,15 +1515,17 @@ def build_symbol_map(
 if __name__ == "__main__":
     import sys
     scratch = get_scratch_dir()
-    out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ.get("MACOSONIPAD_SYMMAP") or (scratch / "symmap_24C69_ipad8b.json"))
-    ipad_kc = Path(sys.argv[2]) if len(sys.argv) > 2 else scratch / "fw/dec/ipad_24C69/kernelcache.release.ipad8b.decompressed"
-    res = build_symbol_map(ipad_kc)
+    _, default_ib, _ = get_release_builds()
+    ipad_kc = Path(sys.argv[2]) if len(sys.argv) > 2 else scratch / f"fw/dec/ipad_{default_ib}/kernelcache.release.ipad8b.decompressed"
+    out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else resolve_symmap_path(ipad_kc)
+    kdk_root = discover_kdk_root()
+    res = build_symbol_map(ipad_kc, kdk_root=kdk_root)
     out_path.write_text(json.dumps(res))
     print(f"Wrote {out_path} ({out_path.stat().st_size // 1024} KB)")
 
     syms = res["symbols"]
     for kn in ("Quarantine", "AppleVPCredentialManager", "IOBluetoothFamily", "AppleVPKeyStore", "Sandbox"):
-        p = KDK_DEFAULT_ROOT / "Extensions" / f"{kn}.kext/Contents/MacOS/{kn}"
+        p = kdk_root / "Extensions" / f"{kn}.kext/Contents/MacOS/{kn}"
         undefs = [
             u.strip()
             for u in subprocess.check_output(["nm", "-arch", "arm64e", "-u", str(p)]).decode().splitlines()
