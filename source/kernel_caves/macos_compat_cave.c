@@ -92,6 +92,7 @@ extern void pspa_apply_err(void);
 #define INITIAL_ASID      100000u     /* macOS audit session IDs start at 100000 */
 #define MAX_AUDIT_PROCS   128
 #define MAX_ASID_SESSIONS 64
+#define AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS 0x10u
 #define IKOT_AUDIT_SYNTH  0x30u       /* unused kobject slot, no NSREQUEST */
 
 #define A_OLDGETCOND    20
@@ -231,12 +232,15 @@ static struct asid_session *audit_get_or_alloc_session_locked(uint32_t asid, voi
     if (!free_s) {
         /* Keep slot 0 (root INITIAL_ASID) pinned and prefer evicting transient
          * sessions (auid == DEFAULT_AUID) so active Aqua user login sessions
-         * never lose their Mach session port under long uptimes. */
+         * never lose their Mach session port under long uptimes. The login window's
+         * session has no auid yet, but without its flag launchd refuses the login
+         * ("does not have graphical access") and the password is asked for again. */
         int start = 1 + (int)(g_asid_sess_evict++ % (MAX_ASID_SESSIONS - 1));
         int idx = start;
         for (int k = 0; k < MAX_ASID_SESSIONS - 1; k++) {
             int cand = 1 + ((start - 1 + k) % (MAX_ASID_SESSIONS - 1));
-            if (g_asid_sessions[cand].auid == DEFAULT_AUID) {
+            if (g_asid_sessions[cand].auid == DEFAULT_AUID &&
+                !(g_asid_sessions[cand].flags & AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS)) {
                 idx = cand;
                 break;
             }
