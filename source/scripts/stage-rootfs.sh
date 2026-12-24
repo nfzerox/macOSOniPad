@@ -430,7 +430,7 @@ if [ "$CRYPTEX_MODE" != "native" ]; then
 else
     echo "  [*] Native Cryptex mode: preserving stock macOS /usr/libexec/cryptexd and /usr/libexec/mobileactivationd"
 fi
-for d in "${ABSENT_DAEMONS[@]}"; do
+for d in ${ABSENT_DAEMONS[@]+"${ABSENT_DAEMONS[@]}"}; do
     if [ -f "$d" ] && [ ! -f "${d}.orig" ]; then
         mv "$d" "${d}.orig"
         cp "$TARGET/usr/local/libexec/absentd" "$d"
@@ -446,6 +446,11 @@ if [ ! -f "$IPAD_DSC" ]; then
     mkdir -p "$SCRATCH_DIR/dsc_ipad_${IB}"
     "$IPSW" extract --dyld --dyld-arch arm64e "$IPAD_IPSW" -o "$SCRATCH_DIR/dsc_ipad_${IB}"
 fi
+
+# dyld_info of older Command Line Tools cannot read these binaries ("imports_count exceeds max of 0")
+has_export() {
+    { xcrun dyld_info -exports "$1" || true; nm -gU "$1" || true; } 2>/dev/null | grep -w "$2" >/dev/null
+}
 
 extract_and_retag() {
     local dsc_img="$1"
@@ -598,7 +603,7 @@ AVD_DST="$TARGET/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle"
 if [ -d "$AVD_DST/Contents/MacOS" ]; then
     echo "[6d] Transplanting iPadOS H11G/Clover AVD.videodecoder into AppleVideoDecoder.bundle..."
     if [ -f "$RETAG_CACHE/AppleVideoDecoder" ] && \
-       ! xcrun dyld_info -exports "$RETAG_CACHE/AppleVideoDecoder" 2>/dev/null | grep -q "_AppleAVDWrapperHEVCDecoderCreateInstance"; then
+       ! has_export "$RETAG_CACHE/AppleVideoDecoder" _AppleAVDWrapperHEVCDecoderCreateInstance; then
         rm -f "$RETAG_CACHE/AppleVideoDecoder"
     fi
     extract_and_retag "/System/Library/VideoDecoders/AVD.videodecoder" \
@@ -1792,7 +1797,7 @@ if ! grep -q 'AppleMultitouchTimestampSyncUC' "$TARGET/System/Library/Sandbox/Pr
     exit 1
 fi
 if [ -f "$TARGET/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/MacOS/AppleVideoDecoder" ] && \
-   ! xcrun dyld_info -exports "$TARGET/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/MacOS/AppleVideoDecoder" 2>/dev/null | grep -q "_AppleAVDWrapperHEVCDecoderCreateInstance"; then
+   ! has_export "$TARGET/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/MacOS/AppleVideoDecoder" _AppleAVDWrapperHEVCDecoderCreateInstance; then
     echo "Verification failed: AppleVideoDecoder.bundle missing exported _AppleAVDWrapperHEVCDecoderCreateInstance." >&2
     exit 1
 fi
@@ -1819,3 +1824,6 @@ for g9bin in \
 done
 echo "  [OK] All critical boot, uncached G9G12 GPU (dyld_info + codesign), Wi-Fi, AppOS Cryptex (Safari), patched DSC, and LaunchDaemon artifacts verified!"
 echo "  [*] Run scripts/build-bootset.sh next so TrustCache v2 includes all G9G12 binaries + patched DSC subcaches."
+
+# bash 3.2 of macOS can end with status 0 on an error: tell the caller that this really is the end
+[ -z "${STAGE_DONE_FILE:-}" ] || touch "$STAGE_DONE_FILE"
