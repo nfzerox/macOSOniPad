@@ -29,8 +29,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[1/3] Creating temporary 32 GiB APFS sparseimage for full macOS ${MAC_VERSION:-$MAC_BUILD} (${MAC_BUILD}) staging..."
-hdiutil create -size 32g -type SPARSE -fs APFS -volname macOS-iPad-Stage "$IMG" >/dev/null
+echo "[1/3] Creating temporary ${STAGE_IMG_SIZE:-64g} APFS sparseimage for full macOS ${MAC_VERSION:-$MAC_BUILD} (${MAC_BUILD}) staging..."
+hdiutil create -size "${STAGE_IMG_SIZE:-64g}" -type SPARSE -fs APFS -volname macOS-iPad-Stage "$IMG" >/dev/null
 if [ "$(id -u)" -eq 0 ]; then
     hdiutil attach "$IMG" -mountpoint "$MNT" -owners on -nobrowse >/dev/null
     STAGE_ARGS=()
@@ -48,9 +48,14 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
 fi
 
 echo "[2/3] Running full scripts/stage-rootfs.sh into $STAGE_DIR (layout=$VOLUME_LAYOUT, cryptex=$CRYPTEX_MODE)..."
+STAGE_DONE_FILE="$MNT/.stage-done"
+rm -f "$STAGE_DONE_FILE"
+STAGE_DONE_FILE="$STAGE_DONE_FILE" \
 MACOSONIPAD_VOLUME_LAYOUT="$VOLUME_LAYOUT" \
 MACOSONIPAD_CRYPTEX="$CRYPTEX_MODE" \
     "$REPO/scripts/stage-rootfs.sh" "$STAGE_DIR" ${STAGE_ARGS[@]+"${STAGE_ARGS[@]}"}
+[ -f "$STAGE_DONE_FILE" ] || { echo "Error: stage-rootfs.sh did not finish" >&2; exit 1; }
+rm -f "$STAGE_DONE_FILE"
 
 if [ "$VOLUME_LAYOUT" = "split" ]; then
     echo "[3/3] Splitting staged rootfs into Macintosh HD / Data / Preboot PAX tarballs..."
