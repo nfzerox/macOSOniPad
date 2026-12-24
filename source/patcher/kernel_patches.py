@@ -5131,7 +5131,7 @@ def patch_audit_and_csrctl_cave(
     # 9. EL0 ARMv8.4/v8.5/v8.6 instruction emulator (FEAT_DIT, FEAT_SB, FEAT_ECV, FlagM, LRCPC2)
     #    + companion caves (FEAT_FRINTTS, FEAT_SHA512, FEAT_FHM) + rate-limited UART logger
     ext_src = cave_src.parent / "arm64_emu_ext_cave.c"
-    ext_budget = 0x6C0
+    ext_budget = 0x880
     bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
     if bb is not None and "__TEXT_EXEC" in bb.segments:
         # Place at +0x4000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
@@ -5152,6 +5152,7 @@ def patch_audit_and_csrctl_cave(
             "copyin": copyin_va,
             **_find_user_atomics(fk),
             "ml_sign_thread_state": externals["ml_sign_thread_state"],
+            "jit_patch_insn": syms["jit_patch_insn"],
             "sleh_undef_prev_trampoline": syms["sleh_undef_emulate_trampoline"],
             "sleh_sync_clean_exit": externals["sleh_sync_clean_exit"],
         },

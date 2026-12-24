@@ -1679,10 +1679,10 @@ extern void ml_sign_thread_state(void *st, uint64_t pc, uint64_t cpsr,
 extern void ml_phys_write_data(uint64_t paddr, uint64_t val_lo, uint64_t val_hi, int size);
 
 /* Translate an EL0 VA for write under the thread's active APRR_EL0 (honors
- * pthread_jit_write_protect_np(0)) and store nbytes (1/2/4/8) via physmap.
- * Needed because __bcopyout() uses EL1 stores under APRR_EL1, where MAP_JIT
- * PTEs are read-only and always fail with EFAULT even when EL0 has write access. */
-static int at_s1e0w_pa(uint64_t va, uint64_t *pa_out) {
+ * pthread_jit_write_protect_np(0)) and store nbytes (1/2/4/8, not across 4K) via physmap.
+ * Interrupts stay off until the store is done: preempted in between, the thread would write
+ * to a physical page that may belong to someone else by then. */
+static int jit_phys_write(uint64_t va, uint64_t v, int nbytes) {
     uint64_t daif, par;
     __asm__ volatile(
         "mrs %0, daif\n"
@@ -1690,31 +1690,59 @@ static int at_s1e0w_pa(uint64_t va, uint64_t *pa_out) {
         "at s1e0w, %2\n"
         "isb\n"
         "mrs %1, par_el1\n"
-        "msr daif, %0\n"
         : "=&r"(daif), "=&r"(par)
         : "r"(va)
         : "memory"
     );
-    if (par & 1ULL) return -1;
-    *pa_out = (par & 0x0000FFFFFFFFF000ULL) | (va & 0xFFFULL);
-    return 0;
+    if (!(par & 1ULL)) {
+        ml_phys_write_data((par & 0x0000FFFFFFFFF000ULL) | (va & 0xFFFULL), v, 0ULL, nbytes);
+    }
+    __asm__ volatile("msr daif, %0\n" : : "r"(daif) : "memory");
+    return (par & 1ULL) ? -1 : 0;
 }
 
+/* Needed because __bcopyout() uses EL1 stores under APRR_EL1, where MAP_JIT PTEs are
+ * read-only and always fail with EFAULT even when EL0 has write access. */
 static int stlur_jit_write(uint64_t addr, uint64_t v, uint64_t nbytes) {
     uint64_t probe = 0;
     if (copyin(addr, &probe, nbytes) != 0) return -1;
     uint64_t clean = addr & 0x00FFFFFFFFFFFFFFULL;
-    uint64_t pa = 0;
-    if (((clean & 0xFFFULL) + nbytes) <= 0x1000ULL) {
-        if (at_s1e0w_pa(clean, &pa) != 0) return -1;
-        ml_phys_write_data(pa, v, 0ULL, (int)nbytes);
-        return 0;
-    }
+    if (((clean & 0xFFFULL) + nbytes) <= 0x1000ULL) return jit_phys_write(clean, v, (int)nbytes);
     for (uint64_t i = 0; i < nbytes; i++) {
-        if (at_s1e0w_pa(clean + i, &pa) != 0) return -1;
-        ml_phys_write_data(pa, (v >> (i * 8u)) & 0xFFULL, 0ULL, 1);
+        if (jit_phys_write(clean + i, (v >> (i * 8u)) & 0xFFULL, 1) != 0) return -1;
     }
     return 0;
+}
+
+/* Overwrites one instruction of MAP_JIT memory. The page is JIT memory if EL0 may write to it
+ * once this thread's APRR mask is switched from "no W" (2) to "no X" (1) for the JIT index, as
+ * pthread_jit_write_protect_np(0) does; pages of files stay read-only. Interrupts are off from
+ * the translation to the store, which is far shorter than reclaiming a page takes. */
+int jit_patch_insn(uint64_t pc, uint32_t insn) {
+    uint64_t daif, par, mask;
+    __asm__ volatile("mrs %0, daif\nmsr daifset, #3\nmrs %1, S3_4_C15_C2_7\n" : "=r"(daif), "=r"(mask));
+    if (((mask >> 24) & 0xFu) != 2u) {
+        __asm__ volatile("msr daif, %0\n" : : "r"(daif));
+        return 0;
+    }
+    __asm__ volatile(
+        "msr S3_4_C15_C2_7, %1\n"
+        "isb\n"
+        "at s1e0w, %2\n"
+        "isb\n"
+        "mrs %0, par_el1\n"
+        "msr S3_4_C15_C2_7, %3\n"
+        "isb\n"
+        : "=&r"(par)
+        : "r"(mask ^ (3ULL << 24)), "r"(pc), "r"(mask)
+        : "memory"
+    );
+    if (!(par & 1ULL)) {
+        ml_phys_write_data((par & 0x0000FFFFFFFFF000ULL) | (pc & 0xFFFULL), insn, 0ULL, 4);
+        __asm__ volatile("dsb ish\nic ialluis\ndsb ish\nisb\n" ::: "memory");
+    }
+    __asm__ volatile("msr daif, %0\n" : : "r"(daif));
+    return !(par & 1ULL);
 }
 
 static inline void ss64_finish_emulate(char *st, uint64_t new_pc) {
