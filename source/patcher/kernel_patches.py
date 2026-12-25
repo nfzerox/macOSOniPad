@@ -6749,6 +6749,57 @@ def patch_iosurface_global_lookup(fk: FilesetKernel) -> None:
     )
 
 
+def patch_iogpu_protected_content(fk: FilesetKernel) -> None:
+    """Allow macOS WindowServer and Metal clients to wrap protected IOSurfaces in IOGPUFamily.
+
+    In iPadOS `IOGPUDevice::initWithTask`, bit 1 (`#2`) of `this+0x40` is gated on the
+    iPadOS-only `com.apple.private.ggdsw.GPUProcessProtectedContent` entitlement. macOS
+    `WindowServer` has `com.apple.QuartzCore.secure-mode` and `com.apple.private.iosurfaceinfo`
+    but lacks this iPadOS-only entitlement, causing `IOGPUResource::newResourceWithIOSurface`
+    (and the other protected resource constructors) to reject protected `&w4a` (`BGRA10_XR`)
+    DolbyVision/HDR surfaces from `TV.app`/`Music.app` and abort `WindowServer` in
+    `WSCompositeDestinationCreateWithMetalTexture`.
+
+    In `IOGPUDevice::initWithTask`:
+        adrp  x1, "com.apple.private.ggdsw.GPUProcessProtectedContent"
+        add   x1, x1, #...
+        blraa x8, x9
+        ldrb  w8, [x19, #0x40]
+        cmp   w0, #0
+        mov   w9, #2
+        csel  w9, w9, wzr, ne       -> nop (keep w9 = #2)
+        and   w8, w8, #0xfffffffd
+        orr   w8, w8, w9
+        strb  w8, [x19, #0x40]
+    """
+    bid = "com.apple.iokit.IOGPUFamily"
+    if bid not in fk.entries:
+        return
+    sva = fk.find_cstring(b"com.apple.private.ggdsw.GPUProcessProtectedContent\x00", bid)
+    xrefs = fk.find_adrp_add_xrefs(sva, bid)
+    if len(xrefs) != 1:
+        raise LookupError(f"IOGPUFamily GPUProcessProtectedContent: expected 1 xref, got {len(xrefs)}")
+    xref = xrefs[0]
+    for off in range(8, 48, 4):
+        va = xref + off
+        insn = fk.read_u32(va)
+        # csel wD, wD, wzr, ne: 0x1a9f1000 | (rd << 5) | rd
+        if (insn & 0xFFFFFC00) == 0x1A9F1000:
+            rd = insn & 0x1F
+            rn = (insn >> 5) & 0x1F
+            prev = fk.read_u32(va - 4)
+            if rd == rn and prev == (0x52800040 | rd):  # mov wD, #2
+                fk.patch_u32(
+                    "iokit.iogpu_protected_content",
+                    va,
+                    0xD503201F,  # nop
+                    expected_insn=insn,
+                    note="IOGPUDevice::initWithTask: grant protected IOSurface access without iPadOS-only GPUProcessProtectedContent entitlement",
+                )
+                return
+    raise LookupError(f"IOGPUDevice::initWithTask: could not find mov #2 + csel ne after {xref:#x}")
+
+
 def patch_iokit_iosurface_root_name(fk: FilesetKernel) -> None:
     """Expose IOSurfaceRoot under its macOS IORegistry node name ("IOSurfaceRoot").
 
@@ -13284,6 +13335,7 @@ def _apply_all_kernel_patches_inner(
         # original "IOCoreSurfaceRoot" name and retries with sleep(1) for ~4 minutes.
         patch_iokit_iosurface_root_name(fk)
     patch_iosurface_global_lookup(fk)
+    patch_iogpu_protected_content(fk)
     patch_iokit_disable_dext_crash_panic(fk)
     patch_multitouch_hid_plugin(fk)
     if os.environ.get("MACOSONIPAD_ENABLE_STYLUS", "1") == "1":
