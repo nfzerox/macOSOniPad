@@ -14,6 +14,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <os/log.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -261,35 +262,85 @@ static void *agx_a13_dev_new_tex(__unsafe_unretained id self, SEL _cmd, __unsafe
 }
 
 /*
- * Compressed IOSurface fallback for WindowServer / QuartzCore (`&w4a` BGRA10_XR,
- * `&BGA`, etc.). On G11/G12 GPUs, AGX rejects compressed IOSurfaces when the
- * descriptor includes MTLTextureUsagePixelFormatView (0x10) or ShaderWrite (0x02)
- * or allowGPUOptimizedContents=NO, causing WindowServer to log
- * "Failed to allocate ... &w4a framebuffer MTLPixelFormatBGRA10_XR" and abort
- * in WSCompositeDestinationCreateWithMetalTexture during Color Filters or HDR/TV.
+ * IOSurface Metal texture compatibility fallback for WindowServer / QuartzCore /
+ * AirPlay virtual displays (`&w4a` BGRA10_XR, `&BGA`, `420v`, linear/uncompressed
+ * virtual display surfaces, or macOS MTLStorageModeManaged descriptors).
+ * On G11/G12 GPUs, AGX rejects:
+ *   - compressed IOSurfaces with PixelFormatView (0x10), ShaderWrite (0x02), or
+ *     allowGPUOptimizedContents=NO;
+ *   - linear / virtual-display IOSurfaces with allowGPUOptimizedContents=YES,
+ *     MTLStorageModeManaged (1), or unsupported RenderTarget usage.
  */
-static id agx_clone_desc_for_compressed_iosurface(__unsafe_unretained id desc, bool force_fbo) {
+static id agx_clone_desc_for_iosurface(__unsafe_unretained id desc, int mode) {
     static SEL s_usage = NULL, s_setUsage = NULL, s_setOpt = NULL, s_setFbo = NULL;
+    static SEL s_storage = NULL, s_setStorage = NULL;
     if (!s_usage) {
-        s_usage    = sel_registerName("usage");
-        s_setUsage = sel_registerName("setUsage:");
-        s_setOpt   = sel_registerName("setAllowGPUOptimizedContents:");
-        s_setFbo   = sel_registerName("setFramebufferOnly:");
+        s_usage      = sel_registerName("usage");
+        s_setUsage   = sel_registerName("setUsage:");
+        s_setOpt     = sel_registerName("setAllowGPUOptimizedContents:");
+        s_setFbo     = sel_registerName("setFramebufferOnly:");
+        s_storage    = sel_registerName("storageMode");
+        s_setStorage = sel_registerName("setStorageMode:");
     }
     void *raw = ((void *(*)(id, SEL))objc_msgSend)(desc, s_sel_copy);
     id cloned = (__bridge_transfer id)raw;
     if (!cloned) return nil;
     uint64_t usage = ((uint64_t (*)(id, SEL))objc_msgSend)(cloned, s_usage);
-    uint64_t safe_usage = force_fbo ? 5ULL /* ShaderRead | RenderTarget */
-                                    : ((usage & ~0x12ULL /* ~PixelFormatView & ~ShaderWrite */) | 1ULL);
+    if (class_respondsToSelector(object_getClass(cloned), s_storage) &&
+        class_respondsToSelector(object_getClass(cloned), s_setStorage)) {
+        uint64_t sm = ((uint64_t (*)(id, SEL))objc_msgSend)(cloned, s_storage);
+        if (sm == 1ULL /* MTLStorageModeManaged */) {
+            ((void (*)(id, SEL, uint64_t))objc_msgSend)(cloned, s_setStorage, 0ULL /* Shared */);
+        }
+    }
+    uint64_t safe_usage;
+    bool allow_opt;
+    bool fbo;
+    if (mode == 0) {
+        safe_usage = (usage & ~0x12ULL /* ~PixelFormatView & ~ShaderWrite */) | 1ULL;
+        allow_opt = true;
+        fbo = false;
+    } else if (mode == 1) {
+        safe_usage = 5ULL; /* ShaderRead | RenderTarget */
+        allow_opt = true;
+        fbo = true;
+    } else if (mode == 2) {
+        safe_usage = 5ULL; /* ShaderRead | RenderTarget, linear/non-optimized */
+        allow_opt = false;
+        fbo = false;
+    } else {
+        safe_usage = 1ULL; /* ShaderRead only, linear */
+        allow_opt = false;
+        fbo = false;
+    }
     ((void (*)(id, SEL, uint64_t))objc_msgSend)(cloned, s_setUsage, safe_usage);
     if (class_respondsToSelector(object_getClass(cloned), s_setOpt)) {
-        ((void (*)(id, SEL, bool))objc_msgSend)(cloned, s_setOpt, true);
+        ((void (*)(id, SEL, bool))objc_msgSend)(cloned, s_setOpt, allow_opt);
     }
-    if (force_fbo && class_respondsToSelector(object_getClass(cloned), s_setFbo)) {
-        ((void (*)(id, SEL, bool))objc_msgSend)(cloned, s_setFbo, true);
+    if (class_respondsToSelector(object_getClass(cloned), s_setFbo)) {
+        ((void (*)(id, SEL, bool))objc_msgSend)(cloned, s_setFbo, fbo);
     }
     return cloned;
+}
+
+static void agx_log_iosurf_tex_failure(__unsafe_unretained id desc, uint64_t plane) {
+    static _Atomic uint32_t s_log_cnt = 0;
+    if (atomic_fetch_add_explicit(&s_log_cnt, 1, memory_order_relaxed) >= 16) return;
+    static SEL s_w = NULL, s_h = NULL, s_u = NULL, s_sm = NULL;
+    if (!s_w) {
+        s_w  = sel_registerName("width");
+        s_h  = sel_registerName("height");
+        s_u  = sel_registerName("usage");
+        s_sm = sel_registerName("storageMode");
+    }
+    uint64_t fmt = ((uint64_t (*)(id, SEL))objc_msgSend)(desc, s_sel_pixelFormat);
+    uint64_t w   = ((uint64_t (*)(id, SEL))objc_msgSend)(desc, s_w);
+    uint64_t h   = ((uint64_t (*)(id, SEL))objc_msgSend)(desc, s_h);
+    uint64_t u   = ((uint64_t (*)(id, SEL))objc_msgSend)(desc, s_u);
+    uint64_t sm  = ((uint64_t (*)(id, SEL))objc_msgSend)(desc, s_sm);
+    os_log_error(OS_LOG_DEFAULT,
+                 "[agxa12-glue] newTextureWithDescriptor:iosurface:plane: failed fmt=%llu %llux%llu usage=0x%llx sm=%llu plane=%llu",
+                 fmt, w, h, u, sm, plane);
 }
 
 static void *agx_dev_new_tex_iosurf_common(int fam, __unsafe_unretained id self, SEL _cmd,
@@ -298,12 +349,11 @@ static void *agx_dev_new_tex_iosurf_common(int fam, __unsafe_unretained id self,
     if (__builtin_expect(tex != NULL || !desc || !surf, 1)) {
         return tex;
     }
-    id c1 = agx_clone_desc_for_compressed_iosurface(desc, false);
-    if (c1) tex = g_orig_dev_new_tex_iosurf[fam](self, _cmd, c1, surf, plane);
-    if (!tex) {
-        id c2 = agx_clone_desc_for_compressed_iosurface(desc, true);
-        if (c2) tex = g_orig_dev_new_tex_iosurf[fam](self, _cmd, c2, surf, plane);
+    for (int mode = 0; mode < 4 && !tex; mode++) {
+        id c = agx_clone_desc_for_iosurface(desc, mode);
+        if (c) tex = g_orig_dev_new_tex_iosurf[fam](self, _cmd, c, surf, plane);
     }
+    if (!tex) agx_log_iosurf_tex_failure(desc, plane);
     return tex;
 }
 
@@ -323,12 +373,11 @@ static void *agx_dev_new_tex_iosurf_slice_common(int fam, __unsafe_unretained id
     if (__builtin_expect(tex != NULL || !desc || !surf, 1)) {
         return tex;
     }
-    id c1 = agx_clone_desc_for_compressed_iosurface(desc, false);
-    if (c1) tex = g_orig_dev_new_tex_iosurf_slice[fam](self, _cmd, c1, surf, plane, slice);
-    if (!tex) {
-        id c2 = agx_clone_desc_for_compressed_iosurface(desc, true);
-        if (c2) tex = g_orig_dev_new_tex_iosurf_slice[fam](self, _cmd, c2, surf, plane, slice);
+    for (int mode = 0; mode < 4 && !tex; mode++) {
+        id c = agx_clone_desc_for_iosurface(desc, mode);
+        if (c) tex = g_orig_dev_new_tex_iosurf_slice[fam](self, _cmd, c, surf, plane, slice);
     }
+    if (!tex) agx_log_iosurf_tex_failure(desc, plane);
     return tex;
 }
 

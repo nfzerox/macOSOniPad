@@ -8,8 +8,11 @@
  * gOFVariablesPerm loop:
  *   x20 = matched or default-sentinel table entry
  *   x22 = variable name C string
- *   w19 = operation (1 = read, 2 = write, 3..5 = delete)
+ *   w19 = operation (0 = init, 1 = read, 2 = write, 3..5 = delete/obliterate)
  *   x24 = output permission bitmask (0x40 = default, 0x4 = KernelOnly)
+ *
+ * Allows read (1) and root delete/reclaim (3..5) while blocking writes (2) and
+ * init (0) for exact names and trailing-'*' prefix patterns.
  * Clobbers only x8-x11 (dead across the hook site).
  */
 .text
@@ -19,6 +22,8 @@ nvram_perm_filter:
     ldr     x24, [x20, #8]
     cmp     w19, #1
     b.eq    .Lnv_done
+    cmp     w19, #3
+    b.hs    .Lnv_done
     cmp     x24, #0x40
     b.ne    .Lnv_done
     cbz     x22, .Lnv_done
@@ -29,10 +34,13 @@ nvram_perm_filter:
     mov     x11, x22
 .Lnv_cmp:
     ldrb    w9, [x8], #1
+    cmp     w9, #'*'
+    b.eq    .Lnv_block
     ldrb    w10, [x11], #1
     cmp     w9, w10
     b.ne    .Lnv_skip
     cbnz    w9, .Lnv_cmp
+.Lnv_block:
     mov     x24, #4
     b       .Lnv_done
 .Lnv_skip:
@@ -45,15 +53,13 @@ nvram_perm_filter:
     b       nvram_perm_resume
 
 .Lnv_blocked_vars:
-    .asciz "BluetoothInfo"
-    .asciz "BluetoothUHEDevices"
-    .asciz "bluetoothInternalControllerInfo"
-    .asciz "bluetoothActiveControllerInfo"
-    .asciz "bluetoothExternalDongleFailed"
+    .asciz "Bluetooth*"
+    .asciz "bluetooth*"
     .asciz "preferred-networks"
     .asciz "current-network"
     .asciz "preferred-count"
-    .asciz "fmm-computer-name"
+    .asciz "fmm-*"
+    .asciz "efi-*"
     .asciz "LocationServicesEnabled"
     .asciz "prev-lang:kbd"
     .asciz "prev-lang-diags:kbd"

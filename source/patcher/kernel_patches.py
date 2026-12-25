@@ -443,6 +443,7 @@ def patch_ppl_allow_map_jit(fk: FilesetKernel) -> None:
     #          panics if a trust >= 8 main binary (e.g. node) remaps a slice of itself via mach_vm_remap.
     patched_jit_ovl = False
     patched_subfile = False
+    patched_nested_main = False
     patched_main_remap = False
     for off in range(0x80, 0x300, 4):
         va = assoc_anchor + off
@@ -481,6 +482,25 @@ def patch_ppl_allow_map_jit(fk: FilesetKernel) -> None:
                 note="Allow sub-file mach_vm_remap (cs_offset != 0) for trust>=8 binaries (V8 EmbeddedBuiltins & libffi)",
             )
             patched_subfile = True
+        # (b2) PMAP_TYPE_NESTED main-binary panic: Apple's Rosetta aot_shared_cache.0..6 sets
+        #      CS_EXECSEG_MAIN_BINARY (0x1) and is mapped into the x86_64 nested shared region.
+        #      Pattern: cmp w10, #3; b.ne ...; cmp w9, #7; b.ls ...; tbnz w8, #0, panic_nested_main
+        if (
+            not patched_nested_main
+            and w0 == 0x71000D5F                           # cmp w10, #3 (PMAP_TYPE_NESTED)
+            and (w1 & 0xFF00001F) == 0x54000001            # b.ne
+            and fk.read_u32(va + 8) == 0x71001D3F          # cmp w9, #7
+            and (fk.read_u32(va + 12) & 0xFF00001F) == 0x54000009  # b.ls
+            and (fk.read_u32(va + 16) & 0xFFF8001F) == 0x37000008  # tbnz w8, #0, panic
+        ):
+            fk.patch_u32(
+                "ppl.pmap_cs_nested_allow_main_binary",
+                va + 16,
+                NOP,
+                expected_insn=fk.read_u32(va + 16),
+                note="Allow CS_EXECSEG_MAIN_BINARY (Rosetta aot_shared_cache) in nested shared region pmap",
+            )
+            patched_nested_main = True
         # (c) main-binary trust >= 8 exact-match check: preserve the idempotent duplicate fast-path
         #     (start/size/offset == main_binary -> return 0), and redirect ONLY the 3 mismatch-panic
         #     `b.ne panic` branches (`+0x14`, `+0x20`, `+0x2c`) to the existing multi-segment handler
@@ -512,10 +532,10 @@ def patch_ppl_allow_map_jit(fk: FilesetKernel) -> None:
                     note=f"Redirect main-binary {tag} mismatch panic -> multi-segment handler {multi_seg_va:#x}",
                 )
             patched_main_remap = True
-    if not (patched_jit_ovl and patched_subfile and patched_main_remap):
+    if not (patched_jit_ovl and patched_subfile and patched_nested_main and patched_main_remap):
         raise LookupError(
             f"Missing pmap_cs_associate remap hooks after {assoc_anchor:#x}: "
-            f"jit_ovl={patched_jit_ovl} subfile={patched_subfile} main_remap={patched_main_remap}"
+            f"jit_ovl={patched_jit_ovl} subfile={patched_subfile} nested_main={patched_nested_main} main_remap={patched_main_remap}"
         )
 
 
@@ -714,19 +734,19 @@ def patch_vm_map_macos_jit(fk: FilesetKernel) -> None:
         note="csm_associate_debug_region: ret",
     )
 
-    # 6. pmap_cs_check_pte_exclusivity: allow same-pmap MAP_JIT/unsigned page re-faults
-    #    (e.g. write fault -> exec fault on V8/Node MAP_JIT pages) without requiring
-    #    pmap_cs_allow_modified_code_pages or com.apple.private.cs.debugger (cross-pmap stays enforced).
-    #    Anchored by the 2nd com.apple.private.cs.debugger xref in com.apple.kernel (not csm_associate_debug).
+    # 6. pmap_cs_check_pte_exclusivity: allow same-pmap and fork()-COW MAP_JIT/unsigned page
+    #    re-faults (V8/Node MAP_JIT pages, Rosetta 2 fork() COW MAP_JIT cache) without requiring
+    #    pmap_cs_allow_modified_code_pages or com.apple.private.cs.debugger (matching macOS).
     excl_xrefs = [x for x in fk.find_adrp_add_xrefs(dbg_str, "com.apple.kernel") if x != dbg_xrefs[0]]
     if len(excl_xrefs) != 1:
         raise LookupError(f"Expected 1 pmap_cs_check_pte_exclusivity debugger xref, got {len(excl_xrefs)}")
     excl_anchor = excl_xrefs[0]
     # Walk back for:
     #   (a) `ldaprb w8, [x8]; tbnz w8, #0, same_pmap_check; mov w0, #0x32` (-0x60..-0x40)
-    #   (b) `ldrb w8, [x19, #0xc2]; tst w8, #1; mov w8, #0x32; csel w0, wzr, w8, ne` (-0x20..-0x08)
-    #   (c) `ldrb w8, [x19, #0xc2]; tbnz w8, #0, ret_ok` (-0x08..-0x04)
-    p_mod, p_csel, p_same = False, False, False
+    #   (b) `cmp x20, x19 ; b.eq same_pmap_ok` (-0x40..-0x30) -> allow cross-pmap fork() COW MAP_JIT
+    #   (c) `ldrb w8, [x19, #0xc2]; tst w8, #1; mov w8, #0x32; csel w0, wzr, w8, ne` (-0x20..-0x08)
+    #   (d) `ldrb w8, [x19, #0xc2]; tbnz w8, #0, ret_ok` (-0x08..-0x04)
+    p_mod, p_fork, p_csel, p_same = False, False, False, False
     for off in range(4, 0x70, 4):
         va = excl_anchor - off
         w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
@@ -743,6 +763,19 @@ def patch_vm_map_macos_jit(fk: FilesetKernel) -> None:
                 note="pmap_cs_check_pte_exclusivity: proceed to same-pmap check without cs_allow_modified_code_pages",
             )
             p_mod = True
+        if not p_fork and w0 == 0xEB13029F and (w1 & 0xFF00001F) == 0x54000000:
+            disp = (w1 >> 5) & 0x7FFFF
+            if disp & (1 << 18):
+                disp -= 1 << 19
+            tgt = (va + 4) + (disp << 2)
+            fk.patch_u32(
+                "vm.pmap_cs_excl_allow_fork_cow",
+                va + 4,
+                fk.encode_b(va + 4, tgt),
+                expected_insn=w1,
+                note="pmap_cs_check_pte_exclusivity: allow fork() COW-shared MAP_JIT pages across parent/child pmaps",
+            )
+            p_fork = True
         if not p_csel and w0 == 0x39430A68 and w1 == 0x7200011F and w2 == 0x52800648 and fk.read_u32(va + 12) == 0x1A8813E0:
             fk.patch_u32(
                 "vm.pmap_cs_excl_allow_same_pmap_1",
@@ -766,10 +799,10 @@ def patch_vm_map_macos_jit(fk: FilesetKernel) -> None:
                     note="pmap_cs_check_pte_exclusivity: allow same-pmap MAP_JIT/unsigned re-fault (fixes Node/V8)",
                 )
                 p_same = True
-    if not (p_mod and p_csel and p_same):
+    if not (p_mod and p_fork and p_csel and p_same):
         raise LookupError(
             f"Missing pmap_cs_check_pte_exclusivity hooks before {excl_anchor:#x}: "
-            f"mod={p_mod} csel={p_csel} same={p_same}"
+            f"mod={p_mod} fork={p_fork} csel={p_csel} same={p_same}"
         )
 
 
@@ -2202,8 +2235,9 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
     syms = sm.get("symbols", sm)
 
     req = [
-        "_ml_grade_binary", "_exec_mach_imgact", "_load_machfile", "_parse_machfile",
+        "_ml_grade_binary", "_fatfile_getarch", "_exec_mach_imgact", "_load_machfile", "_parse_machfile",
         "_load_dylinker", "_load_unixthread", "_vm_map_create_with_page_shift",
+        "_vm_map_exec",
         "_pmap_create_options", "_ml_static_ptovirt", "_vm_map_fork",
         "_vm_shared_region_enter", "_IORWLockWrite", "_IORWLockRead", "_lck_rw_done",
         "_pmap_enter_options_addr", "_sptm_kvtophys", "_kalloc_data", "_strcmp",
@@ -2241,11 +2275,24 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
     if fk.read_u32(ml_grade_va) != 0x52800188:  # mov w8, #0xc
         raise AssertionError(f"Unexpected _ml_grade_binary prologue @ {ml_grade_va:#x}: {fk.read_u32(ml_grade_va):#x}")
 
+    fat_getarch_va = syms["_fatfile_getarch"]
+    fat_match_va = None
+    for off in range(0, 0x100, 4):
+        va = fat_getarch_va + off
+        if fk.read_u32(va) == 0x0A19014A and (fk.read_u32(va + 4) & 0xFF00001F) == 0x3500000A:
+            fat_match_va = va
+            break
+    if fat_match_va is None:
+        raise LookupError(f"Could not locate and w10, w10, w25 in _fatfile_getarch ({fat_getarch_va:#x})")
+
     # _exec_mach_imgact: `mov w20, #0xc ; movk w20, #0x100, lsl #16 ; ldr w8, [x24, #4] ; cmp w8, w20`
+    # and `ldr w4, [x8, #4]` right before `bl _vm_map_exec` (pass imgp->ip_origcputype instead of host ARM64)
     em_va = syms["_exec_mach_imgact"]
     em_cpu_va = None
     em_prefault_bl_va = None
+    em_vme_cputype_va = None
     prefault_va = syms["_exec_prefault_data"]
+    vm_map_exec_va = syms["_vm_map_exec"]
     for off in range(0, 0xF00, 4):
         va = em_va + off
         w = fk.read_u32(va)
@@ -2260,10 +2307,18 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             imm = w & 0x03FFFFFF
             if imm & (1 << 25):
                 imm -= 1 << 26
-            if va + (imm << 2) == prefault_va:
+            tgt = va + (imm << 2)
+            if tgt == prefault_va:
                 em_prefault_bl_va = va
-    if em_cpu_va is None or em_prefault_bl_va is None:
-        raise LookupError(f"Could not locate _exec_mach_imgact hooks (cpu={em_cpu_va}, prefault={em_prefault_bl_va})")
+            elif tgt == vm_map_exec_va and em_vme_cputype_va is None:
+                for back in range(4, 0x70, 4):
+                    if fk.read_u32(va - back) == 0xB9400504:  # ldr w4, [x8, #4]
+                        em_vme_cputype_va = va - back
+                        break
+    if em_cpu_va is None or em_prefault_bl_va is None or em_vme_cputype_va is None:
+        raise LookupError(
+            f"Could not locate _exec_mach_imgact hooks (cpu={em_cpu_va}, prefault={em_prefault_bl_va}, vme_cpu={em_vme_cputype_va})"
+        )
 
     # _load_machfile: `bl _pmap_create_options` and `bl _vm_map_create_with_page_shift`
     lm_va = syms["_load_machfile"]
@@ -2286,12 +2341,15 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
     if lm_pmapcreate_bl_va is None or lm_vmcreate_bl_va is None:
         raise LookupError(f"Could not locate _load_machfile hooks (pmap_create={lm_pmapcreate_bl_va}, vm_create={lm_vmcreate_bl_va})")
 
-    # _vm_map_fork: `bl _pmap_create_options`
+    # _vm_map_fork: `str w2, [sp, #0x5c]` (fork options) + `bl _pmap_create_options`
     vf_va = syms["_vm_map_fork"]
+    vf_opts_str_va = None
     vf_pmapcreate_bl_va = None
     for off in range(0, 0x200, 4):
         va = vf_va + off
         w = fk.read_u32(va)
+        if vf_opts_str_va is None and w == 0xB9005FE2:  # str w2, [sp, #0x5c]
+            vf_opts_str_va = va
         if (w & 0xFC000000) == 0x94000000:
             imm = w & 0x03FFFFFF
             if imm & (1 << 25):
@@ -2299,8 +2357,8 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             if va + (imm << 2) == pmap_create_va:
                 vf_pmapcreate_bl_va = va
                 break
-    if vf_pmapcreate_bl_va is None:
-        raise LookupError(f"Could not locate bl _pmap_create_options in _vm_map_fork @ {vf_va:#x}")
+    if vf_opts_str_va is None or vf_pmapcreate_bl_va is None:
+        raise LookupError(f"Could not locate _vm_map_fork hooks (opts={vf_opts_str_va}, pmap_create={vf_pmapcreate_bl_va})")
 
     # _vm_shared_region_enter: CPU_TYPE_X86_64 base/size switch + dynamic target_page_shift
     sre_va = syms["_vm_shared_region_enter"]
@@ -2671,9 +2729,108 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         raise LookupError(f"Expected 1 _ipc_validate_kmsg_header_from_user policy unpack site, got {len(ipc_val_hits)}")
     ipc_val_lsr_va = ipc_val_hits[0]
 
+    # 2i. Locate _vm_map_entry_cs_associate (PPL code-signing monitor association):
+    #     On iPadOS, PPL rejects 4 KiB x86_64 code signatures and strips VM_PROT_ALLEXEC
+    #     from both entry->protection and entry->max_protection, causing Rosetta's JIT to
+    #     reject x86_64 dyld/__TEXT as non-executable. Skip PPL cs_associate on x86_64 maps.
+    cs_assoc_hits: list[int] = []
+    for off in range(0, k_texec_ipc.filesize - 0x40, 4):
+        w0, w1, w2 = struct.unpack_from("<3I", fk.buf, ipc_fo + off)
+        if w0 == 0xF8458C10 and (w1 & 0xFF00001F) == 0xB4000010 and w2 == 0xD503237F:
+            win = struct.unpack_from("<12I", fk.buf, ipc_fo + off + 12)
+            if 0xF2E4A193 in win:  # movk x19, #0x250c, lsl #48 (map->pmap PACDA salt)
+                cs_assoc_hits.append(k_texec_ipc.vmaddr + off)
+    if len(cs_assoc_hits) != 1:
+        raise LookupError(f"Expected 1 _vm_map_entry_cs_associate site, got {len(cs_assoc_hits)}")
+    cs_assoc_va = cs_assoc_hits[0]
+
+    sysent_va, _ = _find_bsd_syscall_table(fk)
+    munmap_va = fk.base_va + (fk.read_u64(sysent_va + 73 * 24) & 0x3FFFFFFF)
+
     # 3. Allocate exec + data caves and compile rosetta_cave.c
+    # Locate _mach_vm_region -> b _vm_map_region, __Xmach_vm_region -> bl _vm_map_region,
+    # and __Xmach_vm_region_recurse -> bl _vm_map_region_recurse_64
+    vm_map_region_va = syms["_vm_map_region"]
+    vm_map_region_recurse_va = syms["_vm_map_region_recurse_64"]
+    mvr_va = syms["_mach_vm_region"]
+    mvr_b_va = None
+    for off in range(0, 0x40, 4):
+        va = mvr_va + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x14000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if va + (imm << 2) == vm_map_region_va:
+                mvr_b_va = va
+                break
+    xmv_va = syms["__Xmach_vm_region"]
+    xmv_bl_va = None
+    for off in range(0, 0x160, 4):
+        va = xmv_va + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if va + (imm << 2) == vm_map_region_va:
+                xmv_bl_va = va
+                break
+    xmvr_va = syms["__Xmach_vm_region_recurse"]
+    xmvr_bl_va = None
+    for off in range(0, 0x180, 4):
+        va = xmvr_va + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if va + (imm << 2) == vm_map_region_recurse_va:
+                xmvr_bl_va = va
+                break
+    if mvr_b_va is None or xmv_bl_va is None or xmvr_bl_va is None:
+        raise LookupError(f"Could not locate vm_region callsites (mvr_b={mvr_b_va}, xmv_bl={xmv_bl_va}, xmvr_bl={xmvr_bl_va})")
+
+    bsdthread_term_va = fk.base_va + (fk.read_u64(sysent_va + 361 * 24) & 0x3FFFFFFF)
+
+    # Locate pmap_set_jit_entitled via _proc_apply_jit_and_vm_policies (`mov x0, #0 ; bl <target>`
+    # where <target> is the PPL trampoline `mov x15, #imm ; b ppl_dispatch`)
+    paj_va = syms["_proc_apply_jit_and_vm_policies"]
+    pmap_set_jit_va = None
+    for off in range(0x100, 0x260, 4):
+        va = paj_va + off
+        if fk.read_u32(va) == 0xD2800000:  # mov x0, #0
+            w_bl = fk.read_u32(va + 4)
+            if (w_bl & 0xFC000000) == 0x94000000:
+                imm = w_bl & 0x03FFFFFF
+                if imm & (1 << 25):
+                    imm -= 1 << 26
+                tgt = (va + 4) + (imm << 2)
+                w0_t = fk.read_u32(tgt)
+                w1_t = fk.read_u32(tgt + 4)
+                if (w0_t & 0xFFE0001F) == 0xD280000F and (w1_t & 0xFC000000) == 0x14000000:
+                    pmap_set_jit_va = tgt
+                    break
+    if pmap_set_jit_va is None:
+        raise LookupError("Could not locate pmap_set_jit_entitled trampoline from _proc_apply_jit_and_vm_policies")
+
+    # Locate _parse_machfile header read-size 16 KiB round-up (`mov w8, #0x3fff ; add x8, x27, x8 ; and x21, x8, #0x3ffffc000`)
+    pm_va = syms["_parse_machfile"]
+    pm_hdr_and_va = None
+    for off in range(0x1c0, 0x340, 4):
+        va = pm_va + off
+        if (
+            fk.read_u32(va) == 0x5287FFE8
+            and fk.read_u32(va + 4) == 0x8B080368
+            and fk.read_u32(va + 8) == 0x92724D15
+        ):
+            pm_hdr_and_va = va + 8
+            break
+    if pm_hdr_and_va is None:
+        raise LookupError("Could not locate _parse_machfile 16 KiB header read-size clamp site")
+
     cave_src = cave_dir / "rosetta_cave.c"
-    code_budget = 0x2600
+    code_budget = 0x4000
     data_budget = 0x400
     try:
         code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=em_va)
@@ -2698,12 +2855,150 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         expected_code = None
     data_va = fk.allocate_data_cave(data_budget, align=16)
 
+    # Resolve thread_act_subsystem[29] (MIG 3629 thread_raise_exception) dynamically
+    # from _thread_act_server_routine (`adrp x9, ...; add x9, x9, #...`).
+    tas_rt_va = syms["_thread_act_server_routine"]
+    tas_routines_va = None
+    for off in range(0, 0x40, 4):
+        w0 = fk.read_u32(tas_rt_va + off)
+        w1 = fk.read_u32(tas_rt_va + off + 4)
+        if (w0 & 0x9F00001F) == 0x90000009 and (w1 & 0xFFC003FF) == 0x91000129:
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            tas_routines_va = ((tas_rt_va + off) & ~0xFFF) + (imm << 12) + ((w1 >> 10) & 0xFFF)
+            break
+    if tas_routines_va is None:
+        raise LookupError("Could not locate thread_act_subsystem.routine[] from _thread_act_server_routine")
+
+    # Resolve IOSurfaceRootUserClient::externalMethod + IOGPUDeviceUserClient::externalMethod
+    iosurf_ext_va = syms["__ZN23IOSurfaceRootUserClient14externalMethodEjP31IOExternalMethodArgumentsOpaque"]
+    iosurf_hook_va = iosurf_ext_va + 4 if fk.read_u32(iosurf_ext_va) == 0xD503245F else iosurf_ext_va
+    iosurf_w0 = fk.read_u32(iosurf_hook_va)
+    if (iosurf_w0 & 0x9F00001F) != 0x90000008:  # adrp x8, #page
+        raise AssertionError(f"Expected adrp x8 at IOSurfaceRootUserClient::externalMethod ({iosurf_hook_va:#x}), got {iosurf_w0:#010x}")
+    imm_ios = (((iosurf_w0 >> 5) & 0x7FFFF) << 2) | ((iosurf_w0 >> 29) & 3)
+    if imm_ios & (1 << 20):
+        imm_ios -= 1 << 21
+    iosurf_table_page_va = (iosurf_hook_va & ~0xFFF) + (imm_ios << 12)
+
+    iogpu_ext_va = syms["__ZN21IOGPUDeviceUserClient14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv"]
+    iogpu_hook_va = iogpu_ext_va + 4 if fk.read_u32(iogpu_ext_va) == 0xD503245F else iogpu_ext_va
+    if fk.read_u32(iogpu_hook_va) != 0x52805848:  # mov w8, #0x2c2
+        raise AssertionError(f"Expected mov w8, #0x2c2 at IOGPUDeviceUserClient::externalMethod ({iogpu_hook_va:#x}), got {fk.read_u32(iogpu_hook_va):#010x}")
+
+    iogpu_nuc_va = syms["__ZN5IOGPU13newUserClientEP4taskPvjPP12IOUserClient"]
+    iogpu_nuc_cmp_va = None
+    for off in range(0x28, 0x80, 4):
+        if fk.read_u32(iogpu_nuc_va + off) == 0x7100053F:  # cmp w9, #1
+            iogpu_nuc_cmp_va = iogpu_nuc_va + off
+            break
+    if iogpu_nuc_cmp_va is None:
+        raise LookupError(f"Could not locate `cmp w9, #1` in IOGPU::newUserClient ({iogpu_nuc_va:#x})")
+
+    # Dynamically locate _Xmach_make_memory_entry_64 in vm_map_subsystem (MIG #3825)
+    # and mach_vm_subsystem (MIG #48xx) so we clamp 16 KiB outward-rounded *size <= req_size
+    # for Rosetta tasks (prevents PLCrashReporter VM_FLAGS_OVERWRITE slab clobber).
+    k_dc_mme = fk.entries["com.apple.kernel"].segments["__DATA_CONST"]
+    vm_map_sub_va = None
+    mach_vm_sub_va = None
+    for off in range(0, k_dc_mme.filesize - 0x40, 4):
+        s_id, e_id = struct.unpack_from("<II", fk.buf, k_dc_mme.fileoff + off)
+        if s_id == 3800 and 3826 <= e_id <= 3860 and vm_map_sub_va is None:
+            vm_map_sub_va = k_dc_mme.vmaddr + off - 8
+        elif s_id == 4800 and 4815 <= e_id <= 4850 and mach_vm_sub_va is None:
+            mach_vm_sub_va = k_dc_mme.vmaddr + off - 8
+    if vm_map_sub_va is None or mach_vm_sub_va is None:
+        raise LookupError(f"Could not locate vm_map_subsystem ({vm_map_sub_va}) / mach_vm_subsystem ({mach_vm_sub_va})")
+
+    def _decode_sub_fn(slot_va: int) -> int:
+        q = fk.read_u64(slot_va)
+        return fk.base_va + (q & 0x3FFFFFFF)
+
+    def _find_mme_bl(fn_va: int) -> tuple[int, int] | None:
+        for d in range(0x80, 0x180, 4):
+            va = fn_va + d
+            w_prev = fk.read_u32(va - 4)
+            w = fk.read_u32(va)
+            if w_prev == 0xD2800004 and (w >> 26) == 0x25:  # mov x4, #0 ; bl <target>
+                imm = w & 0x3FFFFFF
+                if imm & 0x2000000:
+                    imm -= 0x4000000
+                return (va, va + imm * 4)
+        return None
+
+    xmme_vm_va = _decode_sub_fn(vm_map_sub_va + 0x28 + 25 * 0x20)
+    mme_hit = _find_mme_bl(xmme_vm_va)
+    if mme_hit is None:
+        raise LookupError(f"Could not locate bl _mach_make_memory_entry_internal in MIG #3825 ({xmme_vm_va:#x})")
+    mme_vm_bl_va, mme_internal_va = mme_hit
+    mme_bl_sites: list[tuple[str, int]] = [("rosetta.mach_make_memory_entry_64", mme_vm_bl_va)]
+    mach_vm_end = struct.unpack_from("<I", fk.buf, fk.va_to_off(mach_vm_sub_va + 12))[0]
+    for idx in range(mach_vm_end - 4800):
+        q = fk.read_u64(mach_vm_sub_va + 0x28 + idx * 0x20)
+        if (q >> 63) != 1:
+            continue
+        fn_va = fk.base_va + (q & 0x3FFFFFFF)
+        hit = _find_mme_bl(fn_va)
+        if hit is not None and hit[1] == mme_internal_va:
+            mme_bl_sites.append(("rosetta.mach_vm_make_memory_entry_64", hit[0]))
+            break
+    if len(mme_bl_sites) != 2:
+        raise LookupError("Could not locate mach_vm_subsystem _Xmach_make_memory_entry_64 call site")
+
+    # Dynamically locate _Xmach_vm_map (MIG #4811) -> `bl _mach_vm_map_kernel` so sub-16K
+    # anonymous VM_FLAGS_FIXED|VM_FLAGS_OVERWRITE (WebKit/JSC g_jscConfig) preserves adjacent
+    # 4 KiB subpages on the same 16 KiB hardware page.
+    xmvm_va = _decode_sub_fn(mach_vm_sub_va + 0x28 + 11 * 0x20)
+    mvm_bl_va = None
+    mvm_kernel_va = None
+    for d in range(0xC0, 0x160, 4):
+        va = xmvm_va + d
+        if fk.read_u32(va - 4) == 0xAA1003E5 and (fk.read_u32(va) >> 26) == 0x25:  # mov x5, x16 ; bl
+            imm = fk.read_u32(va) & 0x3FFFFFF
+            if imm & 0x2000000:
+                imm -= 0x4000000
+            mvm_bl_va = va
+            mvm_kernel_va = va + imm * 4
+            break
+    if mvm_bl_va is None or mvm_kernel_va is None:
+        raise LookupError(f"Could not locate bl _mach_vm_map_kernel in MIG #4811 ({xmvm_va:#x})")
+
+    # Dynamically locate _Xmach_vm_remap (MIG #4813) -> `bl _mach_vm_remap` and
+    # _Xmach_vm_remap_new (MIG #4821) -> `bl _mach_vm_remap_new` so sub-16K copy=TRUE
+    # remaps (Safari WebCore::SharedMemory::wrapMapWithZeroedEdges) copy at exact 4 KiB
+    # boundaries instead of overwriting adjacent writable 4 KiB edge pages.
+    def _find_remap_bl(fn_va: int) -> tuple[int, int] | None:
+        for d in range(0xC0, 0x150, 4):
+            va = fn_va + d
+            w_prev = fk.read_u32(va - 4)
+            w = fk.read_u32(va)
+            if (w >> 26) == 0x25 and (w_prev in (0xAA1503E5, 0xAA0003F3)):  # mov x5, x21 / mov x19, x0 ; bl
+                imm = w & 0x3FFFFFF
+                if imm & 0x2000000:
+                    imm -= 0x4000000
+                return (va, va + imm * 4)
+        return None
+
+    xmvr13_va = _decode_sub_fn(mach_vm_sub_va + 0x28 + 13 * 0x20)
+    mvr13_hit = _find_remap_bl(xmvr13_va)
+    if mvr13_hit is None:
+        raise LookupError(f"Could not locate bl _mach_vm_remap in MIG #4813 ({xmvr13_va:#x})")
+    mvr13_bl_va, mvr13_fn_va = mvr13_hit
+
+    xmvr21_va = _decode_sub_fn(mach_vm_sub_va + 0x28 + 21 * 0x20)
+    mvr21_hit = _find_remap_bl(xmvr21_va)
+    if mvr21_hit is None:
+        raise LookupError(f"Could not locate bl _mach_vm_remap_new in MIG #4821 ({xmvr21_va:#x})")
+    mvr21_bl_va, mvr21_fn_va = mvr21_hit
+
     ro_code, ro_syms, ro_bss = compile_cave(
         cave_src,
         code_va=code_va,
         data_va=data_va,
         externals={
             "pmap_create_options": pmap_create_va,
+            "pmap_set_jit_entitled": pmap_set_jit_va,
             "vm_map_create_with_page_shift": vm_create_va,
             "pmap_enter_options_addr": syms["_pmap_enter_options_addr"],
             "pmap_remove_options_internal": syms["_pmap_remove_options_internal"],
@@ -2728,6 +3023,12 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "get_task_map": syms["_get_task_map"],
             "mach_vm_allocate": syms["_mach_vm_allocate"],
             "mach_vm_protect": syms["_mach_vm_protect"],
+            "vm_map_region_orig": vm_map_region_va,
+            "vm_map_region_recurse_64_orig": vm_map_region_recurse_va,
+            "mach_make_memory_entry_orig": mme_internal_va,
+            "mach_vm_map_kernel_orig": mvm_kernel_va,
+            "mach_vm_remap_orig": mvr13_fn_va,
+            "mach_vm_remap_new_orig": mvr21_fn_va,
             "vm_map_switch_with_sec_override": syms["_vm_map_switch_with_sec_override"],
             "vm_map_switch_back": syms["_vm_map_switch_back"],
             "cdevsw_add": syms["_cdevsw_add"],
@@ -2737,7 +3038,12 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "current_thread": syms["_current_thread"],
             "orig_mmap": syms["_mmap"],
             "orig_mprotect": syms["_mprotect"],
+            "orig_munmap": munmap_va,
+            "orig_madvise": syms["_madvise"],
+            "orig_bsdthread_terminate": bsdthread_term_va,
             "orig_mach_vm_allocate_trap": syms["__kernelrpc_mach_vm_allocate_trap"],
+            "orig_mach_vm_deallocate_trap": syms["__kernelrpc_mach_vm_deallocate_trap"],
+            "mach_vm_deallocate_kernel": syms["_mach_vm_deallocate_kernel"],
             "lck_mtx_lock": syms["_lck_mtx_lock"],
             "lck_mtx_unlock": syms["_lck_mtx_unlock"],
             "procfdtbl_releasefd": syms["_procfdtbl_releasefd"],
@@ -2746,6 +3052,8 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "copyout": syms["_copyout"],
             "current_proc": syms["_current_proc"],
             "proc_is_translated": syms["_proc_is_translated"],
+            "nanoseconds_to_absolutetime": syms["_nanoseconds_to_absolutetime"],
+            "absolutetime_to_nanoseconds": syms["_absolutetime_to_nanoseconds"],
             "sysctl_register_oid": syms["_sysctl_register_oid"],
             "sysctl_register_oid_locked": syms["_sysctl_register_oid_locked"],
             "sysctl_handle_int": syms["_sysctl_handle_int"],
@@ -2780,6 +3088,26 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "load_segment_align_resume": ls_align_cmp_va + 4,
             "map_segment_resume": map_seg_va + 4,
             "ipc_validate_kmsg_resume": ipc_val_lsr_va + 4,
+            "vm_map_entry_cs_associate_resume": cs_assoc_va + 4,
+            "parse_machfile_hdr_size_resume": pm_hdr_and_va + 4,
+            "fatfile_getarch_match_resume": fat_match_va + 4,
+            "vm_map_protect_resume": syms["_vm_map_protect"] + 4,
+            "mach_vm_behavior_set_resume": syms["_mach_vm_behavior_set"] + 4,
+            "mach_wait_until_trap_resume": syms["_mach_wait_until_trap"] + 4,
+            "mk_timer_arm_internal_resume": syms["_mk_timer_arm_trap_internal"] + 4,
+            "filt_timervalidate_resume": syms["_filt_timervalidate"] + 4,
+            "gettimeofday_resume": syms["_gettimeofday"] + 4,
+            "convert_port_to_thread": syms["_convert_port_to_thread"],
+            "get_threadtask": syms["_get_threadtask"],
+            "exception_deliver": syms["_exception_deliver"],
+            "thread_resume": syms["_thread_resume"],
+            "thread_deallocate": syms["_thread_deallocate"],
+            "k_NDR_record": syms["_NDR_record"],
+            "k_realhost": syms["_realhost"],
+            "k_iosurface_table_page": iosurf_table_page_va,
+            "k_iosurface_ext_resume": iosurf_hook_va + 4,
+            "k_iogpu_ext_resume": iogpu_hook_va + 4,
+            "k_iogpu_nuc_resume": iogpu_nuc_cmp_va + 4,
         },
     )
     if len(ro_code) > code_budget or ro_bss > data_budget:
@@ -2797,7 +3125,60 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         ml_grade_va,
         fk.encode_b(ml_grade_va, ro_syms["cave_ml_grade_binary"]),
         expected_insn=0x52800188,
-        note="Accept CPU_TYPE_X86_64 (grade 1) in _ml_grade_binary",
+        note="Accept CPU_TYPE_X86_64 in _ml_grade_binary (grade 1 natively, grade 100 when parent is translated)",
+    )
+    fk.patch_u32(
+        "rosetta.fatfile_getarch_match",
+        fat_match_va,
+        fk.encode_b(fat_match_va, ro_syms["cave_fatfile_getarch_match"]),
+        expected_insn=0x0A19014A,
+        note="Allow CPU_TYPE_X86_64 slices to reach _ml_grade_binary in unconstrained fatfile_getbestarch",
+    )
+    # Wire MIG 3629 (thread_raise_exception) into empty thread_act_subsystem[29] slot
+    # via DYLD_CHAINED_PTR_ARM64E_KERNEL (preserving chain link from [28] -> [29] -> [30]).
+    e28_stub_va = tas_routines_va + 28 * 32 + 8
+    e29_va = tas_routines_va + 29 * 32
+    e28_raw = fk.read_u64(e28_stub_va)
+    e28_next = (e28_raw >> 51) & 0xFFF
+    if (e28_raw >> 63) != 1 or e28_next != 16:
+        raise AssertionError(f"Unexpected thread_act_subsystem[28] chained fixup: {e28_raw:#018x} (next={e28_next})")
+    e28_new = (e28_raw & ~(0xFFF << 51)) | (8 << 51)  # next = 8 * 4 = 32 B -> [29]+8
+    # Copy PAC metadata (auth=1, key=IA, addr_div=0, div=0x3a83) from [28], set next=8, target=cave_Xthread_raise_exception
+    e29_stub_new = (e28_new & 0xFFFFFFFFC0000000) | ((ro_syms["cave_Xthread_raise_exception"] - fk.base_va) & 0x3FFFFFFF)
+    fk.patch_bytes(
+        "rosetta.mig_3629_chain_link",
+        e28_stub_va,
+        struct.pack("<Q", e28_new),
+        expected=struct.pack("<Q", e28_raw),
+        note="Link thread_act_subsystem[28] chained fixup next=8 -> [29]",
+    )
+    fk.patch_bytes(
+        "rosetta.mig_3629_thread_raise_exception",
+        e29_va,
+        struct.pack("<QQII", 0, e29_stub_new, 5, 0) + struct.pack("<II", 0, 0x2C),
+        expected=b"\x00" * 32,
+        note="Implement Mach MIG 3629 (thread_raise_exception) in thread_act_subsystem[29] for Rosetta exceptionserver",
+    )
+    fk.patch_u32(
+        "rosetta.iosurface_ext_method",
+        iosurf_hook_va,
+        fk.encode_b(iosurf_hook_va, ro_syms["cave_iosurface_ext_method"]),
+        expected_insn=iosurf_w0,
+        note="Unified in-kernel macOS -> iPadOS IOSurfaceRootUserClient selector translation (arm64e + x86_64)",
+    )
+    fk.patch_u32(
+        "rosetta.iogpu_ext_method",
+        iogpu_hook_va,
+        fk.encode_b(iogpu_hook_va, ro_syms["cave_iogpu_ext_method"]),
+        expected_insn=0x52805848,
+        note="Unified in-kernel macOS -> iPadOS IOGPUDeviceUserClient selector translation (arm64e + x86_64)",
+    )
+    fk.patch_u32(
+        "rosetta.iogpu_new_user_client_type",
+        iogpu_nuc_cmp_va,
+        fk.encode_b(iogpu_nuc_cmp_va, ro_syms["cave_iogpu_new_user_client_type"]),
+        expected_insn=0x7100053F,
+        note="Accept macOS IOGPUDeviceCreateWithOptions userclient type=5 (bit 2 -> 1) in IOGPU::newUserClient",
     )
     fk.patch_u32(
         "rosetta.exec_imgact_cputype",
@@ -2807,18 +3188,100 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         note="Treat CPU_TYPE_X86_64 as 64-bit addr/data in _exec_mach_imgact",
     )
     fk.patch_u32(
+        "rosetta.exec_vm_map_exec_cputype",
+        em_vme_cputype_va,
+        0xB9403A64,  # ldr w4, [x19, #0x38] (imgp->ip_origcputype)
+        expected_insn=0xB9400504,  # ldr w4, [x8, #4]
+        note="Pass imgp->ip_origcputype (CPU_TYPE_X86_64 for Rosetta, CPU_TYPE_ARM64 native) to _vm_map_exec",
+    )
+    fk.patch_u32(
         "rosetta.load_machfile_pmap_create",
         lm_pmapcreate_bl_va,
         fk.encode_b(lm_pmapcreate_bl_va, ro_syms["cave_load_machfile_pmap_create_tramp"]) | 0x80000000,
         expected_insn=fk.read_u32(lm_pmapcreate_bl_va),
         note="Set PMAP_CREATE_FORCE_4K_PAGES (0x10) on CPU_TYPE_X86_64 exec in _load_machfile",
     )
+    # Enable macOS VM_MAP_POLICY_ALLOW_JIT_INHERIT & VM_MAP_POLICY_ALLOW_JIT_COPY so MAP_JIT
+    # entries use VM_INHERIT_COPY (COW) and retain used_for_jit + VM_PROT_EXECUTE across fork()
+    # (matching XNU_TARGET_OS_OSX; required for Rosetta 2 fork() / subshells).
+    vme_impl_va = syms["_vm_map_enter_impl"]
+    jit_inh_va = None
+    for off in range(0x100, 0x340, 4):
+        va = vme_impl_va + off
+        if (
+            fk.read_u32(va) == 0xAA150115        # orr x21, x8, x21
+            and fk.read_u32(va + 4) == 0x52800048  # mov w8, #2 (VM_INHERIT_NONE)
+            and fk.read_u32(va + 8) == 0xB90087E8  # str w8, [sp, #132]
+        ):
+            jit_inh_va = va + 4
+            break
+    if jit_inh_va is None:
+        raise LookupError("Could not locate VM_MAP_POLICY_ALLOW_JIT_INHERIT site in _vm_map_enter_impl")
+    fk.patch_u32(
+        "rosetta.vm_map_jit_inherit_copy",
+        jit_inh_va,
+        0x52800028,  # mov w8, #1 (VM_INHERIT_COPY)
+        expected_insn=0x52800048,
+        note="Set MAP_JIT inheritance to VM_INHERIT_COPY (VM_MAP_POLICY_ALLOW_JIT_INHERIT, matching macOS)",
+    )
+
+    # Allow VM_INHERIT_COPY on used_for_jit entries in _vm_map_will_insert_entry_allowed
+    wiae_va = syms["_vm_map_will_insert_entry_allowed"]
+    jit_allow_va = None
+    for off in range(0x180, 0x3c0, 4):
+        va = wiae_va + off
+        if (
+            fk.read_u32(va) == 0x12140508        # and w8, w8, #0x3000
+            and fk.read_u32(va + 4) == 0x7140091F  # cmp w8, #2, lsl #12
+            and fk.read_u32(va + 8) == 0x1A9403E8  # csel w8, wzr, w20, eq
+        ):
+            jit_allow_va = va + 8
+            break
+    if jit_allow_va is None:
+        raise LookupError("Could not locate used_for_jit inheritance check in _vm_map_will_insert_entry_allowed")
+    fk.patch_u32(
+        "rosetta.vm_map_will_insert_allow_jit_copy",
+        jit_allow_va,
+        0x52800008,  # mov w8, #0
+        expected_insn=0x1A9403E8,
+        note="Allow VM_INHERIT_COPY on MAP_JIT entries in _vm_map_will_insert_entry_allowed (matching macOS)",
+    )
+
+    # Preserve used_for_jit + VM_PROT_EXECUTE in vm_map_entry_copy_code_signing across
+    # fork(), copyin, copy_extract, and remap_extract (inlined `mov wR, #0xfbbf ;
+    # movk wR, #0xfffb, lsl #16 ; and wD, wN, wR` — enables both Rosetta fork() and
+    # cross-process MAP_JIT sharing for CVMServer / OpenGL shaders).
+    jit_strip_hits: list[int] = []
+    kern_exec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    for off in range(0, kern_exec.filesize - 12, 4):
+        va = kern_exec.vmaddr + off
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        if (w0 & 0xFFFFFFE0) == 0x529F77E0 and (w1 & 0xFFFFFFE0) == 0x72BFFF60:
+            jit_strip_hits.append(va + 8)
+    if len(jit_strip_hits) < 3:
+        raise LookupError(f"Expected >=3 vm_map_entry_copy_code_signing JIT-strip sites, got {len(jit_strip_hits)}")
+    for idx_js, js_va in enumerate(jit_strip_hits):
+        fk.patch_u32(
+            f"rosetta.vm_map_allow_jit_copy_{idx_js}",
+            js_va,
+            NOP,
+            expected_insn=fk.read_u32(js_va),
+            note="Preserve used_for_jit + VM_PROT_EXECUTE across fork()/copy/remap (VM_MAP_POLICY_ALLOW_JIT_COPY/SHARING)",
+        )
+
     fk.patch_u32(
         "rosetta.vm_map_fork_pmap_create",
         vf_pmapcreate_bl_va,
         fk.encode_b(vf_pmapcreate_bl_va, ro_syms["cave_vm_map_fork_pmap_create_tramp"]) | 0x80000000,
         expected_insn=fk.read_u32(vf_pmapcreate_bl_va),
-        note="Propagate PMAP_CREATE_FORCE_4K_PAGES across fork() in _vm_map_fork",
+        note="Propagate PMAP_CREATE_FORCE_4K_PAGES and JIT entitlement across fork() in _vm_map_fork",
+    )
+    fk.patch_u32(
+        "rosetta.parse_machfile_hdr_size",
+        pm_hdr_and_va,
+        fk.encode_b(pm_hdr_and_va, ro_syms["cave_parse_machfile_hdr_size"]),
+        expected_insn=0x92724D15,
+        note="Clamp _parse_machfile Mach-O header read size to macho_size so <16 KiB thin x86_64 binaries load",
     )
     fk.patch_u32(
         "rosetta.sr_enter_x86_64",
@@ -2900,9 +3363,43 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         expected_insn=0xD503237F,
         note="Copy-backed 4 KiB Mach-O segment mapping in _map_segment for x86_64 on 16 KiB-only silicon",
     )
-    # Hook sysent[197] (_mmap) and sysent[74] (_mprotect) for 4 KiB Rosetta mappings on 16 KiB-only silicon
-    sysent_va, _ = _find_bsd_syscall_table(fk)
-    for sc_nr, sym_name in [(197, "cave_rosetta_mmap"), (74, "cave_rosetta_mprotect")]:
+    fk.patch_u32(
+        "rosetta.vm_map_entry_cs_associate",
+        cs_assoc_va,
+        fk.encode_b(cs_assoc_va, ro_syms["cave_vm_map_entry_cs_associate_tramp"]),
+        expected_insn=0xF8458C10,
+        note="Bypass PPL cs_associate on x86_64 translated vm_maps so dyld/dylib __TEXT retains VM_PROT_EXECUTE",
+    )
+    fk.patch_u32(
+        "rosetta.mach_vm_region",
+        mvr_b_va,
+        fk.encode_b(mvr_b_va, ro_syms["cave_rosetta_vm_map_region"]),
+        expected_insn=fk.read_u32(mvr_b_va),
+        note="Report VM_PROT_EXECUTE for shared-16K x86_64 __TEXT+__DATA pages in _mach_vm_region",
+    )
+    fk.patch_u32(
+        "rosetta.xmach_vm_region",
+        xmv_bl_va,
+        fk.encode_b(xmv_bl_va, ro_syms["cave_rosetta_vm_map_region"]) | 0x80000000,
+        expected_insn=fk.read_u32(xmv_bl_va),
+        note="Report VM_PROT_EXECUTE for shared-16K x86_64 __TEXT+__DATA pages in __Xmach_vm_region",
+    )
+    fk.patch_u32(
+        "rosetta.mach_vm_region_recurse",
+        xmvr_bl_va,
+        fk.encode_b(xmvr_bl_va, ro_syms["cave_rosetta_vm_map_region_recurse_64"]) | 0x80000000,
+        expected_insn=fk.read_u32(xmvr_bl_va),
+        note="Report VM_PROT_EXECUTE for shared-16K x86_64 __TEXT+__DATA pages in __Xmach_vm_region_recurse",
+    )
+    # Hook sysent[197] (_mmap), sysent[74] (_mprotect), sysent[73] (_munmap), sysent[75] (_madvise),
+    # and sysent[361] (_bsdthread_terminate) for 4 KiB Rosetta mappings on 16 KiB-only silicon
+    for sc_nr, sym_name in [
+        (197, "cave_rosetta_mmap"),
+        (74, "cave_rosetta_mprotect"),
+        (73, "cave_rosetta_munmap"),
+        (75, "cave_rosetta_madvise"),
+        (361, "cave_rosetta_bsdthread_terminate"),
+    ]:
         ent_va = sysent_va + sc_nr * 24
         raw_q = fk.read_u64(ent_va)
         if (raw_q >> 63) != 1:
@@ -2915,6 +3412,99 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             struct.pack("<Q", new_q),
             expected=struct.pack("<Q", raw_q),
             note=f"Retarget sysent[{sc_nr}] -> {sym_name} (2-insn bypass for native/hw4k; 4 KiB support on 16 KiB silicon)",
+        )
+    # Hook _vm_map_protect, _mach_vm_behavior_set, and _mach_vm_deallocate_external / _vm_deallocate
+    # so Mach VM guard-page protections, MADV_FREE/REUSABLE discards, RWX transitions, and MIG
+    # deallocations never corrupt or revoke adjacent 4 KiB pages sharing a 16 KiB hardware page.
+    vmp_va = syms["_vm_map_protect"]
+    fk.patch_u32(
+        "rosetta.vm_map_protect",
+        vmp_va,
+        fk.encode_b(vmp_va, ro_syms["cave_rosetta_vm_map_protect_tramp"]),
+        expected_insn=0xD503237F,  # pacibsp
+        note="Sub-16K guard/RO/RWX preservation in _vm_map_protect for Rosetta on 16 KiB silicon",
+    )
+    mvbs_va = syms["_mach_vm_behavior_set"]
+    fk.patch_u32(
+        "rosetta.mach_vm_behavior_set",
+        mvbs_va,
+        fk.encode_b(mvbs_va, ro_syms["cave_rosetta_mach_vm_behavior_set_tramp"]),
+        expected_insn=0x52800088,  # mov w8, #4
+        note="Shrink sub-16K destructive _mach_vm_behavior_set inward for Rosetta on 16 KiB silicon",
+    )
+    for d_name, d_sym in [
+        ("rosetta.mach_vm_deallocate_ext", "_mach_vm_deallocate_external"),
+        ("rosetta.vm_deallocate_ext", "_vm_deallocate"),
+    ]:
+        d_va = syms[d_sym]
+        fk.patch_u32(
+            d_name,
+            d_va,
+            fk.encode_b(d_va, ro_syms["cave_rosetta_mach_vm_deallocate_ext"]),
+            expected_insn=fk.encode_b(d_va, syms["_mach_vm_deallocate_kernel"]),
+            note=f"Shrink sub-16K {d_sym} inward for Rosetta on 16 KiB silicon",
+        )
+    for mme_name, mme_bl_va in mme_bl_sites:
+        fk.patch_u32(
+            mme_name,
+            mme_bl_va,
+            fk.encode_b(mme_bl_va, ro_syms["cave_rosetta_mach_make_memory_entry_64"], link=True),
+            expected_insn=fk.encode_b(mme_bl_va, mme_internal_va, link=True),
+            note="Clamp 16 KiB-inflated *size <= req_size in mach_make_memory_entry_64 for Rosetta",
+        )
+    fk.patch_u32(
+        "rosetta.mach_vm_map_ext",
+        mvm_bl_va,
+        fk.encode_b(mvm_bl_va, ro_syms["cave_rosetta_mach_vm_map_ext"], link=True),
+        expected_insn=fk.encode_b(mvm_bl_va, mvm_kernel_va, link=True),
+        note="Preserve neighbor 4 KiB subpages on sub-16K anonymous VM_FLAGS_OVERWRITE in _Xmach_vm_map",
+    )
+    fk.patch_u32(
+        "rosetta.mach_vm_remap",
+        mvr13_bl_va,
+        fk.encode_b(mvr13_bl_va, ro_syms["cave_rosetta_mach_vm_remap"], link=True),
+        expected_insn=fk.encode_b(mvr13_bl_va, mvr13_fn_va, link=True),
+        note="4 KiB-exact copy=TRUE mach_vm_remap in MIG #4813 (fixes Safari WebCore::SharedMemory::wrapMapWithZeroedEdges)",
+    )
+    fk.patch_u32(
+        "rosetta.mach_vm_remap_new",
+        mvr21_bl_va,
+        fk.encode_b(mvr21_bl_va, ro_syms["cave_rosetta_mach_vm_remap_new"], link=True),
+        expected_insn=fk.encode_b(mvr21_bl_va, mvr21_fn_va, link=True),
+        note="4 KiB-exact copy=TRUE mach_vm_remap_new in MIG #4821 for Rosetta on 16 KiB silicon",
+    )
+
+    # Restore macOS XNU_TARGET_OS_OSX MACH64_SEND_ANY (0x8_0000_0000) in ipc_preflight_msg_option64
+    # inside _mach_msg2_trap (`mov x8, #0x1600000000` -> `#0x1e00000000`), fixing EXC_GUARD
+    # INVALID_OPTIONS on dyld4::RemoteNotificationResponder::sendMessage (vmmap/lldb/sample/GB5).
+    send_any_hits: list[int] = []
+    for off in range(0, k_texec_ipc.filesize - 16, 4):
+        w0, w1, w2, w3 = struct.unpack_from("<4I", fk.buf, ipc_fo + off)
+        if w0 == 0xD2C002C8 and w1 == 0x8A080368 and w2 == 0xD1000509 and w3 == 0xCA090108:
+            send_any_hits.append(k_texec_ipc.vmaddr + off)
+    if len(send_any_hits) != 1:
+        raise LookupError(f"Expected 1 _mach_msg2_trap MACH64_SEND_ANY CFI mask site, got {len(send_any_hits)}")
+    fk.patch_u32(
+        "ipc.mach_msg2_allow_send_any",
+        send_any_hits[0],
+        0xD2C003C8,  # mov x8, #0x1e00000000 (include MACH64_SEND_ANY = 0x8_0000_0000)
+        expected_insn=0xD2C002C8,
+        note="Allow macOS MACH64_SEND_ANY in _mach_msg2_trap ipc_preflight_msg_option64 (XNU_TARGET_OS_OSX parity)",
+    )
+    # Rosetta 2 1/1 ns -> native 24 MHz mach_absolute_time conversion for timer traps & kevent
+    for t_name, t_sym, cave_sym in [
+        ("rosetta.mach_wait_until_trap", "_mach_wait_until_trap", "cave_rosetta_mach_wait_until_trap"),
+        ("rosetta.mk_timer_arm_internal", "_mk_timer_arm_trap_internal", "cave_rosetta_mk_timer_arm_internal"),
+        ("rosetta.filt_timervalidate", "_filt_timervalidate", "cave_rosetta_filt_timervalidate"),
+        ("rosetta.gettimeofday", "_gettimeofday", "cave_rosetta_gettimeofday"),
+    ]:
+        t_va = syms[t_sym]
+        fk.patch_u32(
+            t_name,
+            t_va,
+            fk.encode_b(t_va, ro_syms[cave_sym]),
+            expected_insn=0xD503237F,  # pacibsp
+            note=f"Convert Rosetta 1/1 ns deadlines to 24 MHz absolutetime in {t_sym}",
         )
     sro_early_va = syms["_sysctl_register_oid_early"]
     fk.patch_u32(
@@ -2967,6 +3557,49 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         expected=struct.pack("<Q", orig_hdl_q),
         note=f"Retarget hw.machine (uname -m) -> cave_sysctl_hw_machine ({ro_syms['cave_sysctl_hw_machine']:#x}: arm64 / x86_64)",
     )
+
+    # Retarget hw.pagesize & hw.pagesize_compat (HW_PAGESIZE=7, used by getpagesize() and
+    # sysconf(_SC_PAGESIZE)) to return 4096 for Rosetta 2 (P_LTRANSLATED) processes and 16384
+    # natively — matching real Apple Silicon macOS (fixes Chromium PartitionAlloc PA_CHECK).
+    for ps_name, ps_patch_id, ps_sym in (
+        (b"pagesize\x00", "rosetta.sysctl_hw_pagesize", "cave_sysctl_hw_pagesize"),
+        (b"pagesize_compat\x00", "rosetta.sysctl_hw_pagesize_compat", "cave_sysctl_hw_pagesize_compat"),
+    ):
+        ps_oid_va = None
+        for off in range(0, k_dc.filesize - 0x58, 8):
+            cand_va = k_dc.vmaddr + off
+            raw_p = fk.read_u64(cand_va)
+            if raw_p == 0:
+                continue
+            p_va = (fk.base_va + (raw_p & 0x3FFFFFFF)) if ((raw_p >> 63) & 1) else raw_p
+            if p_va != hw_ch_va:
+                continue
+            raw_nm = fk.read_u64(cand_va + 0x28)
+            nm_va = fk.base_va + (raw_nm & 0x3FFFFFFF)
+            try:
+                nm_off = fk.va_to_off(nm_va)
+                if fk.buf[nm_off:nm_off + len(ps_name)] == ps_name:
+                    ps_oid_va = cand_va
+                    break
+            except KeyError:
+                continue
+        if ps_oid_va is None:
+            raise LookupError(f"Could not locate static hw.{ps_name[:-1].decode()} sysctl_oid")
+        ps_hdl_slot = ps_oid_va + 0x30
+        ps_orig_q = fk.read_u64(ps_hdl_slot)
+        if (ps_orig_q >> 63) != 1:
+            raise AssertionError(f"Expected authenticated fixup at {ps_patch_id} ({ps_hdl_slot:#x})")
+        ps_rel = ro_syms[ps_sym] - fk.base_va
+        if not (0 <= ps_rel < (1 << 30)):
+            raise ValueError(f"{ps_sym} offset {ps_rel:#x} exceeds 30-bit fixup range")
+        ps_new_q = (ps_orig_q & ~0x3FFFFFFF) | ps_rel
+        fk.patch_bytes(
+            ps_patch_id,
+            ps_hdl_slot,
+            struct.pack("<Q", ps_new_q),
+            expected=struct.pack("<Q", ps_orig_q),
+            note=f"Retarget hw.{ps_name[:-1].decode()} -> {ps_sym} ({ro_syms[ps_sym]:#x}: 4096 Rosetta / 16384 arm64)",
+        )
     w_pm_beq = fk.read_u32(pm_cputype_beq_va)
     disp_beq = (w_pm_beq >> 5) & 0x7FFFF
     if disp_beq & (1 << 18):
@@ -3042,8 +3675,9 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         note=f"Wire Mach trap #-108 -> cave_thread_set_x86_64_compat_trap ({ro_syms['cave_thread_set_x86_64_compat_trap']:#x})",
     )
 
-    # 4b. Mach trap #-10 (__kernelrpc_mach_vm_allocate_trap): handle 4 KiB-aligned VM_FLAGS_FIXED
-    #     for translated tasks on 16 KiB-only silicon (prevents AOT reservation collision).
+    # 4b. Mach trap #-10 (__kernelrpc_mach_vm_allocate_trap) & #-12 (__kernelrpc_mach_vm_deallocate_trap):
+    #     handle 4 KiB-aligned VM_FLAGS_FIXED allocations and edge-preserving 4 KiB deallocations
+    #     for translated tasks on 16 KiB-only silicon.
     mtt_10 = syms["_mach_trap_table"] + 10 * 24
     orig_fn_10 = fk.read_u64(mtt_10 + 8)
     new_fn_10 = (orig_fn_10 & ~0x3FFFFFFF) | ((ro_syms["cave_rosetta_mach_vm_allocate_trap"] - fk.base_va) & 0x3FFFFFFF)
@@ -3053,6 +3687,16 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         struct.pack("<Q", new_fn_10),
         expected=struct.pack("<Q", orig_fn_10),
         note=f"Wire Mach trap #-10 -> cave_rosetta_mach_vm_allocate_trap ({ro_syms['cave_rosetta_mach_vm_allocate_trap']:#x})",
+    )
+    mtt_12 = syms["_mach_trap_table"] + 12 * 24
+    orig_fn_12 = fk.read_u64(mtt_12 + 8)
+    new_fn_12 = (orig_fn_12 & ~0x3FFFFFFF) | ((ro_syms["cave_rosetta_mach_vm_deallocate_trap"] - fk.base_va) & 0x3FFFFFFF)
+    fk.patch_bytes(
+        "rosetta.mach_trap_12_fn",
+        mtt_12 + 8,
+        struct.pack("<Q", new_fn_12),
+        expected=struct.pack("<Q", orig_fn_12),
+        note=f"Wire Mach trap #-12 -> cave_rosetta_mach_vm_deallocate_trap ({ro_syms['cave_rosetta_mach_vm_deallocate_trap']:#x})",
     )
 
     # 4c. Preserve EL0 x18 across syscalls/interrupts/exceptions (matching macOS CONFIG_ROSETTA):
@@ -3074,12 +3718,362 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         expected_insn=0xF9405013,  # ldr x19, [x0, #0xa0]
         note="Preserve EL0 x18 (Rosetta thread context register) across syscalls/exceptions (matching macOS)",
     )
+
+    # 4d. Handle F_ADDFILESUPPL (104 = 0x68) in _sys_fcntl_nocancel (#406):
+    #     iPadOS compiles out CONFIG_SUPPLEMENTAL_SIGNATURES so cmd 0x68 falls through to
+    #     VNOP_IOCTL -> APFS ENOTTY (25), aborting Rosetta runtime on every AOT binary.
+    #     On 16 KiB-only silicon, AOT images pack 4 KiB-aligned __TEXT + __RUNTIME inside
+    #     the same 16 KiB hardware page; returning ESRCH (3) triggers Rosetta runtime's
+    #     built-in clean JIT fallback (`cmp x0, #3` after fcntl 0x68) with proper fp/fdlock
+    #     cleanup (`mov w0, #3 ; b out`).
+    fcntl_va = fk.base_va + (fk.read_u64(sysent_va + 406 * 24) & 0x3FFFFFFF)
+    fcntl_tbl_va = None
+    fcntl_adr_va = None
+    for off in range(0x100, 0x600, 4):
+        va = fcntl_va + off
+        w0, w1, w2, w3, w4, w5 = (
+            fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8),
+            fk.read_u32(va + 12), fk.read_u32(va + 16), fk.read_u32(va + 20),
+        )
+        # adrp x17, ... ; add x17, x17, #imm ; ldrsw x16, [x17, x16, lsl #2] ; adr x17, . ; add x16, x17, x16 ; br x16
+        if (
+            (w0 & 0x9F00001F) == 0x90000011
+            and (w1 & 0xFFC003FF) == 0x91000231
+            and w2 == 0xB8B07A30
+            and w3 == 0x10000011
+            and w4 == 0x8B100230
+            and w5 == 0xD61F0200
+        ):
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            fcntl_tbl_va = ((va & ~0xFFF) + (imm << 12)) + ((w1 >> 10) & 0xFFF)
+            fcntl_adr_va = va + 12
+            break
+    if fcntl_tbl_va is None or fcntl_adr_va is None:
+        raise LookupError(f"Could not locate _sys_fcntl_nocancel jump table from {fcntl_va:#x}")
+    tbl_fo = fk.va_to_off(fcntl_tbl_va)
+    rel_61 = struct.unpack_from("<i", fk.buf, tbl_fo + 0x61 * 4)[0]
+    rel_67 = struct.unpack_from("<i", fk.buf, tbl_fo + 0x67 * 4)[0]
+    rel_68 = struct.unpack_from("<i", fk.buf, tbl_fo + 0x68 * 4)[0]
+    rel_48 = struct.unpack_from("<i", fk.buf, tbl_fo + 0x48 * 4)[0]
+    if rel_61 != rel_67 or rel_68 == rel_67:
+        raise AssertionError(
+            f"Unexpected _sys_fcntl_nocancel table layout: [0x61]={rel_61:#x}, [0x67]={rel_67:#x}, [0x68]={rel_68:#x}"
+        )
+    fcntl_out_va = fcntl_adr_va + rel_48
+    fcntl_esrch_va = None
+    for off in range(0x200, 0x5400, 4):
+        va = fcntl_va + off
+        if fk.read_u32(va) == 0x52800060:  # mov w0, #3 (ESRCH)
+            wb = fk.read_u32(va + 4)
+            if (wb & 0xFC000000) == 0x14000000:
+                imm26 = wb & 0x03FFFFFF
+                if imm26 & (1 << 25):
+                    imm26 -= 1 << 26
+                if (va + 4) + (imm26 << 2) == fcntl_out_va:
+                    fcntl_esrch_va = va
+                    break
+    if fcntl_esrch_va is None:
+        raise LookupError(f"Could not locate `mov w0, #3 ; b {fcntl_out_va:#x}` in _sys_fcntl_nocancel")
+    new_rel_68 = fcntl_esrch_va - fcntl_adr_va
+    fk.patch_bytes(
+        "rosetta.fcntl_addfilesuppl",
+        fcntl_tbl_va + 0x68 * 4,
+        struct.pack("<i", new_rel_68),
+        expected=struct.pack("<i", rel_68),
+        note=f"Handle F_ADDFILESUPPL (0x68) in _sys_fcntl_nocancel -> ESRCH ({fcntl_esrch_va:#x}, clean JIT fallback)",
+    )
+
+    # 4e. Match macOS exception_is_identity_protected() SIP-disabled / CONFIG_ROSETTA policy
+    #     in _set_exception_ports_validation: on macOS, `#if CONFIG_CSR && SIP_is_enabled()` and
+    #     `#if CONFIG_ROSETTA && !task_is_translated()` bypass EXC_GUARD SET_EXCEPTION_BEHAVIOR.
+    #     Fixes Rosetta runtime, Chromium Crashpad, Electron, and third-party crash reporters.
+    exc_hits: list[tuple[int, int]] = []
+    for off in range(0, k_texec.filesize - 28, 4):
+        w0, w1, w2, w3, w4, w5, w6 = struct.unpack_from("<7I", fk.buf, tex_fo + off)
+        if (
+            (w0 & 0xFFFFFC1F) == 0x7100141F       # cmp wN, #5
+            and (w1 & 0xFF00001F) == 0x54000008   # b.hi
+            and w2 == 0x52800028                  # mov w8, #1
+            and (w3 & 0xFFE0FFFF) == 0x1AC02108   # lsl w8, w8, wN
+            and w4 == 0x52800689                  # mov w9, #0x34
+            and w5 == 0x6A09011F                  # tst w8, w9
+            and (w6 & 0xFF00001F) == 0x54000001   # b.ne <allow>
+        ):
+            bne_va = k_texec.vmaddr + off + 24
+            imm19 = (w6 >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            exc_hits.append((bne_va, bne_va + (imm19 << 2)))
+    if len(exc_hits) != 1:
+        raise LookupError(f"Expected 1 exception_is_identity_protected site, got {len(exc_hits)}")
+    exc_bne_va, exc_allow_va = exc_hits[0]
+    fk.patch_u32(
+        "bsd.exception_behavior_sip_disabled",
+        exc_bne_va,
+        fk.encode_b(exc_bne_va, exc_allow_va),
+        expected_insn=fk.read_u32(exc_bne_va),
+        note=f"Bypass iOS identity-protected exception guard (matches macOS SIP-disabled / Rosetta) -> {exc_allow_va:#x}",
+    )
     fk.patch_u32(
         "rosetta.ipc_validate_kmsg_policy",
         ipc_val_lsr_va,
         fk.encode_b(ipc_val_lsr_va, ro_syms["cave_ipc_validate_kmsg_policy"]),
         expected_insn=0xD368FE97,  # lsr x23, x20, #0x28
         note="Match macOS IPC_POLICY_TRANSLATED (0x40) in _ipc_validate_kmsg_header_from_user (prevents KOBJECT_REPLY_PORT_SEMANTICS EXC_GUARD in Rosetta)",
+    )
+
+    # 4f. Allow F_ADDFILESIGS_RETURN on Apple Rosetta aot_shared_cache.0..6 which carries
+    #     CS_EXECSEG_MAIN_BINARY (0x1) in its CodeDirectory execSegFlags (rejected with
+    #     EBADEXEC=85 on iPadOS outside execve). Dynamically anchor inside _ubc_cs_blob_add:
+    #       ldr x8, [x0, #0x50]; rev x8, x8; orr x21, x8, x21; tbnz w21, #0, EBADEXEC
+    cs_add_va = syms.get("_ubc_cs_blob_add")
+    if cs_add_va is not None:
+        cs_main_hits: list[int] = []
+        cs_fo = fk.va_to_off(cs_add_va)
+        for off in range(0, 0x1000, 4):
+            w0, w1, w2, w3 = struct.unpack_from("<4I", fk.buf, cs_fo + off)
+            if (
+                w0 == 0xF9402808                    # ldr x8, [x0, #0x50]
+                and w1 == 0xDAC00D08                # rev x8, x8
+                and w2 == 0xAA150115                # orr x21, x8, x21
+                and (w3 & 0xFFF8001F) == 0x37000015  # tbnz w21, #0, EBADEXEC
+            ):
+                cs_main_hits.append(cs_add_va + off + 12)
+        if len(cs_main_hits) != 1:
+            raise LookupError(f"Expected 1 CS_EXECSEG_MAIN_BINARY check in _ubc_cs_blob_add, got {len(cs_main_hits)}")
+        fk.patch_u32(
+            "rosetta.cs_blob_add_allow_main_binary",
+            cs_main_hits[0],
+            NOP,
+            expected_insn=fk.read_u32(cs_main_hits[0]),
+            note="Allow F_ADDFILESIGS_RETURN on Rosetta aot_shared_cache with CS_EXECSEG_MAIN_BINARY",
+        )
+
+    # 4g. Track minimum mapping offset in sr->sr_first_mapping (+0x38) inside
+    #     _vm_shared_region_map_file (matching macOS CONFIG_ROSETTA): dyld passes
+    #     aot_shared_cache.0 (higher VA) before dyld_shared_cache_x86_64 (lower VA),
+    #     and shared_region_check_np must return dyld_shared_cache_x86_64 (not AotCache).
+    #     Replace:
+    #       ldr x8, [xR, #0x38]; cmn x8, #1; b.ne +12; ldur x8, [x29, #-off]; str x8, [xR, #0x38]
+    #     with:
+    #       ldr x8, [xR, #0x38]; ldur x9, [x29, #-off]; cmp x9, x8; b.hs +8; str x9, [xR, #0x38]
+    sr_mf_va = syms.get("_vm_shared_region_map_file")
+    if sr_mf_va is not None:
+        sr_fm_hits: list[tuple[int, int, int]] = []
+        sr_fo = fk.va_to_off(sr_mf_va)
+        for off in range(0, 0x2000, 4):
+            w0, w1, w2, w3, w4 = struct.unpack_from("<5I", fk.buf, sr_fo + off)
+            if (
+                (w0 & 0xFFFFFC1F) == 0xF9401C08     # ldr x8, [xR, #0x38]
+                and w1 == 0xB100051F                # cmn x8, #1
+                and w2 == 0x54000061                # b.ne +0xc
+                and (w3 & 0xFFE00FFF) == 0xF84003A8 # ldur x8, [x29, #simm9]
+                and (w4 & 0xFFFFFC1F) == 0xF9001C08 # str x8, [xR, #0x38]
+                and ((w0 >> 5) & 0x1F) == ((w4 >> 5) & 0x1F)
+            ):
+                sr_fm_hits.append((sr_mf_va + off + 4, w3, w4))
+        if len(sr_fm_hits) != 1:
+            raise LookupError(f"Expected 1 sr_first_mapping assignment in _vm_shared_region_map_file, got {len(sr_fm_hits)}")
+        fm_va, orig_ldur, orig_str = sr_fm_hits[0]
+        new_insns = [
+            (orig_ldur & ~0x1F) | 9,   # ldur x9, [x29, #simm9]
+            0xEB08013F,                # cmp x9, x8
+            0x54000042,                # b.hs +0x8
+            (orig_str & ~0x1F) | 9,    # str x9, [xR, #0x38]
+        ]
+        for idx_fm, insn in enumerate(new_insns):
+            fk.patch_u32(
+                f"rosetta.sr_first_mapping_min_{idx_fm}",
+                fm_va + idx_fm * 4,
+                insn,
+                expected_insn=fk.read_u32(fm_va + idx_fm * 4),
+                note="Track minimum mapping offset in sr_first_mapping so shared_region_check_np returns dyld_shared_cache_x86_64",
+            )
+
+    # 4h. Enable real per-app Rosetta 2 .aot code-signature supplements (F_ADDFILESUPPL = 0x68):
+    #     - Route _sys_fcntl_nocancel jump-table slot 0x68 (F_ADDFILESUPPL, compiled out on iPadOS
+    #       XNU to ESRCH) to F_ADDFILESIGS (slot 0x61; first 24 bytes of struct fsupplement match
+    #       struct fsignatures identically).
+    #     - Allow AMFI & PPL[0x52] to treat oahd's 89-byte OAH supplemental slot[1] blob (non-CMS
+    #       CS_ADHOC CodeDirectory v=0x20600) cleanly as ad-hoc instead of rejecting with EPERM.
+    #     - Fix iPadOS PPL[0x52] execSegBase alignment check bug (`tst x10, (1 << pageSize)` instead
+    #       of `(1 << pageSize) - 1`, which spuriously returns error 0xd -> EPERM whenever
+    #       execSegBase == 1 << pageSize, as in every Rosetta .aot binary).
+    fcntl_nc_va = syms.get("_sys_fcntl_nocancel")
+    if fcntl_nc_va is not None:
+        fc_fo = fk.va_to_off(fcntl_nc_va)
+        jt_va: int | None = None
+        for off in range(0, 0x800, 4):
+            w0, w1, w2, w3, w4, w5 = struct.unpack_from("<6I", fk.buf, fc_fo + off)
+            if (
+                (w0 & 0x9F00001F) == 0x90000011     # adrp x17, ...
+                and (w1 & 0xFFC003FF) == 0x91000231 # add x17, x17, #imm12
+                and w2 == 0xB8B07A30                # ldrsw x16, [x17, x16, lsl #2]
+                and (w3 & 0x9F00001F) == 0x10000011 # adr x17, .
+                and w4 == 0x8B100230                # add x16, x17, x16
+                and w5 == 0xD61F0200                # br x16
+            ):
+                pc = fcntl_nc_va + off
+                immlo = (w0 >> 29) & 3
+                immhi = (w0 >> 5) & 0x7FFFF
+                imm = (immhi << 2) | immlo
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                page = (pc & ~0xFFF) + (imm << 12)
+                jt_va = page + ((w1 >> 10) & 0xFFF)
+                break
+        if jt_va is None:
+            raise LookupError("Could not locate _sys_fcntl_nocancel jump table")
+        slot_61 = fk.read_u32(jt_va + 0x61 * 4)
+        slot_67 = fk.read_u32(jt_va + 0x67 * 4)
+        slot_68 = fk.read_u32(jt_va + 0x68 * 4)
+        if slot_61 != slot_67:
+            raise LookupError(f"_sys_fcntl_nocancel tbl[0x61]={slot_61:#x} != tbl[0x67]={slot_67:#x}")
+        fk.patch_u32(
+            "rosetta.fcntl_addfilesuppl",
+            jt_va + 0x68 * 4,
+            slot_61,
+            expected_insn=slot_68,
+            note="Route F_ADDFILESUPPL (0x68) to F_ADDFILESIGS handler for per-app Rosetta .aot supplements",
+        )
+
+    # AMFI: accept oahd .aot supplemental blobs (slot[1] 0x10000 non-CMS OAH signature + v20600 linkage)
+    amfi_text_e = fk.entries.get("com.apple.driver.AppleMobileFileIntegrity")
+    if amfi_text_e is not None:
+        amfi_seg = amfi_text_e.segments["__TEXT_EXEC"]
+        amfi_fo = fk.va_to_off(amfi_seg.vmaddr)
+        amfi_nocms_hits: list[tuple[int, int, int]] = []
+        for off in range(0, amfi_seg.filesize - 40, 4):
+            w0, w1, w2, w3, w4, w5, w6, w7, w8, w9 = struct.unpack_from("<10I", fk.buf, amfi_fo + off)
+            if (
+                w0 == 0x52A00022                    # mov w2, #0x10000
+                and w1 == 0x52816023                # mov w3, #0xb01
+                and w2 == 0x72BF5BC3                # movk w3, #0xfade, lsl #16
+                and (w3 & 0xFC000000) == 0x94000000 # bl cs_find_blob
+                and (w4 & 0xFF00001F) == 0xB4000000 # cbz x0, no_cms
+                and (w6 & 0xFFFFFC00) == 0xB9400400 # ldr w8, [x0, #4]
+                and (w7 & 0xFFFFFC00) == 0x5AC00800 # rev w9, w8
+                and (w8 & 0xFFFFFC1F) == 0x71001C1F # cmp w9, #7
+                and (w9 & 0xFF00001F) == 0x54000008 # b.hi empty_cms_check
+            ):
+                bhi_va = amfi_seg.vmaddr + off + 36
+                bhi_imm = (w9 >> 5) & 0x7FFFF
+                if bhi_imm & (1 << 18):
+                    bhi_imm -= 1 << 19
+                bhi_tgt = bhi_va + (bhi_imm << 2)
+                # Empty 8-byte CMS check (`mov w9, #0x8000000; cmp w8, w9; b.ne cms_verify`)
+                # is followed immediately (+12 B) by the ad-hoc continuation (`str xzr, [sp, ...]`).
+                if fk.read_u32(bhi_tgt) == 0x52A10009:
+                    amfi_nocms_hits.append((amfi_seg.vmaddr + off + 16, bhi_tgt + 12, off))
+        if len(amfi_nocms_hits) != 1:
+            raise LookupError(f"Expected 1 AMFI CMS lookup site for .aot, got {len(amfi_nocms_hits)}")
+        cbz_va, adhoc_va, cms_off = amfi_nocms_hits[0]
+        cbz_delta = (adhoc_va - cbz_va) >> 2
+        fk.patch_u32(
+            "rosetta.amfi_aot_nocms",
+            cbz_va,
+            0xB4000000 | ((cbz_delta & 0x7FFFF) << 5),
+            expected_insn=fk.read_u32(cbz_va),
+            note="Route AMFI missing-CMS path to ad-hoc check for .aot supplements",
+        )
+        # Nearby CMS verify error branch: `ubfx w8, w0, #8, #8; cbz w8, ...; cmp w8, #0x3f; b.ne err`
+        cms_fail_hits: list[int] = []
+        for off in range(cms_off, min(cms_off + 0x400, amfi_seg.filesize - 16), 4):
+            w0, w1, w2, w3 = struct.unpack_from("<4I", fk.buf, amfi_fo + off)
+            if (
+                w0 == 0x53083C08                    # ubfx w8, w0, #8, #8
+                and (w1 & 0xFF00001F) == 0x34000008 # cbz w8, ...
+                and w2 == 0x7100FD1F                # cmp w8, #0x3f
+                and (w3 & 0xFF00001F) == 0x54000001 # b.ne err
+            ):
+                cms_fail_hits.append(amfi_seg.vmaddr + off + 12)
+        if len(cms_fail_hits) != 1:
+            raise LookupError(f"Expected 1 AMFI CMS-fail branch for .aot, got {len(cms_fail_hits)}")
+        bne_va = cms_fail_hits[0]
+        bne_delta = (adhoc_va - bne_va) >> 2
+        fk.patch_u32(
+            "rosetta.amfi_aot_cms_fail",
+            bne_va,
+            0x54000001 | ((bne_delta & 0x7FFFF) << 5),
+            expected_insn=fk.read_u32(bne_va),
+            note="Fall back to ad-hoc check when AMFI encounters non-CMS OAH slot[1] blob in .aot",
+        )
+        # AMFI CodeDirectory v=0x20600 linkageApplicationType check (`ldrb w8, [x0, #0x61]; cmp w8, #2; cset wR, eq`)
+        link_hits: list[tuple[int, int]] = []
+        for off in range(cms_off, min(cms_off + 0x800, amfi_seg.filesize - 12), 4):
+            w0, w1, w2 = struct.unpack_from("<3I", fk.buf, amfi_fo + off)
+            if (
+                w0 == 0x39418408                    # ldrb w8, [x0, #0x61]
+                and w1 == 0x7100091F                # cmp w8, #2
+                and (w2 & 0xFFFFFFE0) == 0x1A9F17E0 # cset wR, eq
+            ):
+                link_hits.append((amfi_seg.vmaddr + off + 8, w2 & 0x1F))
+        if len(link_hits) != 1:
+            raise LookupError(f"Expected 1 AMFI v20600 linkage check for .aot, got {len(link_hits)}")
+        lk_va, lk_rd = link_hits[0]
+        fk.patch_u32(
+            "rosetta.amfi_aot_linkage",
+            lk_va,
+            0x52800000 | lk_rd,  # mov wR, #0
+            expected_insn=fk.read_u32(lk_va),
+            note="Allow AMFI ad-hoc validation on Rosetta .aot CodeDirectory v=0x20600 linkage",
+        )
+
+    # PPL[0x52] (__PPLTEXT): accept non-CMS OAH slot[1] blob + fix execSegBase alignment check bug
+    ppl_seg = fk.entries["com.apple.kernel"].segments["__PPLTEXT"]
+    ppl_fo = fk.va_to_off(ppl_seg.vmaddr)
+    ppl_cms_hits: list[tuple[int, int]] = []
+    ppl_exec_hits: list[tuple[int, int]] = []
+    for off in range(0, ppl_seg.filesize - 24, 4):
+        w0, w1, w2, w3, w4 = struct.unpack_from("<5I", fk.buf, ppl_fo + off)
+        if (
+            (w0 & 0xFF00001F) == 0x34000000         # cbz w0, cms_ok
+            and w1 == 0x528000B4                    # mov w20, #5
+            and w2 == 0xA917FE7F                    # stp xzr, xzr, [x19, #0x178]
+            and w3 == 0xA916FE7F                    # stp xzr, xzr, [x19, #0x168]
+            and (w4 & 0xFC000000) == 0x94000000     # bl unlock
+        ):
+            # Locate the preceding `mov w8, #1; strb w8, [x19, #0x121]` ad-hoc entry in the same fn
+            tgt_va = None
+            for back in range(off - 4, max(0, off - 0x200), -4):
+                bw0, bw1 = struct.unpack_from("<2I", fk.buf, ppl_fo + back)
+                if bw0 == 0x52800028 and bw1 == 0x39048668:  # mov w8, #1 ; strb w8, [x19, #0x121]
+                    tgt_va = ppl_seg.vmaddr + back
+                    break
+            if tgt_va is not None:
+                ppl_cms_hits.append((ppl_seg.vmaddr + off + 16, tgt_va))
+        if (
+            w0 == 0x52800028                        # mov w8, #1
+            and w1 == 0x9AC92108                    # lsl x8, x8, x9
+            and w2 == 0xEA08015F                    # tst x10, x8
+            and (w3 & 0xFF00001F) == 0x54000000     # b.eq ok
+            and w4 == 0x528001A0                    # mov w0, #0xd
+        ):
+            beq_imm = (w3 >> 5) & 0x7FFFF
+            if beq_imm & (1 << 18):
+                beq_imm -= 1 << 19
+            ppl_exec_hits.append((ppl_seg.vmaddr + off + 12, beq_imm))
+    if len(ppl_cms_hits) != 1:
+        raise LookupError(f"Expected 1 PPL[0x52] CMS-fail site for .aot, got {len(ppl_cms_hits)}")
+    if len(ppl_exec_hits) != 1:
+        raise LookupError(f"Expected 1 PPL[0x52] execSegBase alignment site for .aot, got {len(ppl_exec_hits)}")
+    pcms_va, pcms_tgt = ppl_cms_hits[0]
+    fk.patch_u32(
+        "rosetta.ppl_aot_cms_adhoc",
+        pcms_va,
+        0x14000000 | (((pcms_tgt - pcms_va) >> 2) & 0x03FFFFFF),
+        expected_insn=fk.read_u32(pcms_va),
+        note="Route PPL[0x52] non-CMS OAH slot[1] blob to ad-hoc validation for per-app .aot",
+    )
+    pexec_va, pexec_imm = ppl_exec_hits[0]
+    fk.patch_u32(
+        "rosetta.ppl_aot_execseg_align",
+        pexec_va,
+        0x14000000 | (pexec_imm & 0x03FFFFFF),
+        expected_insn=fk.read_u32(pexec_va),
+        note="Bypass PPL[0x52] buggy `execSegBase & (1 << pageSize)` check rejecting .aot execSegBase == pageSize",
     )
 
     # 5. Install real 4 KiB hardware TTBR0_EL1 page tables in __PPLTEXT trailing slack
@@ -4844,6 +5838,31 @@ def patch_audit_and_csrctl_cave(
     externals["apply_instances_miss"] = apply_miss_va
     externals["get_metaclass_resume"] = metacast["get_mc_va"] + 4
 
+    # Dynamically locate _audit_default_se via _posix_cred_create's unique cr_label PACDA
+    # + cr_audit.as_aia_p store: `movk x19, #0x8b90, lsl #48 ; adrp x8 ; add x8 ; mov x16, x19 ; pacda x17, x16 ; stp x17, x8, [sp, #0x78]`
+    k_texec_aud = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    aud_fo = fk.va_to_off(k_texec_aud.vmaddr)
+    audit_default_se_hits: list[int] = []
+    for off in range(0, k_texec_aud.filesize - 24, 4):
+        if struct.unpack_from("<I", fk.buf, aud_fo + off)[0] == 0xF2F17213:  # movk x19, #0x8b90, lsl #48
+            w1, w2, w3, w4, w5 = struct.unpack_from("<5I", fk.buf, aud_fo + off + 4)
+            if (
+                (w1 & 0x9F00001F) == 0x90000008      # adrp x8, ...
+                and (w2 & 0xFFC003FF) == 0x91000108  # add x8, x8, #imm
+                and w3 == 0xAA1303F0                 # mov x16, x19
+                and w4 == 0xDAC10A11                 # pacda x17, x16
+                and w5 == 0xA907A3F1                 # stp x17, x8, [sp, #0x78]
+            ):
+                adrp_va = k_texec_aud.vmaddr + off + 4
+                imm = (((w1 >> 5) & 0x7FFFF) << 2) | ((w1 >> 29) & 3)
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                page = (adrp_va & ~0xFFF) + (imm << 12)
+                audit_default_se_hits.append(page + ((w2 >> 10) & 0xFFF))
+    if len(audit_default_se_hits) != 1:
+        raise LookupError(f"Expected 1 _audit_default_se xref in _posix_cred_create, got {len(audit_default_se_hits)}")
+    audit_default_se_va = audit_default_se_hits[0]
+
     machine_code, syms, bss_sz = compile_cave(
         cave_src,
         code_va=code_va,
@@ -5265,6 +6284,15 @@ def patch_audit_and_csrctl_cave(
         fk.encode_b(audit_tok_hook_va, syms["audit_token_asid_trampoline"]),
         expected_insn=0xB94007E8,  # ldr w8, [sp, #4]
         note=f"Sync task->audit_token.val[6] with BSM audit ASID -> {syms['audit_token_asid_trampoline']:#x}",
+    )
+    # Initialize _audit_default_se with macOS INITIAL_ASID (100000) & AU_SESSION_FLAG_IS_INITIAL (1)
+    # so even early kernel/root daemons that never call setaudit_addr have a valid BSM session ID.
+    fk.patch_bytes(
+        "bsd.audit_default_se_initial_asid",
+        audit_default_se_va + 0x24,
+        struct.pack("<IQ", 100000, 1),
+        expected=struct.pack("<IQ", 0, 0),
+        note="Seed _audit_default_se with INITIAL_ASID=100000 & AU_SESSION_FLAG_IS_INITIAL=1 for real CONFIG_AUDIT ucred parity",
     )
 
     # 14. Support PSPA_AU_SESSION (port_type == 2) in exec_handle_port_actions (launchctl asuser / posix_spawnattr_setauditsessionport_np)
@@ -8591,14 +9619,52 @@ def patch_usb_interface_userclient_macos(fk: FilesetKernel) -> None:
     )
 
 
-def patch_agx_opengl_bundle(fk: FilesetKernel) -> None:
-    """Publish IOGLBundleName=AppleMetalOpenGLRenderer on AGXAccelerator in PRELINK_INFO.
+def patch_sep_xart_no_timeout(fk: FilesetKernel) -> None:
+    """Make AppleSEPManager::xartSEPSlaveEP ('xars') and xartSEPMasterEP ('xarm') non-blocking.
+
+    When /arm-io/sep/iop-sep-nub/xART is pruned from the DeviceTree, callers such as
+    AppleSEPUserClient::DispatchUserClientLynxGetCPSN (triggered synchronously by
+    About This Mac / System Information -> AppleDeviceQueryService), _setPowerState,
+    and _xartShutdownForVolumeUnmount sleep 15,000 ms waiting for an xART SEP endpoint
+    that will never attach. Switching `mov x2, x1` -> `mov w2, #0` (0 ms timeout)
+    returns immediately when absent while still returning the endpoint if xART is present.
+    """
+    sep = fk.entries.get("com.apple.driver.AppleSEPManager")
+    if sep is None or "__TEXT_EXEC" not in sep.segments:
+        return
+    seg = sep.segments["__TEXT_EXEC"]
+    patched = 0
+    tags = (
+        ("xars", 0x528E4E61, 0x72AF0C21),  # mov w1, #0x7273 ; movk w1, #0x7861, lsl #16
+        ("xarm", 0x528E4DA1, 0x72AF0C21),  # mov w1, #0x726d ; movk w1, #0x7861, lsl #16
+    )
+    for off in range(8, seg.filesize - 8, 4):
+        va = seg.vmaddr + off
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        for tag_name, exp0, exp1 in tags:
+            if w0 == exp0 and w1 == exp1 and fk.read_u32(va - 8) == 0xAA0103E2:  # mov x2, x1
+                fk.patch_u32(
+                    f"sep.xart_{tag_name}_no_timeout",
+                    va - 8,
+                    0x52800002,  # mov w2, #0
+                    expected_insn=0xAA0103E2,
+                    note=f"Non-blocking 0ms timeout in AppleSEPManager::xartSEP*EP ('{tag_name}') when xART is absent",
+                )
+                patched += 1
+    if patched != 2:
+        raise LookupError(f"Expected 2 AppleSEPManager xART ('xars'/'xarm') timeout sites, patched {patched}")
+
+
+def patch_agx_opengl_bundle(fk: FilesetKernel, gpu_core_count: int | None = None) -> None:
+    """Publish IOGLBundleName=AppleMetalOpenGLRenderer (and gpu-core-count) on AGXAccelerator in PRELINK_INFO.
 
     iPadOS AGXG* personalities only advertise `IOGLESBundleName=AppleMetalGLRenderer`,
     causing macOS OpenGL/CGL to fall back to `Apple Software Renderer` even though
     `/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle` is present and loads
-    cleanly. Reclaims the unused Xcode `DTCompiler..DTXcodeBuild` block in-place to
-    preserve exact PRELINK_INFO length (matching `patch_display_iomfbuuid`).
+    cleanly. Also injects `gpu-core-count` when provided so System Information displays
+    Total Number of Cores. Reclaims the unused Xcode `DTCompiler..DTXcodeBuild` block
+    in-place to preserve exact PRELINK_INFO length (matching `patch_display_iomfbuuid`).
     """
     import re as _re
 
@@ -8618,7 +9684,10 @@ def patch_agx_opengl_bundle(fk: FilesetKernel) -> None:
     needle = b"<key>IOGLESBundleName</key>"
     if needle not in orig_io:
         raise LookupError(f"Could not locate IOGLESBundleName in {bid.decode()}")
-    ins = b"<key>IOGLBundleName</key><string>AppleMetalOpenGLRenderer</string>" + needle
+    extra = b"<key>IOGLBundleName</key><string>AppleMetalOpenGLRenderer</string>"
+    if gpu_core_count is not None and gpu_core_count > 0 and b"<key>gpu-core-count</key>" not in orig_io:
+        extra += f"<key>gpu-core-count</key><integer>{int(gpu_core_count)}</integer>".encode("ascii")
+    ins = extra + needle
     new_io = orig_io.replace(needle, ins, 1)
     if len(new_io) > len(orig_span):
         raise RuntimeError(f"{bid.decode()} IOGLBundleName patch ({len(new_io)}B) exceeds span ({len(orig_span)}B)")
@@ -8628,7 +9697,9 @@ def patch_agx_opengl_bundle(fk: FilesetKernel) -> None:
         fk.off_to_va(dt_s),
         repl,
         expected=orig_span,
-        note=f"Set IOGLBundleName=AppleMetalOpenGLRenderer on {bid.decode()}",
+        note=f"Set IOGLBundleName=AppleMetalOpenGLRenderer"
+        + (f" + gpu-core-count={gpu_core_count}" if gpu_core_count else "")
+        + f" on {bid.decode()}",
     )
 
 
@@ -8835,6 +9906,220 @@ def patch_memorystatus_desktop_swap(fk: FilesetKernel) -> None:
         0x39003E7F,  # strb wzr, [x19, #0xf]
         expected_insn=fk.read_u32(ce_strb_va),
         note=f"Suppress iPadOS in-RAM compressor_exhausted jetsam trigger so VM_swapout spills to VM volume ({ce_strb_va:#x})",
+    )
+
+    # 4. Disable iPadOS CONFIG_JETSAM ActiveSoft highwater kills (JETSAM_REASON_MEMORY_HIGHWATER = 2)
+    #    inside _memorystatus_thread. On real macOS (!CONFIG_JETSAM), ActiveSoft limits in launchd
+    #    plists (e.g. 15 MB for XprotectService / PluginService / com.apple.dock.extra, 70 MB for
+    #    secinitd / linkd) are non-fatal hints. On iPadOS XNU, memorystatus_thread's highwater pass
+    #    SIGKILLs XprotectService mid-YARA scan (breaking Gatekeeper/notarization for BBEdit &
+    #    ad-hoc overrides) and churns secinitd/linkd/dock.extra even with >800 MB free RAM + swap.
+    #    Real critical OOM kills (_memstat_kill_top_process) remain untouched.
+    hw_str_va = fk.find_cstring(b"killing_highwater_process", "com.apple.kernel")
+    hw_xrefs = fk.find_adrp_add_xrefs(hw_str_va, "com.apple.kernel")
+    if not hw_xrefs:
+        raise LookupError("Could not find xref to 'killing_highwater_process' in com.apple.kernel")
+    # Locate the unique `mov w1, #2 ; mov x2, xR ; bl _memorystatus_kill_proc` inside _memorystatus_thread
+    # (near the victims-exhausted xref we already resolved inside _memorystatus_thread).
+    mt_lo = panic_xr - 0x2000
+    mt_hi = panic_xr
+    hiwat_bl_va = None
+    for va in range(mt_lo, mt_hi, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        w2 = fk.read_u32(va + 8)
+        # mov w1, #2 (0x52800041) ; mov x2, xR (0xAA..03E2) ; bl <kill_proc>
+        if w0 == 0x52800041 and (w1 & 0xFFE0FFFF) == 0xAA0003E2 and (w2 & 0xFC000000) == 0x94000000:
+            hiwat_bl_va = va + 8
+            break
+    if hiwat_bl_va is None:
+        raise LookupError("Could not locate JETSAM_REASON_MEMORY_HIGHWATER (2) kill call in _memorystatus_thread")
+
+    # Find the loop-body `cbz x26, done_unlock` preceding hiwat_bl_va (within -0x200 bytes)
+    done_unlock_va = None
+    for va in range(hiwat_bl_va - 0x200, hiwat_bl_va, 4):
+        w = fk.read_u32(va)
+        if (w & 0xFF00001F) == 0xB400001A:  # cbz x26, done_unlock
+            imm19 = (w >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            cand = va + imm19 * 4
+            if cand > hiwat_bl_va and fk.read_u32(cand - 4) == 0x52800018:  # mov w24, #0
+                done_unlock_va = cand - 4
+                break
+    if done_unlock_va is None:
+        raise LookupError(f"Could not locate highwater loop unlock epilogue after {hiwat_bl_va:#x}")
+
+    # Walk back from hiwat_bl_va to find the highwater-case entry right after proc_list_lock acquire:
+    # `adrp x8, ... ; ldr x21, [x8, ...] ; cbz x21, ... ; mov x25, #0 ; mov w24, #0 ; b <loop>`
+    hiwat_entry_va = None
+    for va in range(hiwat_bl_va - 0x500, hiwat_bl_va - 0x100, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        w2 = fk.read_u32(va + 8)
+        w3 = fk.read_u32(va + 12)
+        w4 = fk.read_u32(va + 16)
+        w5 = fk.read_u32(va + 20)
+        if (
+            (w0 & 0x9F000000) == 0x90000000  # adrp
+            and (w1 & 0xFFC0001F) == 0xF9400015  # ldr x21, [...]
+            and (w2 & 0xFF00001F) == 0xB4000015  # cbz x21, ...
+            and w3 == 0xD2800019  # mov x25, #0
+            and w4 == 0x52800018  # mov w24, #0
+            and (w5 & 0xFC000000) == 0x14000000  # b <loop>
+        ):
+            hiwat_entry_va = va
+            break
+    if hiwat_entry_va is None:
+        raise LookupError(f"Could not locate highwater scan entry before {hiwat_bl_va:#x}")
+
+    fk.patch_u32(
+        "vm.memorystatus_no_highwater_kill",
+        hiwat_entry_va,
+        fk.encode_b(hiwat_entry_va, done_unlock_va),
+        expected_insn=fk.read_u32(hiwat_entry_va),
+        note=(
+            f"Disable iPadOS ActiveSoft highwater jetsam kills (JETSAM_REASON_MEMORY_HIGHWATER) "
+            f"to match desktop macOS ({hiwat_entry_va:#x} -> {done_unlock_va:#x})"
+        ),
+    )
+
+    # 5. Disable iPadOS CONFIG_JETSAM vm-pageshortage & compressor-thrashing mass-kills inside
+    #    memorystatus_pick_action while NVMe swap is active. On real macOS (!CONFIG_JETSAM),
+    #    transient RAM bursts (e.g. Rosetta oahd-helper AOT compiling Chromium, Geekbench MC,
+    #    TV/Music) spill to /System/Volumes/VM/swapfile0..N instead of killing WindowServer,
+    #    AppleBCMWLAN, AppleUserHIDDrivers, and desktop apps on iPadOS's low-free-page threshold.
+    #    Real OOM kills (swap_exhausted [x1, #5], zone_map_exhausted [x1, #0x10/#0x11]) and
+    #    graceful idle-exit cleanup remain 100% active.
+    ush_va = ce_strb_va
+    for _ in range(128):
+        if fk.read_u32(ush_va) == 0xD503237F:  # pacibsp
+            break
+        ush_va -= 4
+    else:
+        raise LookupError(f"Could not find memorystatus_update_system_health prologue before {ce_strb_va:#x}")
+
+    pick_va = None
+    no_spin_beq_va = None
+    no_spin_tgt_va = None
+    for va in range(mt_lo, mt_hi, 4):
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:  # bl
+            imm = w & 0x3FFFFFF
+            if imm & 0x2000000:
+                imm -= 0x4000000
+            if va + imm * 4 == ush_va:
+                for off in range(8, 32, 4):
+                    w2 = fk.read_u32(va + off)
+                    w3 = fk.read_u32(va + off + 4)
+                    if (w2 & 0xFC000000) == 0x94000000 and w3 == 0x7100301F:  # bl ; cmp w0, #0xc
+                        imm2 = w2 & 0x3FFFFFF
+                        if imm2 & 0x2000000:
+                            imm2 -= 0x4000000
+                        pick_va = va + off + imm2 * 4
+                        w4 = fk.read_u32(va + off + 8)
+                        if (w4 & 0xFF00001F) == 0x54000000:  # b.eq <sleep_va>
+                            imm19 = (w4 >> 5) & 0x7FFFF
+                            if imm19 & (1 << 18):
+                                imm19 -= 1 << 19
+                            no_spin_beq_va = va + off + 8
+                            no_spin_tgt_va = no_spin_beq_va + imm19 * 4
+                        break
+                if pick_va is not None:
+                    break
+    if pick_va is None:
+        raise LookupError("Could not locate memorystatus_pick_action call in _memorystatus_thread")
+    if no_spin_beq_va is None or no_spin_tgt_va is None:
+        raise LookupError("Could not locate `b.eq <sleep>` after `cmp w0, #0xc` in _memorystatus_thread")
+    fk.patch_u32(
+        "vm.memorystatus_thread_no_spin",
+        no_spin_beq_va,
+        fk.encode_b(no_spin_beq_va, no_spin_tgt_va),
+        expected_insn=fk.read_u32(no_spin_beq_va),
+        note=(
+            f"Prevent VM_memorystatus_1 priority-95 busy-loop (32-67% kernel_task CPU) when "
+            f"soft-limit jetsam has no killable victims ({no_spin_beq_va:#x} -> {no_spin_tgt_va:#x})"
+        ),
+    )
+
+    ps_tbz_va = None
+    ps_skip_va = None
+    th_tbnz_va = None
+    for va in range(pick_va, pick_va + 0x60, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        # ldrb wR, [x1, #2] ; tbz wR, #0, skip
+        if ps_tbz_va is None and (w0 & 0xFFFFFFE0) == 0x39400820 and (w1 & 0xFFF8001F) == (0x36000000 | (w0 & 31)):
+            imm14 = (w1 >> 5) & 0x3FFF
+            if imm14 & 0x2000:
+                imm14 -= 0x4000
+            ps_tbz_va = va + 4
+            ps_skip_va = ps_tbz_va + imm14 * 4
+        # ldrb wR, [x1, #0xe] ; tbnz wR, #0, thrash
+        if th_tbnz_va is None and (w0 & 0xFFFFFFE0) == 0x39403820 and (w1 & 0xFFF8001F) == (0x37000000 | (w0 & 31)):
+            th_tbnz_va = va + 4
+    if ps_tbz_va is None or ps_skip_va is None or th_tbnz_va is None:
+        raise LookupError(f"Could not locate vm-pageshortage/thrashing checks in memorystatus_pick_action ({pick_va:#x})")
+
+    fk.patch_u32(
+        "vm.memorystatus_no_pageshortage_kill",
+        ps_tbz_va,
+        fk.encode_b(ps_tbz_va, ps_skip_va),
+        expected_insn=fk.read_u32(ps_tbz_va),
+        note=f"Skip iPadOS vm-pageshortage jetsam mass-kills while NVMe swap is active ({ps_tbz_va:#x} -> {ps_skip_va:#x})",
+    )
+    fk.patch_u32(
+        "vm.memorystatus_no_thrashing_kill",
+        th_tbnz_va,
+        0xD503201F,  # nop
+        expected_insn=fk.read_u32(th_tbnz_va),
+        note=f"Skip iPadOS compressor-thrashing jetsam kills while NVMe swap is active ({th_tbnz_va:#x})",
+    )
+
+    # 6. Also zero the remaining iPadOS-only thrashing health flags at their source inside
+    #    memorystatus_update_system_health so secondary checks in memorystatus_pick_action
+    #    (e.g. [x1, #0xe] at +0x1a4, [x1, #5] when memorystatus_swap_all_apps==0, and
+    #    [x1, #0x13] fc-thrashing) cannot kill AppleBCMWLAN / AppleUserHIDDrivers / WindowServer
+    #    while NVMe swap is active. Real OOM (swap_out_of_space [x19, #0x10], swap_low_on_space
+    #    [x19, #0x11], zone_map_exhausted) and graceful idle-exit remain intact.
+    ct_strb_va = None   # strb wR, [x19, #0xe]  (0x39003A60 | rd)
+    vt_strb_va = None   # strb w0, [x19, #5]    (0x39001660) — after bl _vm_compressor_is_thrashing
+    fc_strb_va = None   # strb wR, [x19, #0x13] (0x39004E60 | rd)
+    for va in range(ush_va, ush_va + 0x2B0, 4):
+        w = fk.read_u32(va)
+        if ct_strb_va is None and (w & 0xFFFFFFE0) == 0x39003A60 and (w & 31) != 31:
+            ct_strb_va = va
+        if fc_strb_va is None and (w & 0xFFFFFFE0) == 0x39004E60 and (w & 31) != 31:
+            fc_strb_va = va
+        if vt_strb_va is None and w == 0x39001660:
+            # Confirm preceded within 8 bytes by bl _vm_compressor_is_thrashing
+            if (fk.read_u32(va - 8) & 0xFC000000) == 0x94000000 or (fk.read_u32(va - 4) & 0xFC000000) == 0x94000000:
+                vt_strb_va = va
+    if ct_strb_va is None or vt_strb_va is None or fc_strb_va is None:
+        raise LookupError(
+            f"Could not locate all thrashing health stores in memorystatus_update_system_health ({ush_va:#x}): "
+            f"ct={ct_strb_va} vt={vt_strb_va} fc={fc_strb_va}"
+        )
+    fk.patch_u32(
+        "vm.memorystatus_health_no_comp_thrash",
+        ct_strb_va,
+        0x39003A7F,  # strb wzr, [x19, #0xe]
+        expected_insn=fk.read_u32(ct_strb_va),
+        note=f"Zero iPadOS compressor_thrashing health flag at source ({ct_strb_va:#x})",
+    )
+    fk.patch_u32(
+        "vm.memorystatus_health_no_vm_thrash",
+        vt_strb_va,
+        0x3900167F,  # strb wzr, [x19, #5]
+        expected_insn=fk.read_u32(vt_strb_va),
+        note=f"Zero iPadOS non-app-swap vm_compressor_is_thrashing health flag ({vt_strb_va:#x})",
+    )
+    fk.patch_u32(
+        "vm.memorystatus_health_no_fc_thrash",
+        fc_strb_va,
+        0x39004E7F,  # strb wzr, [x19, #0x13]
+        expected_insn=fk.read_u32(fc_strb_va),
+        note=f"Zero iPadOS fc_thrashing health flag at source ({fc_strb_va:#x})",
     )
 
 
@@ -9363,6 +10648,303 @@ def patch_nvram_block_mac_vars(fk: FilesetKernel) -> None:
         expected_insn=0xF9400698,
         note="Hook IODTNVRAM::verifyPermission to block Mac-only daemon writes",
     )
+
+
+def patch_nullfs_and_nvram_boot_args(fk: FilesetKernel, cave_dir: Path) -> None:
+    """Register real macOS nullfs (for App Translocation) and reflect live boot-args in IODTNVRAM.
+
+    1. Registers `"nullfs"` (VT_NULLFS = 22) via `_vfstable_add` right after `_vfsinit` completes,
+       reusing the kernel's compiled-in PAC-signed `nullfs_vfsops` (with an idempotent `_nullfs_init`
+       guard), accepting `com.apple.private.nullfs_allow` alongside root/bindfs-allow in both
+       `nullfs_mount` and `nullfs_unmount`, and transparently skipping macOS's 8-byte
+       `struct null_mount_conf` prefix in `nullfs_mount` `user_data`.
+    2. Reflects `PE_boot_args()` read-only in `IODTNVRAM::copyPropertyWithGUIDAndName` and
+       `IODTNVRAM::dictionaryWithProperties` so `nvram boot-args` and `nvram -p` show the real
+       active boot arguments without ever mutating `_nvramDict` or physical NOR.
+    """
+    import json
+    from .config import resolve_symmap_path
+
+    sym_p = resolve_symmap_path(fk.source_path)
+    if not sym_p.is_file():
+        from .symmap import build_symbol_map
+        if not fk.source_path:
+            raise FileNotFoundError(f"patch_nullfs_and_nvram_boot_args requires symmap at {sym_p}")
+        build_symbol_map(Path(fk.source_path), sym_p, verbose=True)
+    syms: dict[str, int] = json.loads(sym_p.read_text())["symbols"]
+
+    req_syms = (
+        "_vfsinit",
+        "_vfstable_add",
+        "_nullfs_init",
+        "_copyin",
+        "_copyinstr",
+        "_IOCurrentTaskHasEntitlement",
+        "_PE_boot_args",
+        "__ZN8OSString11withCStringEPKc",
+        "__ZN12OSDictionary9setObjectEPKcPK15OSMetaClassBase",
+        "__ZNK8OSObject7releaseEv",
+        "__ZNK9IODTNVRAM27copyPropertyWithGUIDAndNameEPKhPKc",
+        "__ZNK9IODTNVRAM24dictionaryWithPropertiesEv",
+    )
+    missing = [s for s in req_syms if s not in syms]
+    if missing:
+        raise LookupError(f"patch_nullfs_and_nvram_boot_args missing symbols: {missing}")
+
+    # 1. Locate `nullfs_vfsops` dynamically from the compiled-in `bindfs` `struct vfstable`.
+    k_ent = fk.entries["com.apple.kernel"]
+    nullfs_vfsops_va = None
+    for sname in ("__DATA", "__DATA_CONST"):
+        seg = k_ent.segments.get(sname)
+        if seg is None:
+            continue
+        start = seg.fileoff
+        end = start + seg.filesize
+        pos = fk.buf.find(b"bindfs\x00\x00", start, end)
+        while pos >= 0:
+            if pos >= start + 8 and (pos % 8) == 0:
+                typenum = struct.unpack_from("<I", fk.buf, pos + 0x10)[0]
+                if typenum == 23:  # VT_BINDFS
+                    raw_ptr = struct.unpack_from("<Q", fk.buf, pos - 8)[0]
+                    if (raw_ptr >> 51) != 0:
+                        cand = fk.base_va + (raw_ptr & 0x3FFFFFFF)
+                    else:
+                        cand = raw_ptr
+                    nullfs_vfsops_va = cand
+                    break
+            pos = fk.buf.find(b"bindfs\x00\x00", pos + 8, end)
+        if nullfs_vfsops_va is not None:
+            break
+    if nullfs_vfsops_va is None:
+        raise LookupError("Could not locate bindfs struct vfstable -> nullfs_vfsops")
+
+    # 2. Locate `_vfsinit`'s epilogue `retab` (0xD65F0FFF).
+    vfsinit_va = syms["_vfsinit"]
+    vfsinit_retab_va = None
+    for off in range(0, 0x800, 4):
+        va = vfsinit_va + off
+        if fk.read_u32(va) == 0xD65F0FFF:
+            vfsinit_retab_va = va
+            break
+    if vfsinit_retab_va is None:
+        raise LookupError(f"Could not locate retab in _vfsinit ({vfsinit_va:#x})")
+
+    # 3. Verify `_nullfs_init` entry `pacibsp`.
+    nullfs_init_va = syms["_nullfs_init"]
+    if fk.read_u32(nullfs_init_va) != 0xD503237F:
+        raise LookupError(f"Expected pacibsp at _nullfs_init ({nullfs_init_va:#x})")
+
+    # 4. Locate `nullfs_mount` auth gate, `bl _copyinstr`, and `nullfs_unmount` auth gate.
+    bf_va = fk.find_cstring(b"com.apple.private.bindfs-allow\x00", "com.apple.kernel")
+    bf_xrefs = fk.find_adrp_add_xrefs(bf_va, "com.apple.kernel")
+    mount_auth_va = None
+    mount_copyinstr_va = None
+    unmount_auth_va = None
+    copyinstr_va = syms["_copyinstr"]
+    for xr in bf_xrefs:
+        w12 = fk.read_u32(xr + 12)
+        w16 = fk.read_u32(xr + 16)
+        w20 = fk.read_u32(xr + 20)
+        if w12 in (0xD73F0911, 0xB9401A80) and (w16 & 0xFF00001F) == 0x34000000 and w20 == 0x52800020:
+            mount_auth_va = xr + 12
+            for d in range(0x20, 0x160, 4):
+                cva = xr + d
+                w = fk.read_u32(cva)
+                if (w & 0xFC000000) == 0x94000000:
+                    imm = w & 0x03FFFFFF
+                    if imm & (1 << 25):
+                        imm -= 1 << 26
+                    if cva + imm * 4 == copyinstr_va:
+                        mount_copyinstr_va = cva
+                        break
+        elif w12 == 0xD73F0911 and (w16 & 0xFF00001F) == 0x34000000 and w20 == 0xF94006A8:
+            unmount_auth_va = xr + 12
+    if mount_auth_va is None or mount_copyinstr_va is None or unmount_auth_va is None:
+        raise LookupError(
+            f"Could not locate nullfs hooks (mount_auth={mount_auth_va}, "
+            f"copyinstr={mount_copyinstr_va}, unmount_auth={unmount_auth_va})"
+        )
+
+    # 4b. Locate `null_lookup` (`mov x22, x16; ldr x8, [x20, #0xe0]`) via the non-mount `bl _null_nodeget` caller.
+    null_lookup_va = None
+    null_lookup_done_va = None
+    null_nodeget_va = syms.get("_null_nodeget")
+    if null_nodeget_va is not None:
+        kt_seg = k_ent.segments["__TEXT_EXEC"]
+        kt_fo = fk.va_to_off(kt_seg.vmaddr)
+        for off in range(0, kt_seg.filesize, 4):
+            w = struct.unpack_from("<I", fk.buf, kt_fo + off)[0]
+            if (w & 0xFC000000) == 0x94000000:
+                imm = w & 0x03FFFFFF
+                if imm & (1 << 25):
+                    imm -= 1 << 26
+                cva = kt_seg.vmaddr + off
+                if cva + imm * 4 == null_nodeget_va:
+                    # Scan backward in null_lookup for `mov x22, x16; ldr x8, [x20, #0xe0]`
+                    for back in range(4, 0x180, 4):
+                        bva = cva - back
+                        if fk.read_u32(bva) == 0xAA1003F6 and fk.read_u32(bva + 4) == 0xF9407288:
+                            null_lookup_va = bva
+                            # Preceding `b null_lookup_done` right at bva - 4 (end of '.'/'..' return block)
+                            bw = fk.read_u32(bva - 4)
+                            if (bw & 0xFC000000) == 0x14000000:
+                                bimm = bw & 0x03FFFFFF
+                                if bimm & (1 << 25):
+                                    bimm -= 1 << 26
+                                null_lookup_done_va = (bva - 4) + bimm * 4
+                            break
+        if null_lookup_va is None or null_lookup_done_va is None:
+            raise LookupError("Could not locate null_lookup hook site for macOS AppTranslocation /d/ root")
+
+    # 5. Locate `IODTNVRAM::copyPropertyWithGUIDAndName` entry & `dictionaryWithProperties` `retab`.
+    nv_copy_va = syms["__ZNK9IODTNVRAM27copyPropertyWithGUIDAndNameEPKhPKc"]
+    if fk.read_u32(nv_copy_va) != 0xD503237F:
+        raise LookupError(f"Expected pacibsp at IODTNVRAM::copyPropertyWithGUIDAndName ({nv_copy_va:#x})")
+    nv_dict_va = syms["__ZNK9IODTNVRAM24dictionaryWithPropertiesEv"]
+    nv_dict_retab_va = None
+    for off in range(0, 0x800, 4):
+        va = nv_dict_va + off
+        if fk.read_u32(va) == 0xD65F0FFF:
+            nv_dict_retab_va = va
+            break
+    if nv_dict_retab_va is None:
+        raise LookupError(f"Could not locate retab in IODTNVRAM::dictionaryWithProperties ({nv_dict_va:#x})")
+
+    # 5b. Locate AppleT8020DART::_handleFatalException `ldr w8, [sp, #0x84]; cbnz w8, panic; ldr d0, [x19, #0x10]; rev64 v0.2s, v0.2s`.
+    dart_fault_va = None
+    dart_ent = fk.entries.get("com.apple.driver.AppleT8020DART")
+    if dart_ent is not None and "__TEXT_EXEC" in dart_ent.segments:
+        dtx = dart_ent.segments["__TEXT_EXEC"]
+        for off in range(0, dtx.filesize - 16, 4):
+            va = dtx.vmaddr + off
+            w0 = fk.read_u32(va)
+            w1 = fk.read_u32(va + 4)
+            w2 = fk.read_u32(va + 8)
+            w3 = fk.read_u32(va + 12)
+            if (
+                w0 == 0xB94087E8  # ldr w8, [sp, #0x84]
+                and (w1 & 0xFF00001F) == 0x35000008  # cbnz w8, panic
+                and w2 == 0xFD400A60  # ldr d0, [x19, #0x10]
+                and w3 == 0x0EA00C00  # rev64 v0.2s, v0.2s
+            ):
+                dart_fault_va = va
+                break
+
+    # 6. Allocate cave slot (at +0xA000 of zero-rdep AppleConvergedIPCBBControl, or kernel slack).
+    cave_budget = 0x1000
+    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    if bb is not None and "__TEXT_EXEC" in bb.segments:
+        cave_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0xA000 + 15) & ~15
+        fk._allocated_caves.append((cave_va, cave_va + cave_budget))
+        expected_code: bytes | None = None
+    else:
+        cave_va = fk.allocate_exec_cave(cave_budget, align=16, near_va=vfsinit_va)
+        expected_code = b"\x00" * cave_budget
+    data_va = fk.allocate_data_cave(0x20, align=16)
+
+    cave_src = cave_dir / "nullfs_nvram_cave.c"
+    code, csyms, bss_sz = compile_cave(
+        cave_src,
+        code_va=cave_va,
+        data_va=data_va,
+        externals={
+            "copyin": syms["_copyin"],
+            "copyinstr": copyinstr_va,
+            "vfstable_add": syms["_vfstable_add"],
+            "io_current_task_has_entitlement": syms["_IOCurrentTaskHasEntitlement"],
+            "pe_boot_args": syms["_PE_boot_args"],
+            "os_string_with_cstring": syms["__ZN8OSString11withCStringEPKc"],
+            "os_dict_set_object_cstr": syms["__ZN12OSDictionary9setObjectEPKcPK15OSMetaClassBase"],
+            "os_object_release": syms["__ZNK8OSObject7releaseEv"],
+            "vnode_ref_ext": syms["_vnode_ref_ext"],
+            "vnode_rele_ext": syms["_vnode_rele_ext"],
+            "vnode_parent": syms["_vnode_parent"],
+            "vnode_getname": syms["_vnode_getname"],
+            "vnode_putname": syms["_vnode_putname"],
+            "null_getnewvnode": syms["_null_getnewvnode"],
+            "nullfs_vfsops_sym": nullfs_vfsops_va,
+            "nullfs_init_resume": nullfs_init_va + 4,
+            "null_lookup_done": null_lookup_done_va if null_lookup_done_va is not None else (nullfs_init_va + 4),
+            "null_lookup_resume": (null_lookup_va + 4) if null_lookup_va is not None else (nullfs_init_va + 4),
+            "nvram_copy_prop_resume": nv_copy_va + 4,
+            "dart_fault_resume": (dart_fault_va + 4) if dart_fault_va is not None else (nv_copy_va + 4),
+        },
+    )
+    if len(code) > cave_budget or bss_sz > 0x20:
+        raise RuntimeError(f"nullfs_nvram_cave exceeded budget: code={len(code):#x}, bss={bss_sz:#x}")
+
+    fk.patch_bytes(
+        "cave.nullfs_nvram_code",
+        cave_va,
+        code,
+        expected=expected_code[: len(code)] if expected_code is not None else None,
+        note=f"Compiled {cave_src.name} ({len(code)} B code, {bss_sz} B bss)",
+    )
+    fk.patch_u32(
+        "nullfs.vfsinit_register",
+        vfsinit_retab_va,
+        fk.encode_b(vfsinit_retab_va, csyms["cave_vfsinit_register_nullfs_tramp"]),
+        expected_insn=0xD65F0FFF,
+        note="Register real macOS nullfs (VT_NULLFS=22) via _vfstable_add after _vfsinit",
+    )
+    fk.patch_u32(
+        "nullfs.init_idempotent",
+        nullfs_init_va,
+        fk.encode_b(nullfs_init_va, csyms["cave_nullfs_init_guard_tramp"]),
+        expected_insn=0xD503237F,
+        note="Guard _nullfs_init so registering nullfs reuses bindfs hash table cleanly",
+    )
+    fk.patch_u32(
+        "nullfs.mount_auth",
+        mount_auth_va,
+        fk.encode_b(mount_auth_va, csyms["cave_nullfs_mount_auth_tramp"], link=True),
+        expected_insn=fk.read_u32(mount_auth_va),
+        note="Allow root, com.apple.private.nullfs_allow, or bindfs-allow in nullfs_mount",
+    )
+    fk.patch_u32(
+        "nullfs.mount_copyinstr_conf",
+        mount_copyinstr_va,
+        fk.encode_b(mount_copyinstr_va, csyms["cave_nullfs_copyinstr"], link=True),
+        expected_insn=fk.read_u32(mount_copyinstr_va),
+        note="Skip 8-byte macOS struct null_mount_conf prefix in nullfs_mount user_data",
+    )
+    fk.patch_u32(
+        "nullfs.unmount_auth",
+        unmount_auth_va,
+        fk.encode_b(unmount_auth_va, csyms["cave_nullfs_unmount_auth_tramp"], link=True),
+        expected_insn=0xD73F0911,
+        note="Allow root, com.apple.private.nullfs_allow, or bindfs-allow in nullfs_unmount",
+    )
+    fk.patch_u32(
+        "nvram.copy_prop_boot_args",
+        nv_copy_va,
+        fk.encode_b(nv_copy_va, csyms["cave_nvram_copy_prop_tramp"]),
+        expected_insn=0xD503237F,
+        note="Reflect active PE_boot_args() read-only in IODTNVRAM::copyPropertyWithGUIDAndName",
+    )
+    fk.patch_u32(
+        "nvram.dict_props_boot_args",
+        nv_dict_retab_va,
+        fk.encode_b(nv_dict_retab_va, csyms["cave_nvram_dict_tramp"]),
+        expected_insn=0xD65F0FFF,
+        note="Reflect active PE_boot_args() read-only in IODTNVRAM::dictionaryWithProperties",
+    )
+    if null_lookup_va is not None:
+        fk.patch_u32(
+            "nullfs.lookup_transloc_root",
+            null_lookup_va,
+            fk.encode_b(null_lookup_va, csyms["cave_nullfs_lookup_tramp"]),
+            expected_insn=0xAA1003F6,
+            note="Resolve synthetic /d/<App>.app at nullfs mount root for macOS AppTranslocation",
+        )
+    if dart_fault_va is not None:
+        fk.patch_u32(
+            "dart.disp_soft_fault_recover",
+            dart_fault_va,
+            fk.encode_b(dart_fault_va, csyms["cave_dart_disp_soft_fault"]),
+            expected_insn=0xB94087E8,
+            note="Use AppleT8020DART built-in PPL clear-and-log recovery for transient dart-disp* read faults",
+        )
 
 
 def patch_amfi_ce_linear_scan(fk: FilesetKernel) -> None:
@@ -10148,6 +11730,7 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
             "FL_DATA_SLICE": data_slice,
             "FL_PREBOOT_SLICE": preboot_slice,
             "FL_VM_SLICE": vm_slice,
+            "FL_RW_SYSTEM": 1 if os.environ.get("MACOSONIPAD_RW_SYSTEM", "1") == "1" else 0,
         },
     )
     if len(fl_code) > code_budget or fl_bss > data_budget:
@@ -10427,7 +12010,7 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         raise LookupError(f"Could not locate `cmp x21, #2; b.ne` in vget_with_fsid @ {vget_with_fsid_va:#x}")
 
     vget_src = cave_dir / "firmlink_vget_cave.c"
-    vget_budget = 0x2c0
+    vget_budget = 0x380
     vget_code_va = fk.allocate_exec_cave(vget_budget, align=16, near_va=vg_fn_va)
     vget_code, vget_syms, vget_bss = compile_cave(
         vget_src,
@@ -11043,12 +12626,617 @@ def patch_cs_validation_category_fallback(fk: FilesetKernel) -> None:
         )
 
 
+def _extract_kexec_hw_cfg(dt_path: Path | None) -> tuple[int, int, int, list[int]]:
+    """Dynamically extract (uart0_phys, aic_phys, cpu_start_phys, pmgr_ps_list)
+    from devicetree.raw so softreboot_cave.c has zero hardcoded SoC addresses."""
+    if dt_path is None or not dt_path.is_file():
+        return 0, 0, 0, []
+    from .devicetree_patch import parse_adt
+
+    root = parse_adt(dt_path.read_bytes())
+    arm_io = root.resolve("/arm-io")
+    if arm_io is None or arm_io.get_prop("ranges") is None:
+        return 0, 0, 0, []
+    arm_io_base = struct.unpack_from("<QQQ", arm_io.get_prop("ranges").value, 0)[1]
+
+    def _node_reg0(path: str) -> int:
+        n = root.resolve(path)
+        if n is None or n.get_prop("reg") is None:
+            return 0
+        return arm_io_base + struct.unpack_from("<Q", n.get_prop("reg").value, 0)[0]
+
+    uart0_phys = _node_reg0("/arm-io/uart0")
+    aic_phys = _node_reg0("/arm-io/aic")
+
+    pmgr = root.resolve("/arm-io/pmgr")
+    cpu_start_phys = 0
+    pmgr_ps: list[int] = []
+    if pmgr is not None and pmgr.get_prop("reg") is not None:
+        reg_v = pmgr.get_prop("reg").value
+        regs = [struct.unpack_from("<QQ", reg_v, i * 16) for i in range(len(reg_v) // 16)]
+        # T8020/T8027 (A12/A12Z) CPU_START sits at PMGR reg[0] + 0xd4000
+        compat = (pmgr.get_prop("compatible").value if pmgr.get_prop("compatible") else b"")
+        if b"t8020" in compat or b"t8027" in compat or b"t8015" in compat:
+            cpu_start_phys = arm_io_base + regs[0][0] + 0xD4000
+        elif b"t8103" in compat or b"t8101" in compat:
+            cpu_start_phys = arm_io_base + regs[0][0] + 0x54000
+
+        ps_prop = pmgr.get_prop("ps-regs")
+        devs_prop = pmgr.get_prop("devices")
+        if ps_prop is not None and devs_prop is not None:
+            ps_regs = [
+                struct.unpack_from("<III", ps_prop.value, i * 12)
+                for i in range(len(ps_prop.value) // 12)
+            ]
+            # Power-gate active DMA/coprocessor domains (order: children before parents;
+            # strictly exclude DISP0_*, UART*, SEP, AOP, and reg[1] always-on blocks).
+            want_order = [
+                "ANS2",
+                "APCIE_ST",
+                "APCIE_GP",
+                "APCIE",
+                "GFX",
+                "SIO_CPU",
+                "SIO",
+                "SIO_BUSIF",
+                "C0_USB31DRD",
+                "C0_USB2DEV",
+                "C0_USB2HOST",
+                "C0_USBCTL",
+                "C1_USB31DRD",
+                "C1_USB2DEV",
+                "C1_USB2HOST",
+                "C1_USBCTL",
+                "USB",
+                "ISP_SYS",
+                "AVD_SYS",
+                "ANE_SYS",
+                "AUDIO_CPU",
+                "AUDIO",
+            ]
+            by_name: dict[str, int] = {}
+            devs = devs_prop.value
+            for off in range(0, len(devs), 48):
+                chunk = devs[off : off + 48]
+                if len(chunk) < 48:
+                    break
+                addr_off = chunk[10]
+                psreg_idx = chunk[11]
+                name = chunk[32:48].split(b"\x00", 1)[0].decode("ascii", "replace")
+                if psreg_idx == 0 or psreg_idx >= len(ps_regs):
+                    continue
+                ridx, roff, _ = ps_regs[psreg_idx]
+                if ridx >= len(regs):
+                    continue
+                by_name[name] = arm_io_base + regs[ridx][0] + roff + addr_off * 8
+            for nm in want_order:
+                if nm in by_name and len(pmgr_ps) < 32:
+                    pmgr_ps.append(by_name[nm])
+
+    return uart0_phys, aic_phys, cpu_start_phys, pmgr_ps
+
+
+def patch_debug_hotreload(
+    fk: FilesetKernel,
+    tbl_va: int,
+    sc_map: dict[int, int],
+    cave_dir: Path,
+    dt_path: Path | None = None,
+) -> dict:
+    """Opt-in developer mode (`MACOSONIPAD_DEBUG_HOTRELOAD=1`): skip KTRR + AMCC RORGN
+    hardware lockdown and install root-only hot-reload syscall #437 (`hotreload_cave.c`)
+    plus a 32 KiB A/B scratch exec slot so kernel caves and branch hooks can be live-reloaded
+    over SSH in ~2 seconds with zero DFU reboots.
+
+    Strictly disabled by default (`MACOSONIPAD_DEBUG_HOTRELOAD=0`).
+    """
+    from .config import resolve_symmap_path
+    import json
+    import os
+
+    kern = "com.apple.kernel"
+    k_exec = fk.entries[kern].segments["__TEXT_EXEC"]
+    lo_va, fo, sz = k_exec.vmaddr, k_exec.fileoff, k_exec.filesize
+    words = struct.unpack_from(f"<{sz // 4}I", fk.buf, fo)
+
+    # 1. Dynamically find the 2 KTRR MSR lockdown sites in com.apple.kernel.__TEXT_EXEC:
+    #      msr s3_4_c15_c2_3, xR   (KTRR_LOWER_EL1: (w & 0xFFFFFFE0) == 0xD51CF260)
+    #      msr s3_4_c15_c2_4, xR   (KTRR_UPPER_EL1: (w & 0xFFFFFFE0) == 0xD51CF280)
+    ktrr_sites: list[int] = []
+    for i in range(len(words) - 1):
+        if (words[i] & 0xFFFFFFE0) == 0xD51CF260 and (words[i + 1] & 0xFFFFFFE0) == 0xD51CF280:
+            ktrr_sites.append(lo_va + i * 4)
+    if len(ktrr_sites) != 2:
+        raise LookupError(f"Expected 2 KTRR MSR lock sites in com.apple.kernel.__TEXT_EXEC, found {len(ktrr_sites)}")
+
+    boot_site = None
+    cpu_site = None
+    for site in ktrr_sites:
+        prev1 = fk.read_u32(site - 4)
+        prev2 = fk.read_u32(site - 8)
+        # Secondary/wake CPU site is preceded by: mrs xR, s3_4_c15_c2_2 ; cbnz xR, skip
+        if (prev2 & 0xFFFFFFE0) == 0xD53CF240 and (prev1 & 0xFF000000) == 0xB5000000:
+            cpu_site = site
+        else:
+            boot_site = site
+
+    if boot_site is None or cpu_site is None:
+        raise LookupError(f"Could not classify KTRR sites: boot={boot_site}, cpu={cpu_site}")
+
+    def _enc_b(pc: int, dst: int) -> int:
+        delta = dst - pc
+        assert delta % 4 == 0 and -(1 << 27) <= delta < (1 << 27), f"b out of range: {pc:#x}->{dst:#x}"
+        return 0x14000000 | ((delta >> 2) & 0x03FFFFFF)
+
+    # 1a. Secondary/wake CPU KTRR skip: `cbnz xR, skip` -> `b skip`
+    cbnz_va = cpu_site - 4
+    cbnz_w = fk.read_u32(cbnz_va)
+    imm19 = (cbnz_w >> 5) & 0x7FFFF
+    if imm19 & (1 << 18):
+        imm19 -= 1 << 19
+    skip_va = cbnz_va + imm19 * 4
+    fk.patch_u32(
+        "debug.ktrr_cpu_skip",
+        cbnz_va,
+        _enc_b(cbnz_va, skip_va),
+        expected_insn=cbnz_w,
+        note=f"DEBUG_HOTRELOAD: skip secondary/wake CPU KTRR MSR lock ({cbnz_va:#x} -> {skip_va:#x})",
+    )
+
+    # 1b. Boot CPU KTRR skip in rorgn_lockdown(): `msr s3_4_c15_c2_3` -> `b <isb after KTRR_LOCK>`
+    isb_va = None
+    for off in range(8, 44, 4):
+        w0 = fk.read_u32(boot_site + off)
+        w1 = fk.read_u32(boot_site + off + 4)
+        if (w0 & 0xFFFFFFE0) == 0xD51CF240 and w1 == 0xD5033FDF:  # msr s3_4_c15_c2_2, xR ; isb
+            isb_va = boot_site + off + 4
+            break
+    if isb_va is None:
+        raise LookupError(f"Could not find KTRR_LOCK_EL1 + isb after boot KTRR site {boot_site:#x}")
+    fk.patch_u32(
+        "debug.ktrr_boot_skip",
+        boot_site,
+        _enc_b(boot_site, isb_va),
+        expected_insn=fk.read_u32(boot_site),
+        note=f"DEBUG_HOTRELOAD: skip boot CPU KTRR MSR lock in rorgn_lockdown ({boot_site:#x} -> {isb_va:#x})",
+    )
+
+    # 1c. AMCC RORGN lock skip: locate `bl amcc_rorgn_lock` within -64..-4 bytes of boot_site
+    amcc_lock_va = None
+    for off in range(4, 64, 4):
+        w = fk.read_u32(boot_site - off)
+        if (w & 0xFC000000) == 0x94000000:  # bl
+            amcc_lock_va = _extract_bl_target(w, boot_site - off)
+            break
+    if amcc_lock_va is None:
+        raise LookupError(f"Could not find bl amcc_rorgn_lock before {boot_site:#x}")
+
+    # Inside amcc_rorgn_lock, right after `bl FlushPoC_DcacheRegion`, find `ldr w8, [x19]; cbz w8, ret`
+    # and turn `cbz w8, ret` into `b ret` so FlushPoC still runs while MMIO lock writes are skipped.
+    amcc_cbz_va = None
+    amcc_ret_va = None
+    for off in range(0x10, 0x60, 4):
+        w0 = fk.read_u32(amcc_lock_va + off)
+        w1 = fk.read_u32(amcc_lock_va + off + 4)
+        w2 = fk.read_u32(amcc_lock_va + off + 8)
+        if (w0 & 0xFC000000) == 0x94000000 and (w1 & 0xFFC00000) == 0xB9400000 and (w2 & 0xFF000000) == 0x34000000:
+            imm19 = (w2 >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            cand_ret = (amcc_lock_va + off + 8) + imm19 * 4
+            # Verify cand_ret is an epilogue (ldp ... ; retab/ret within 12 bytes)
+            ep = [fk.read_u32(cand_ret + k) for k in (0, 4, 8, 12)]
+            if any(e in (0xD65F0FFF, 0xD65F03C0) for e in ep):
+                amcc_cbz_va = amcc_lock_va + off + 8
+                amcc_ret_va = cand_ret
+                break
+    if amcc_cbz_va is None or amcc_ret_va is None:
+        raise LookupError(f"Could not locate AMCC lock bypass branch inside {amcc_lock_va:#x}")
+    fk.patch_u32(
+        "debug.amcc_rorgn_skip",
+        amcc_cbz_va,
+        _enc_b(amcc_cbz_va, amcc_ret_va),
+        expected_insn=fk.read_u32(amcc_cbz_va),
+        note=f"DEBUG_HOTRELOAD: skip AMCC RORGN MMIO lock in amcc_rorgn_lock ({amcc_cbz_va:#x} -> {amcc_ret_va:#x})",
+    )
+
+    # 2. Resolve symbols for hotreload_cave.c
+    sym_p = resolve_symmap_path(fk.source_path)
+    raw_sym = json.loads(Path(sym_p).read_text())
+    syms = raw_sym.get("symbols", raw_sym)
+    copyin_va, copyout_va = _find_copyin_copyout(fk, sc_map)
+    for req in ("_ml_static_ptovirt", "_kauth_cred_get", "_suser", "_IOMallocAligned"):
+        if req not in syms:
+            raise LookupError(f"Missing required symbol {req} in symmap for hotreload_cave")
+
+    # 3. Allocate 4 KiB hotreload cave + 32 KiB 16 KiB-aligned A/B scratch exec slot
+    #    in unused cellular baseband kexts (skipped by kextport.py via fk._allocated_caves),
+    #    plus 64 B in __DATA for cached PPL-PTE window state + spinlock.
+    def _alloc_reclaim_exec(size: int, align: int) -> int:
+        for bid in ("com.apple.driver.AppleBasebandI19", "com.apple.driver.AppleConvergedIPCBBControl"):
+            ent = fk.entries.get(bid)
+            if ent is None or "__TEXT_EXEC" not in ent.segments:
+                continue
+            seg = ent.segments["__TEXT_EXEC"]
+            lo = (seg.vmaddr + 0x100 + align - 1) & ~(align - 1)
+            hi = seg.vmaddr + seg.vmsize
+            cur = lo
+            while cur + size <= hi:
+                if not any(alo < cur + size and cur < ahi for alo, ahi in fk._allocated_caves):
+                    fk._allocated_caves.append((cur, cur + size))
+                    return cur
+                cur += align
+        raise RuntimeError(f"No free {size:#x}-byte reclaimed exec slot for debug hotreload")
+
+    code_budget = 0x1800
+    data_budget = 0x100
+    scratch_size = 0x8000
+    code_va = _alloc_reclaim_exec(code_budget, align=0x1000)
+    data_va = fk.allocate_data_cave(data_budget, align=16)
+    scratch_va = _alloc_reclaim_exec(scratch_size, align=0x4000)
+
+    # 3b. Optional zero-DFU EL1 XNU Soft-Reboot & Panic Auto-Recovery (softreboot_cave.c)
+    softreboot_enabled = (
+        os.environ.get("MACOSONIPAD_SOFTREBOOT", "1") == "1"
+        and "_PE_state" in syms
+        and "_PEHaltRestart" in syms
+        and "_PE_init_platform" in syms
+    )
+    sr_meta: dict = {"enabled": False}
+    sr_trigger_va = 0
+    pe_bootargs_off = 0xA0
+    if softreboot_enabled:
+        # Dynamically find outer MH_FILESET LC_UNIXTHREAD entry_pc (_start) & lowest segment VM base
+        _, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", fk.buf, 0)
+        lc_off = 32
+        entry_pc = None
+        kc_base_va = 1 << 64
+        for _ in range(ncmds):
+            cmd, cmdsz = struct.unpack_from("<II", fk.buf, lc_off)
+            if cmd == 0x19:
+                seg_vm, seg_vmsz = struct.unpack_from("<QQ", fk.buf, lc_off + 24)
+                if seg_vmsz and seg_vm < kc_base_va:
+                    kc_base_va = seg_vm
+            elif cmd == 0x5:
+                entry_pc = struct.unpack_from("<Q", fk.buf, lc_off + 16 + 32 * 8)[0]
+            lc_off += cmdsz
+        if entry_pc is None or kc_base_va == (1 << 64):
+            raise LookupError("Could not locate LC_UNIXTHREAD entry_pc for softreboot_cave")
+        start_w = fk.read_u32(entry_pc)
+        if (start_w & 0xFC000000) != 0x14000000:
+            raise AssertionError(f"Expected unconditional B at _start ({entry_pc:#x}), got {start_w:#010x}")
+        imm26 = start_w & 0x3FFFFFF
+        if imm26 & (1 << 25):
+            imm26 -= 1 << 26
+        start_first_cpu_va = entry_pc + imm26 * 4
+
+        # Dynamically verify PE_state.bootArgs offset from PE_init_platform (`str x19, [x8, #off]`)
+        pe_init_va = int(syms["_PE_init_platform"])
+        for off in range(0x40, 0xA0, 4):
+            w = fk.read_u32(pe_init_va + off)
+            # str x19, [x8, #imm12*8]: 0xF9000113 | (imm12 << 10)
+            if (w & 0xFFC003FF) == 0xF9000113:
+                pe_bootargs_off = ((w >> 10) & 0xFFF) * 8
+                break
+
+        pe_halt_va = int(syms["_PEHaltRestart"])
+        if fk.read_u32(pe_halt_va) != 0x52800001:  # mov w1, #0
+            raise AssertionError(f"Expected mov w1, #0 at PEHaltRestart ({pe_halt_va:#x}), got {fk.read_u32(pe_halt_va):#010x}")
+
+        sr_budget = 0x1000
+        sr_va = _alloc_reclaim_exec(sr_budget, align=0x1000)
+        sr_src = cave_dir / "softreboot_cave.c"
+        sr_externals = {
+            "k_start_first_cpu": start_first_cpu_va,
+            "k_reset_resume": skip_va,
+            "k_PE_state": int(syms["_PE_state"]),
+            "k_pe_halt_resume": pe_halt_va + 4,
+            "k_cpu_data_entries": int(syms["_CpuDataEntries"]),
+            "k_cpu_xcall": int(syms["_cpu_xcall"]),
+            "k_arm64_prepare_for_sleep": int(syms["_arm64_prepare_for_sleep"]),
+            "k_apple_arm_cpu_quiesce": int(syms["__ZN11AppleARMCPU10quiesceCPUEv"]),
+            "k_apple_arm_cpu_start": int(syms["__ZN11AppleARMCPU8startCPUEmm"]),
+        }
+        # Two-pass compile so KEXEC_HOOK_MINUS_START matches exact symbol VA of kexec_start_hook
+        _, sr_p1, _ = compile_cave(
+            sr_src,
+            code_va=sr_va,
+            data_va=data_va,
+            externals=sr_externals,
+            defines={
+                "KEXEC_HOOK_MINUS_START": f"{sr_va - entry_pc:#x}LL",
+                "KEXEC_START_MINUS_BASE": f"{entry_pc - kc_base_va:#x}ULL",
+                "KEXEC_KC_SIZE": f"{len(fk.buf):#x}ULL",
+                "KEXEC_PE_BOOTARGS_OFF": f"{pe_bootargs_off:#x}ULL",
+            },
+        )
+        hook_va = sr_p1["kexec_start_hook"]
+        sr_code, sr_syms, sr_bss = compile_cave(
+            sr_src,
+            code_va=sr_va,
+            data_va=data_va,
+            externals=sr_externals,
+            defines={
+                "KEXEC_HOOK_MINUS_START": f"{hook_va - entry_pc:#x}LL",
+                "KEXEC_START_MINUS_BASE": f"{entry_pc - kc_base_va:#x}ULL",
+                "KEXEC_KC_SIZE": f"{len(fk.buf):#x}ULL",
+                "KEXEC_PE_BOOTARGS_OFF": f"{pe_bootargs_off:#x}ULL",
+            },
+        )
+        if sr_syms["kexec_start_hook"] != hook_va:
+            hook_va = sr_syms["kexec_start_hook"]
+            sr_code, sr_syms, sr_bss = compile_cave(
+                sr_src,
+                code_va=sr_va,
+                data_va=data_va,
+                externals=sr_externals,
+                defines={
+                    "KEXEC_HOOK_MINUS_START": f"{hook_va - entry_pc:#x}LL",
+                    "KEXEC_START_MINUS_BASE": f"{entry_pc - kc_base_va:#x}ULL",
+                    "KEXEC_KC_SIZE": f"{len(fk.buf):#x}ULL",
+                    "KEXEC_PE_BOOTARGS_OFF": f"{pe_bootargs_off:#x}ULL",
+                },
+            )
+            assert sr_syms["kexec_start_hook"] == hook_va
+        if len(sr_code) > sr_budget or sr_bss != 0:
+            raise RuntimeError(f"softreboot_cave exceeded budget: code={len(sr_code):#x}, bss={sr_bss:#x}")
+
+        # Populate build-time hardware config table (kexec_hw_cfg) directly from devicetree.raw
+        uart0_pa, aic_pa, cpu_start_pa, pmgr_ps = _extract_kexec_hw_cfg(dt_path)
+        hw_off = sr_syms["kexec_hw_cfg"] - sr_va
+        sr_buf = bytearray(sr_code)
+        hw_vals = [uart0_pa, aic_pa, cpu_start_pa, len(pmgr_ps)] + pmgr_ps + [0] * (32 - len(pmgr_ps))
+        struct.pack_into("<36Q", sr_buf, hw_off, *hw_vals)
+        sr_code = bytes(sr_buf)
+
+        fk.patch_bytes(
+            "debug.softreboot_cave",
+            sr_va,
+            sr_code,
+            note=f"DEBUG_SOFTREBOOT: EL1 kexec trampoline ({len(sr_code)} B @ {sr_va:#x}, uart={uart0_pa:#x}, aic={aic_pa:#x}, pmgr_ps={len(pmgr_ps)})",
+        )
+        fk.patch_u32(
+            "debug.softreboot_start_hook",
+            entry_pc,
+            _enc_b(entry_pc, hook_va),
+            expected_insn=start_w,
+            note=f"DEBUG_SOFTREBOOT: hook XNU _start ({entry_pc:#x} -> {hook_va:#x}) for 160 MiB DRAM carveout + Region A snapshot",
+        )
+        fk.patch_u32(
+            "debug.softreboot_reset_hook",
+            cbnz_va,
+            _enc_b(cbnz_va, sr_syms["kexec_reset_hook"]),
+            expected_insn=_enc_b(cbnz_va, skip_va),
+            note=f"DEBUG_SOFTREBOOT: hook ResetHandler CTRR-skip ({cbnz_va:#x} -> {sr_syms['kexec_reset_hook']:#x}) for MMU-off core-reset kexec",
+        )
+        fk.patch_u32(
+            "debug.softreboot_pe_halt_hook",
+            pe_halt_va,
+            _enc_b(pe_halt_va, sr_syms["kexec_pe_halt_hook"]),
+            expected_insn=0x52800001,
+            note=f"DEBUG_SOFTREBOOT: hook PEHaltRestart ({pe_halt_va:#x} -> {sr_syms['kexec_pe_halt_hook']:#x})",
+        )
+        sr_trigger_va = sr_syms["kexec_trigger_from_xnu"]
+        sr_pick_va = sr_syms["kexec_pick_target_cpu"]
+        sr_meta = {
+            "enabled": True,
+            "cave_va": sr_va,
+            "cave_size": len(sr_code),
+            "start_hook_va": hook_va,
+            "reset_hook_va": sr_syms["kexec_reset_hook"],
+            "pe_halt_hook_va": sr_syms["kexec_pe_halt_hook"],
+            "trigger_va": sr_trigger_va,
+            "kc_size_slot_va": sr_syms["kexec_kc_size_slot"],
+            "uart0_phys": uart0_pa,
+            "aic_phys": aic_pa,
+            "cpu_start_phys": cpu_start_pa,
+            "pmgr_ps_count": len(pmgr_ps),
+        }
+
+    externals = {
+        "kauth_cred_get": int(syms["_kauth_cred_get"]),
+        "suser": int(syms["_suser"]),
+        "copyin": int(copyin_va),
+        "copyout": int(copyout_va),
+        "ml_static_ptovirt": int(syms["_ml_static_ptovirt"]),
+        "IOMallocAligned": int(syms["_IOMallocAligned"]),
+    }
+    hr_defines = {
+        "HOTRELOAD_SCRATCH_UNSLID_VA": f"{scratch_va:#x}ULL",
+        "HOTRELOAD_SCRATCH_SIZE": f"{scratch_size:#x}ULL",
+    }
+    if softreboot_enabled:
+        externals["k_PE_state"] = int(syms["_PE_state"])
+        externals["kexec_pick_target_cpu"] = sr_pick_va
+        externals["kexec_trigger_from_xnu"] = sr_trigger_va
+        hr_defines["HOTRELOAD_HAS_SOFTREBOOT"] = "1"
+        hr_defines["KEXEC_PE_BOOTARGS_OFF"] = f"{pe_bootargs_off:#x}ULL"
+    cave_src = cave_dir / "hotreload_cave.c"
+
+    # Two-pass compile so HOTRELOAD_UNSLID_VA equals the exact address of cave_hotreload.
+    _, p1_syms, _ = compile_cave(
+        cave_src,
+        code_va=code_va,
+        data_va=data_va,
+        externals=externals,
+        defines={**hr_defines, "HOTRELOAD_UNSLID_VA": f"{code_va:#x}ULL"},
+    )
+    fn_va = p1_syms["cave_hotreload"]
+    hr_code, hr_syms, hr_bss = compile_cave(
+        cave_src,
+        code_va=code_va,
+        data_va=data_va,
+        externals=externals,
+        defines={**hr_defines, "HOTRELOAD_UNSLID_VA": f"{fn_va:#x}ULL"},
+    )
+    if hr_syms["cave_hotreload"] != fn_va:
+        # Layout shifted on pass 2 (rare); re-compile once more with stabilized fn_va
+        fn_va = hr_syms["cave_hotreload"]
+        hr_code, hr_syms, hr_bss = compile_cave(
+            cave_src,
+            code_va=code_va,
+            data_va=data_va,
+            externals=externals,
+            defines={**hr_defines, "HOTRELOAD_UNSLID_VA": f"{fn_va:#x}ULL"},
+        )
+        assert hr_syms["cave_hotreload"] == fn_va, "hotreload_cave entry VA failed to stabilize"
+    if len(hr_code) > code_budget or hr_bss > data_budget:
+        raise RuntimeError(f"hotreload_cave exceeded budget: code={len(hr_code):#x}/{code_budget:#x}, bss={hr_bss:#x}/{data_budget:#x}")
+
+    fk.patch_bytes(
+        "debug.hotreload_cave",
+        code_va,
+        hr_code,
+        note=f"DEBUG_HOTRELOAD: compiled hotreload_cave.c ({len(hr_code)} B @ {code_va:#x}, scratch={scratch_va:#x}+{scratch_size:#x})",
+    )
+    # Zero the 32 KiB scratch exec slot so it starts clean
+    fk.patch_bytes(
+        "debug.hotreload_scratch",
+        scratch_va,
+        b"\x00" * scratch_size,
+        note=f"DEBUG_HOTRELOAD: 32 KiB A/B scratch exec slot @ {scratch_va:#x}",
+    )
+
+    sc_num = 437
+    if sc_map.get(sc_num) != sc_map[0]:
+        raise RuntimeError(f"sysent[{sc_num}] is not free enosys ({sc_map.get(sc_num):#x} != {sc_map[0]:#x})")
+    _retarget_sysent(fk, tbl_va, sc_num, fn_va, 4, 32, "hotreload")
+
+    return {
+        "enabled": True,
+        "syscall_num": sc_num,
+        "cave_va": code_va,
+        "cave_size": len(hr_code),
+        "unslid_fn_va": fn_va,
+        "scratch_va": scratch_va,
+        "scratch_size": scratch_size,
+        "ktrr_boot_skip_va": boot_site,
+        "ktrr_cpu_skip_va": cbnz_va,
+        "amcc_rorgn_skip_va": amcc_cbz_va,
+        "softreboot": sr_meta,
+    }
+
+
+def _write_cave_manifest(
+    fk: FilesetKernel,
+    tbl_va: int,
+    n_sysent: int,
+    cave_records: list[dict],
+    hotreload_meta: dict,
+    out_path: Path,
+) -> None:
+    """Write cave_manifest.json next to kernelcache.raw for tools/hotreload_cave.py."""
+    import json
+
+    # Deduplicate multi-pass compiles (keep last compile for each (name, code_va))
+    by_key: dict[tuple[str, int], dict] = {}
+    for rec in cave_records:
+        by_key[(rec["name"], rec["code_va"])] = rec
+
+    # Map code_va -> allocated budget from fk._allocated_caves
+    allocs = sorted(getattr(fk, "_allocated_caves", ()))
+    caves: dict[str, dict] = {}
+    for (name, code_va), rec in by_key.items():
+        budget = rec["code_len"]
+        for alo, ahi in allocs:
+            if alo <= code_va < ahi:
+                budget = ahi - code_va
+                break
+        sym_by_va = {va: sname for sname, va in rec["symbols"].items()}
+        lo, hi = code_va, code_va + max(budget, rec["code_len"])
+
+        branch_hooks: list[dict] = []
+        sysent_hooks: list[dict] = []
+        ptr_hooks: list[dict] = []
+        seen_va: set[int] = set()
+        for p in fk.patches:
+            if p.va in seen_va:
+                continue
+            if len(p.after) == 4 and (p.va & 3) == 0:
+                w = struct.unpack_from("<I", p.after, 0)[0]
+                if (w & 0x7C000000) == 0x14000000:  # b / bl
+                    imm26 = w & 0x03FFFFFF
+                    if imm26 & (1 << 25):
+                        imm26 -= 1 << 26
+                    dst = p.va + imm26 * 4
+                    if lo <= dst < hi and dst in sym_by_va:
+                        seen_va.add(p.va)
+                        branch_hooks.append(
+                            {
+                                "va": p.va,
+                                "kind": "bl" if (w & 0x80000000) else "b",
+                                "sym": sym_by_va[dst],
+                                "patch_name": p.name,
+                            }
+                        )
+            elif len(p.after) == 8 and (p.va & 7) == 0:
+                q = struct.unpack_from("<Q", p.after, 0)[0]
+                if (q >> 63) == 1:
+                    dst = fk.base_va + (q & 0x3FFFFFFF)
+                    if lo <= dst < hi and dst in sym_by_va:
+                        seen_va.add(p.va)
+                        is_sysent = tbl_va <= p.va < tbl_va + n_sysent * 24 and (p.va - tbl_va) % 24 == 0
+                        entry = {
+                            "va": p.va,
+                            "kind": "sysent" if is_sysent else "pac_ptr",
+                            "sc_num": (p.va - tbl_va) // 24 if is_sysent else -1,
+                            "sym": sym_by_va[dst],
+                            "key": (q >> 49) & 3,
+                            "addr_div": (q >> 48) & 1,
+                            "div": (q >> 32) & 0xFFFF,
+                            "patch_name": p.name,
+                        }
+                        ptr_hooks.append(entry)
+                        if is_sysent:
+                            sysent_hooks.append(entry)
+
+        key_name = name if name not in caves else f"{name}_{code_va:#x}"
+        caves[key_name] = {
+            **rec,
+            "code_budget": budget,
+            "branch_hooks": branch_hooks,
+            "sysent_hooks": sysent_hooks,
+            "ptr_hooks": ptr_hooks,
+        }
+
+    manifest = {
+        "base_va": fk.base_va,
+        "sysent_tbl_va": tbl_va,
+        "hotreload": hotreload_meta,
+        "caves": caves,
+    }
+    out_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
 def apply_all_kernel_patches(
     in_kc: str | Path,
     out_kc: str | Path,
     cave_src: str | Path | None = None,
     single_volume: bool = True,
     restore_ramdisk: bool = False,
+    gpu_core_count: int | None = None,
+) -> FilesetKernel:
+    import os
+    from . import kcc as _kcc
+
+    cave_records: list[dict] = []
+    _kcc._CAVE_RECORDER = cave_records
+    try:
+        return _apply_all_kernel_patches_inner(
+            in_kc, out_kc, cave_src, single_volume, restore_ramdisk, cave_records, gpu_core_count
+        )
+    finally:
+        _kcc._CAVE_RECORDER = None
+
+
+def _apply_all_kernel_patches_inner(
+    in_kc: str | Path,
+    out_kc: str | Path,
+    cave_src: str | Path | None,
+    single_volume: bool,
+    restore_ramdisk: bool,
+    cave_records: list[dict],
+    gpu_core_count: int | None = None,
 ) -> FilesetKernel:
     import os
 
@@ -11112,7 +13300,8 @@ def apply_all_kernel_patches(
     if not restore_ramdisk:
         patch_usb_interface_userclient_macos(fk)
     patch_camera_isp_load_fw(fk)
-    patch_agx_opengl_bundle(fk)
+    patch_agx_opengl_bundle(fk, gpu_core_count=gpu_core_count)
+    patch_sep_xart_no_timeout(fk)
     patch_m68_buttons_consumer(fk)
     for patch in (patch_wakeup_calendar_underflow, patch_main_stack_size, patch_persona_adoption):
         # None of them is needed to boot, so a kernel with different code is left as it is
@@ -11170,6 +13359,7 @@ def apply_all_kernel_patches(
                 "PPPoE",
                 "Sandbox",
                 "Quarantine",
+                "BootPolicy",
                 "exfat",
                 "msdosfs",
                 "cd9660",
@@ -11217,6 +13407,8 @@ def apply_all_kernel_patches(
     if not restore_ramdisk:
         patch_bsd_kern_bootuuid(fk)
     patch_nvram_block_mac_vars(fk)
+    if not restore_ramdisk:
+        patch_nullfs_and_nvram_boot_args(fk, Path(cave_src).parent)
     if not single_volume:
         patch_vfs_firmlinks(fk, Path(cave_src).parent)
     if va47_enabled and os.environ.get("MACOSONIPAD_ROSETTA", "1") == "1":
@@ -11228,6 +13420,21 @@ def apply_all_kernel_patches(
         patch_s2idle_sleep(fk)
     if os.environ.get("MACOSONIPAD_DEBUG_EXC") == "1":
         patch_debug_exception_triage(fk)
+    hotreload_meta: dict = {"enabled": False}
+    if not restore_ramdisk and os.environ.get("MACOSONIPAD_DEBUG_HOTRELOAD", "0") == "1":
+        dt_cand = Path(out_kc).parent / "devicetree.raw"
+        hotreload_meta = patch_debug_hotreload(
+            fk, tbl_va, sc_map, Path(cave_src).parent, dt_path=dt_cand if dt_cand.is_file() else None
+        )
+        sr_str = ""
+        if hotreload_meta.get("softreboot", {}).get("enabled"):
+            sr = hotreload_meta["softreboot"]
+            sr_str = f", SOFTREBOOT @ {sr['cave_va']:#x} (pmgr_ps={sr['pmgr_ps_count']})"
+        print(
+            f"  DEBUG_HOTRELOAD enabled: syscall #{hotreload_meta['syscall_num']} "
+            f"@ {hotreload_meta['unslid_fn_va']:#x}, scratch={hotreload_meta['scratch_va']:#x}"
+            f"+{hotreload_meta['scratch_size']:#x} (KTRR + AMCC lockdown bypassed{sr_str})"
+        )
 
     if kp_names:
         from .kextport import port_kexts, verify_kextport
@@ -11242,8 +13449,21 @@ def apply_all_kernel_patches(
             f"data_grow={kp_res['data_grow']:#x}, fixups={kp_ver['fixups_verified']})"
         )
 
+    sr_info = hotreload_meta.get("softreboot", {})
+    if sr_info.get("enabled") and sr_info.get("kc_size_slot_va"):
+        fk.patch_bytes(
+            "debug.softreboot_kc_size",
+            int(sr_info["kc_size_slot_va"]),
+            struct.pack("<Q", len(fk.buf)),
+            note=f"DEBUG_SOFTREBOOT: final post-kextport kernelcache size = {len(fk.buf):#x}",
+        )
+
     if not fk.verify_corecrypto_fips():
         raise AssertionError("Patched kernelcache corrupted corecrypto FIPS HMAC!")
 
     fk.write(out_kc)
+    if not restore_ramdisk:
+        _write_cave_manifest(
+            fk, tbl_va, len(sc_list), cave_records, hotreload_meta, Path(out_kc).parent / "cave_manifest.json"
+        )
     return fk

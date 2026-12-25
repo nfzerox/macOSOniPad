@@ -62,6 +62,11 @@ def _parse_elf64(obj: bytes):
     return shdrs
 
 
+# Optional recorder hook populated by kernel_patches.apply_all_kernel_patches()
+# so cave_manifest.json captures every compiled cave's exact link parameters.
+_CAVE_RECORDER: list[dict] | None = None
+
+
 def compile_cave(
     source_path: str | Path,
     code_va: int,
@@ -123,7 +128,11 @@ def compile_cave(
     cur_code = code_va
     cur_data = data_va
 
-    for s in shdrs:
+    # Pack code + rodata into code image, bss into data_va.
+    # Place plain ".bss" before any ".bss.*" subsections so appending new globals
+    # in a ".bss.<tag>" section never shifts existing ".bss" offsets during hot-reload.
+    ordered_shdrs = sorted(shdrs, key=lambda s: (1 if (s["type"] == 8 and s["name"] != ".bss") else 0, s["idx"]))
+    for s in ordered_shdrs:
         name = s["name"]
         stype = s["type"]
         flags = s["flags"]
@@ -225,4 +234,21 @@ def compile_cave(
                 raise ValueError(f"Unsupported relocation type {rtype} for symbol '{sname}' in {src}")
             struct.pack_into("<I", code_buf, buf_off, insn)
 
-    return bytes(code_buf), exported, cur_data - data_va
+    code_bytes = bytes(code_buf)
+    bss_size = cur_data - data_va
+    if _CAVE_RECORDER is not None:
+        _CAVE_RECORDER.append(
+            {
+                "name": src.stem,
+                "src": str(src.resolve()),
+                "code_va": code_va,
+                "code_len": len(code_bytes),
+                "data_va": data_va,
+                "bss_size": bss_size,
+                "externals": {k: int(v) for k, v in externals.items()},
+                "defines": {k: v for k, v in (defines or {}).items()},
+                "extra_cflags": list(extra_cflags or ()),
+                "symbols": {k: int(v) for k, v in exported.items()},
+            }
+        )
+    return code_bytes, exported, bss_size

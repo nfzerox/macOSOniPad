@@ -23,6 +23,7 @@
 #   ./start.sh wifi-join <SSID> [PASS]        Associate iPad en0 via CoreWLAN over UART, obtain DHCP IP, & install SSH pubkey
 #   ./start.sh ramdisk                        Guided end-to-end ramdisk boot (DFU -> RP2350 -> Mac USB)
 #   ./start.sh install [--existing-dev DEV]   Install macOS + keyboard overlay + NVMe fsboot via ipad_ramdiskd & rebuild
+#   ./start.sh install-rosetta [opts]         Install (or --remove) optional full-AOT Rosetta 2 (~16.5 GB) on iPad
 #   ./start.sh delete-install                 Delete existing macOS APFS volumes from iPad (keeps stock iPadOS intact)
 #   ./start.sh macos                          Guided Mac-tethered macOS boot via NVMe fsboot + UART (default; fast)
 #   ./start.sh macos-usb                      Guided Mac-tethered macOS boot via full USB IMG4 upload (fallback)
@@ -1677,6 +1678,65 @@ wizard_configure_env() {
         set_config_var "MACOSONIPAD_KEXTPORT" "1"
         reload_config
     fi
+
+    # Optional Rosetta 2 (Intel x86_64 app support — saves ~16.5 GB on the iPad when skipped)
+    printf '\nRosetta 2 (Intel x86_64 app support — requires ~16.5 GB on the iPad):\n'
+    local ros_default="N"
+    if [ -f "$REPO/config.env" ] && grep -Eq '^(export[[:space:]]+)?MACOSONIPAD_STAGE_ROSETTA_CRYPTEX="?1"?' "$REPO/config.env"; then
+        ros_default="Y"
+    fi
+    printf '  You can skip Rosetta 2 now to save ~16.5 GB and install it anytime later from the menu.\n'
+    if ask_yes_no "Install Rosetta 2 during setup?" "$ros_default"; then
+        set_config_var "MACOSONIPAD_STAGE_ROSETTA_CRYPTEX" "1"
+        info "Enabled Rosetta 2 staging (MACOSONIPAD_STAGE_ROSETTA_CRYPTEX=1)."
+    else
+        set_config_var "MACOSONIPAD_STAGE_ROSETTA_CRYPTEX" "0"
+        info "Skipped Rosetta 2 staging (MACOSONIPAD_STAGE_ROSETTA_CRYPTEX=0, saves ~16.5 GB)."
+    fi
+    reload_config
+}
+
+cmd_install_rosetta() {
+    local set="${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}"
+    if [ $# -gt 0 ]; then
+        "$REPO/scripts/install-rosetta.sh" "$set" "$@"
+        reload_config
+        return 0
+    fi
+
+    banner "Install or Remove Rosetta 2 (Intel x86_64 App Support)"
+    printf 'Full AOT Rosetta 2 adds Intel (x86_64) CLI & GUI app support using ~16.5 GB on the iPad.\n'
+    printf 'All translation caches (aot_shared_cache.0..6) are built on this Mac — nothing heavy\n'
+    printf 'is compiled on the iPad.\n\n'
+    printf 'Delivery options:\n'
+    printf '  1) Install onto a currently booted macOS iPad over Wi-Fi (SSH — works even with RO rootfs)\n'
+    printf '  2) Install over USB via the installer ramdisk (boots ramdisk if not already connected)\n'
+    printf '  3) Remove Rosetta 2 from a booted macOS iPad over Wi-Fi (SSH — reclaims ~16.5 GB)\n'
+    printf '  q) Cancel\n\n'
+    printf 'Choose [1]: '
+    local rchoice
+    read -r rchoice
+    rchoice="${rchoice:-1}"
+    case "$rchoice" in
+        1)
+            "$REPO/scripts/install-rosetta.sh" "$set"
+            reload_config
+            ;;
+        2)
+            if ! "$PYTHON" "$REPO/scripts/install-ramdisk.sh" ping >/dev/null 2>&1; then
+                info "Booting installer ramdisk first..."
+                cmd_guided_boot ramdisk
+            fi
+            "$REPO/scripts/install-rosetta.sh" "$set" --ramdisk
+            reload_config
+            ;;
+        3)
+            "$REPO/scripts/install-rosetta.sh" "$set" --remove
+            reload_config
+            ;;
+        q|Q) return 0 ;;
+        *) die "Unknown choice: $rchoice" ;;
+    esac
 }
 
 wizard_print_status() {
@@ -1709,6 +1769,11 @@ wizard_print_status() {
     printf '  %s 6. macOS installed onto split APFS volumes (Macintosh HD / Data / Preboot / VM)\n' "$m_inst"
     printf '  %s 7. NVMe boot files staged onto iPad Preboot (fast boot & experimental USB stick)\n' "$m_nvme"
     printf '  %s 8. Experimental standalone RP2350 USB-stick firmware (.uf2) built\n' "$m_stick"
+    if [ "${MACOSONIPAD_STAGE_ROSETTA_CRYPTEX:-1}" = "1" ] || [ -f "$PERSONAL_DIR/.rosetta_installed" ]; then
+        printf '  Rosetta 2 (Intel x86_64): enabled (~16.5 GB)\n'
+    else
+        printf '  Rosetta 2 (Intel x86_64): skipped (saves ~16.5 GB — install anytime via option 10)\n'
+    fi
 }
 
 wizard_post_boot_extras() {
@@ -1854,7 +1919,8 @@ cmd_wizard() {
     printf '  7) Rebuild bootsets only (after editing config/patches)\n'
     printf '  8) Join Wi-Fi & install SSH key on currently booted iPad (over UART)\n'
     printf '  9) Install iPadDFU.app menu bar helper on this Mac\n'
-    printf ' 10) Delete existing macOS install from iPad (keeps stock iPadOS intact)\n'
+    printf ' 10) Install (or remove) Rosetta 2 on iPad (Intel x86_64 apps, ~16.5 GB)\n'
+    printf ' 11) Delete existing macOS install from iPad (keeps stock iPadOS intact)\n'
     printf '  q) Quit\n\n'
 
     local mac_set="${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}"
@@ -1898,7 +1964,8 @@ cmd_wizard() {
             cmd_wifi_join "$ssid" "$pass"
             ;;
         9) cmd_dfu_menu ;;
-        10) cmd_delete_install ;;
+        10) cmd_install_rosetta ;;
+        11) cmd_delete_install ;;
         q|Q) exit 0 ;;
         *) die "Unknown choice: $choice" ;;
     esac
@@ -1938,6 +2005,7 @@ case "$SUB" in
     wifi-join)          cmd_wifi_join "$@" ;;
     ramdisk)            cmd_guided_boot ramdisk "$@" ;;
     install)            cmd_install "$@" ;;
+    install-rosetta)    cmd_install_rosetta "$@" ;;
     delete-install)     cmd_delete_install "$@" ;;
     macos)              cmd_guided_boot macos "$@" ;;
     macos-usb)          cmd_guided_boot macos-usb "$@" ;;

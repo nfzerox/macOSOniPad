@@ -373,6 +373,27 @@ static void register_keyboard_removal(IOHIDServiceClientRef svc) {
 
 static void apply_mouse_service_prefs(IOHIDServiceClientRef svc) {
     if (!svc) return;
+    /* Set HIDPointerAccelerationType / HIDScrollAccelerationType when absent on
+     * plain BT/USB mouse services so System Settings -> Mouse recognizes them and
+     * exposes tracking speed / primary-button controls (skip trackpads/digitizers). */
+    int32_t page = 0;
+    (void)service_get_int32(svc, CFSTR("PrimaryUsagePage"), &page);
+    if (page == 0x01) {
+        CFTypeRef cur_pat = IOHIDServiceClientCopyProperty(svc, CFSTR("HIDPointerAccelerationType"));
+        if (!cur_pat) {
+            (void)IOHIDServiceClientSetProperty(
+                svc, CFSTR("HIDPointerAccelerationType"), CFSTR("HIDMouseAcceleration"));
+        } else {
+            CFRelease(cur_pat);
+        }
+        CFTypeRef cur_sat = IOHIDServiceClientCopyProperty(svc, CFSTR("HIDScrollAccelerationType"));
+        if (!cur_sat) {
+            (void)IOHIDServiceClientSetProperty(
+                svc, CFSTR("HIDScrollAccelerationType"), CFSTR("HIDMouseScrollAcceleration"));
+        } else {
+            CFRelease(cur_sat);
+        }
+    }
     double mouse_scale = 0.6875;
     double scroll_scale = 0.3125;
     double v = 0.0;

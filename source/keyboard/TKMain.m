@@ -500,6 +500,16 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
     ((void (*)(id, SEL, id))objc_msgSend)(self.keyboardPanel, sel_registerName("setContentView:"), clipView);
 
     [self applySystemAppearance:system_is_dark_mode()];
+    if (!g_showOnLaunch && !g_dumpPngPath.length) {
+        // Keep the backing panel completely invisible while Catalyst warms up its scene
+        // so there is zero visible flash on boot before orderOut:.
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        vfxLayer.transform = CATransform3DMakeTranslation(0, -kbRect.size.height, 0);
+        [CATransaction commit];
+        ((void (*)(id, SEL, CGFloat))objc_msgSend)(self.keyboardPanel, sel_registerName("setAlphaValue:"), 0.0);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(self.keyboardPanel, sel_registerName("setIgnoresMouseEvents:"), YES);
+    }
     ((void (*)(id, SEL, id))objc_msgSend)(self.keyboardPanel, sel_registerName("orderFrontRegardless"), nil);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -525,12 +535,14 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
             [CATransaction commit];
             ((void (*)(id, SEL, BOOL))objc_msgSend)(self.keyboardPanel, sel_registerName("setIgnoresMouseEvents:"), YES);
             ((void (*)(id, SEL, id))objc_msgSend)(self.keyboardPanel, sel_registerName("orderOut:"), nil);
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(self.keyboardPanel, sel_registerName("setAlphaValue:"), 1.0);
             self.keyboardShown = NO;
         } else {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             sl.transform = CATransform3DIdentity;
             [CATransaction commit];
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(self.keyboardPanel, sel_registerName("setAlphaValue:"), 1.0);
             ((void (*)(id, SEL, BOOL))objc_msgSend)(self.keyboardPanel, sel_registerName("setIgnoresMouseEvents:"), NO);
             self.keyboardShown = YES;
             self.manuallyPinned = YES;

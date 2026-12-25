@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+install-name:    '/System/Library/Frameworks/Metal.framework/Versions/A/Metal'
+exports:
+  - targets:       [ x86_64-macos, arm64-macos, arm64e-macos ]
+    objc-classes:  [ _MTLDevice, _MTLCommandQueue, _MTLCommandBuffer, _MTLCommandEncoder,
+                     _MTLObjectWithLabel, _MTLResource, _MTLAllocation, _MTLSamplerState,
+                     _MTLDepthStencilState, _MTLLibrary, _MTLFunction,
+                     _MTLRenderPipelineState, _MTLComputePipelineState, _MTLFence,
+                     _MTLSharedEvent, _MTLHeap ]
+...

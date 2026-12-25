@@ -179,11 +179,16 @@ int fl_should_noop_root_rw(void *covered_vp, uint32_t mnt_flags) {
         *(volatile uint32_t *)((char *)mp + 0x74) |= 0x40u;
         return 0;
     }
+#if defined(FL_RW_SYSTEM) && FL_RW_SYSTEM
+    *(volatile uint32_t *)((char *)mp + 0x74) &= ~0x40u;
+    return 0;
+#else
     if (mnt_flags & 0x100000u) {
         *(volatile uint32_t *)((char *)mp + 0x74) &= ~0x40u;
         return 0;
     }
     return 1;
+#endif
 }
 
 /* Called right after _mount_common returns 0 inside ___mac_mount. */

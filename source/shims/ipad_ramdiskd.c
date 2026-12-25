@@ -578,6 +578,38 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
     }
 
     if (expected_bytes > 0) fb_draw_progress(1000);
+
+    /* Ensure stock macOS Data-volume top-level ownership & modes even when the
+     * host tarball was archived non-root with --uid 0 --gid 0 (otherwise /Applications
+     * ends up 0755 root:wheel and dragging .apps from DMGs fails with afpAccessDenied). */
+    char pbuf[2560];
+    struct stat dst_st;
+    snprintf(pbuf, sizeof(pbuf), "%s/Applications", root);
+    if (lstat(pbuf, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+        (void)lchown(pbuf, 0, 80);
+        (void)chmod(pbuf, 0775);
+    }
+    snprintf(pbuf, sizeof(pbuf), "%s/Users", root);
+    if (lstat(pbuf, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+        (void)lchown(pbuf, 0, 80);
+        (void)chmod(pbuf, 0755);
+    }
+    snprintf(pbuf, sizeof(pbuf), "%s/cores", root);
+    if (lstat(pbuf, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+        (void)lchown(pbuf, 0, 80);
+        (void)chmod(pbuf, 01775);
+    }
+    snprintf(pbuf, sizeof(pbuf), "%s/Library/Caches", root);
+    if (lstat(pbuf, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+        (void)lchown(pbuf, 0, 80);
+        (void)chmod(pbuf, 01777);
+    }
+    snprintf(pbuf, sizeof(pbuf), "%s/Users/Shared", root);
+    if (lstat(pbuf, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+        (void)lchown(pbuf, 0, 0);
+        (void)chmod(pbuf, 01777);
+    }
+
     char done[128];
     snprintf(done, sizeof(done), "OK UNTAR %llu entries\n", (unsigned long long)files_ok);
     send_str(cfd, done);

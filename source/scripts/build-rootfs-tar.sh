@@ -53,6 +53,7 @@ rm -f "$STAGE_DONE_FILE"
 STAGE_DONE_FILE="$STAGE_DONE_FILE" \
 MACOSONIPAD_VOLUME_LAYOUT="$VOLUME_LAYOUT" \
 MACOSONIPAD_CRYPTEX="$CRYPTEX_MODE" \
+MACOSONIPAD_STAGE_ROSETTA_CRYPTEX="${MACOSONIPAD_STAGE_ROSETTA_CRYPTEX:-1}" \
     "$REPO/scripts/stage-rootfs.sh" "$STAGE_DIR" ${STAGE_ARGS[@]+"${STAGE_ARGS[@]}"}
 [ -f "$STAGE_DONE_FILE" ] || { echo "Error: stage-rootfs.sh did not finish" >&2; exit 1; }
 rm -f "$STAGE_DONE_FILE"
@@ -137,10 +138,13 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
              "$SPLIT_DATA/private/var/vm" "$SPLIT_DATA/private/var/folders" \
              "$SPLIT_DATA/private/var/db/powerlog" "$SPLIT_DATA/Library/Caches"
     chmod 0775 "$SPLIT_DATA/Applications" 2>/dev/null || true
+    chmod 0755 "$SPLIT_DATA/Users" "$SPLIT_DATA/Library" "$SPLIT_DATA/private" 2>/dev/null || true
     chmod 1777 "$SPLIT_DATA/Users/Shared" "$SPLIT_DATA/private/tmp" "$SPLIT_DATA/private/var/tmp" "$SPLIT_DATA/Library/Caches"
     chmod 1775 "$SPLIT_DATA/cores"
     if [ "$(id -u)" -eq 0 ]; then
-        chown 0:80 "$SPLIT_DATA/Applications" "$SPLIT_DATA/cores" "$SPLIT_DATA/Library/Caches" 2>/dev/null || true
+        chown 0:80 "$SPLIT_DATA/Applications" "$SPLIT_DATA/Users" "$SPLIT_DATA/cores" "$SPLIT_DATA/Library/Caches" 2>/dev/null || true
+        chown 0:0 "$SPLIT_DATA/Users/Shared" "$SPLIT_DATA/private/tmp" "$SPLIT_DATA/private/var/tmp" 2>/dev/null || true
+        chflags sunlnk "$SPLIT_DATA/Applications" "$SPLIT_DATA/Library" "$SPLIT_DATA/Users" "$SPLIT_DATA/private" 2>/dev/null || true
     fi
 
     # Ensure clean empty mountpoint directories & canonical top-level symlinks on Macintosh HD

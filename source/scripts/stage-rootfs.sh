@@ -320,12 +320,12 @@ rsync -aH "$APP_MNT/" "$TARGET/System/Volumes/Preboot/Cryptexes/App/"
 if [ "$ATTACHED_SYSOS" -eq 1 ]; then
     rsync -aH --exclude='/System/Library/dyld/*' "$SYSOS_MNT/" "$TARGET/System/Volumes/Preboot/Cryptexes/OS/"
 fi
-# Stage Cryptex1,RosettaOS (x86_64 dyld_shared_cache + AOT shared caches for Rosetta 2)
+# Stage Cryptex1,RosettaOS (x86_64 dyld_shared_cache + AOT shared caches for Rosetta 2; optional, ~16.5 GB)
+ln -sfn ../../System/Volumes/Preboot/Cryptexes/Rosetta "$TARGET/System/Cryptexes/Rosetta"
 if [ "$ATTACHED_ROSETTA" -eq 1 ]; then
     echo "  [*] Staging Cryptex1,RosettaOS (x86_64 + AOT shared caches)..."
     mkdir -p "$TARGET/System/Volumes/Preboot/Cryptexes/Rosetta"
     rsync -aH "$ROSETTA_MNT/" "$TARGET/System/Volumes/Preboot/Cryptexes/Rosetta/"
-    ln -sfn ../../System/Volumes/Preboot/Cryptexes/Rosetta "$TARGET/System/Cryptexes/Rosetta"
 fi
 ln -sfn ../../System/Volumes/Preboot/Cryptexes/OS "$TARGET/System/Cryptexes/OS"
 ln -sfn ../../System/Volumes/Preboot/Cryptexes/App "$TARGET/System/Cryptexes/App"
@@ -422,8 +422,14 @@ rm -f "$TARGET/usr/local/lib/libmacos_compat.dylib" "$TARGET/Library/LaunchDaemo
 # Never overwrite /usr/libexec/mobileactivationd with absentd: absentd sleeps forever in
 # dispatch_main() without closing its Mach service port, causing synchronous XPC callers
 # such as lskdd (MediaToolbox PKDGetSystemCPC in Music.app and TV.app) to block 30s x 4 = 120s.
-# Keeping stock mobileactivationd on disk and disabling com.apple.mobileactivationd cleanly in
-# disabled.plist lets launchd reject XPC immediately (<0.1 ms).
+# Keeping stock mobileactivationd on disk and retiring its LaunchDaemon plist (alongside
+# disabled.plist) prevents launchd from registering its MachServices/LaunchEvents and
+# crash-looping on missing BootPolicy.kext, so findmydeviced (system_profiler) and lskdd
+# (TV.app / Music.app) get an immediate rejection (<0.3s) with zero timeouts or hangs.
+if [ -f "$TARGET/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist" ]; then
+    mv "$TARGET/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist" \
+       "$TARGET/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist.disabled"
+fi
 ABSENT_DAEMONS=()
 if [ "$CRYPTEX_MODE" != "native" ]; then
     ABSENT_DAEMONS+=("$TARGET/usr/libexec/cryptexd")
@@ -498,8 +504,55 @@ ln -sfn "/System/Library/Extensions/AGXMetalA12.bundle/Contents/Frameworks/libag
 extract_and_retag "/System/Library/Extensions/AGXMetalA12.bundle/AGXMetalA12" \
                   "AGXMetalA12" "$A12_DST/Contents/MacOS/AGXMetalA12" \
                   --add-dylib "@loader_path/../Frameworks/libagxa12_macos_glue.dylib"
-/usr/bin/codesign -f -s - --timestamp=none "$A12_DST"
+if [ -f "$REPO/out/shims/AGXMetalA12_x86_64" ]; then
+    if lipo -info "$A12_DST/Contents/MacOS/AGXMetalA12" 2>/dev/null | grep -q "Non-fat"; then
+        A12_ARM64E="$A12_DST/Contents/MacOS/AGXMetalA12.arm64e"
+        mv "$A12_DST/Contents/MacOS/AGXMetalA12" "$A12_ARM64E"
+    else
+        A12_ARM64E="$A12_DST/Contents/MacOS/AGXMetalA12.arm64e"
+        lipo "$A12_DST/Contents/MacOS/AGXMetalA12" -thin arm64e -output "$A12_ARM64E"
+        rm -f "$A12_DST/Contents/MacOS/AGXMetalA12"
+    fi
+    # Sign both thin slices with the exact same identifier BEFORE lipo so XNU
+    # ubc_cs_blob_add accepts concurrent arm64e + x86_64 slices (avoids EALREADY=37)
+    # and both thin slices' CDHashes stay bit-exact with StaticTrustCache.
+    A12_X86="$A12_DST/Contents/MacOS/AGXMetalA12.x86_64"
+    cp "$REPO/out/shims/AGXMetalA12_x86_64" "$A12_X86"
+    /usr/bin/codesign -f -s - -i com.apple.AGXMetalA12 --timestamp=none "$A12_ARM64E"
+    /usr/bin/codesign -f -s - -i com.apple.AGXMetalA12 --timestamp=none "$A12_X86"
+    lipo -create -segalign x86_64 4000 -segalign arm64e 4000 \
+         "$A12_ARM64E" "$A12_X86" \
+         -output "$A12_DST/Contents/MacOS/AGXMetalA12"
+    rm -f "$A12_ARM64E" "$A12_X86"
+else
+    /usr/bin/codesign -f -s - -i com.apple.AGXMetalA12 --timestamp=none "$A12_DST"
+fi
 cp "$A12_DST/Contents/MacOS/AGXMetalA12" "$RETAG_CACHE/AGXMetalA12"
+
+# Native arm64e Metal proxy daemon for Rosetta 2 x86_64 apps + sandbox allowlist.
+# Always install the tiny binary + sandbox allowlist on the System volume so Rosetta can be
+# enabled later without touching read-only Macintosh HD; only enable the LaunchDaemon plist
+# (on writable Data) when Rosetta is selected.
+if [ -f "$REPO/out/shims/agx_metal_proxy" ]; then
+    install -m 755 "$REPO/out/shims/agx_metal_proxy" "$TARGET/usr/libexec/agx_metal_proxy"
+    if [ "$STAGE_ROSETTA_CRYPTEX" -eq 1 ]; then
+        mkdir -p "$TARGET/Library/LaunchDaemons"
+        install -m 644 "$REPO/shims/com.macosonipad.agx_metal_proxy.plist" \
+                "$TARGET/Library/LaunchDaemons/com.macosonipad.agx_metal_proxy.plist"
+    fi
+    SYS_SB="$TARGET/System/Library/Sandbox/Profiles/system.sb"
+    if [ -f "$SYS_SB" ] && ! grep -q "com.macosonipad.agx_metal_proxy" "$SYS_SB"; then
+        python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+needle = "(global-name \"com.apple.gpumemd.source\"))"
+repl = "(global-name \"com.apple.gpumemd.source\")\n         (global-name \"com.macosonipad.agx_metal_proxy\"))"
+if needle in s:
+    p.write_text(s.replace(needle, repl, 1))
+' "$SYS_SB"
+    fi
+fi
 
 # 6b. AGXCompilerCoreG9G12.framework (keeps agxa_compiler_hash + ds/ shader library!)
 # Replace /usr/lib/libc++.1.dylib -> /usr/lib/libagx.dylib (which re-exports libc++.1.dylib
@@ -1003,16 +1056,70 @@ fi
 # Note: AppleKeyStoreUserClient denials in linkd/mlhostd/contextstored/deleted are
 # identical to stock macOS (do not patch individual daemon .sb profiles for AKS).
 
-# Stage Rosetta 2 userspace runtime libraries from host Mac (when installed)
-if [ -f "/Library/Apple/usr/libexec/oah/libRosettaRuntime" ] && [ -f "/Library/Apple/usr/lib/libRosettaAot.dylib" ]; then
-    mkdir -p "$TARGET/Library/Apple/usr/libexec/oah" "$TARGET/Library/Apple/usr/lib"
-    install -m 755 "/Library/Apple/usr/libexec/oah/libRosettaRuntime" "$TARGET/Library/Apple/usr/libexec/oah/libRosettaRuntime"
-    install -m 755 "/Library/Apple/usr/lib/libRosettaAot.dylib" "$TARGET/Library/Apple/usr/lib/libRosettaAot.dylib"
-    ln -sfn "/usr/libexec/rosetta/runtime" "$TARGET/Library/Apple/usr/libexec/oah/runtime"
-    ln -sfn "/usr/libexec/rosetta/translate_tool" "$TARGET/Library/Apple/usr/libexec/oah/translate_tool"
-    ln -sfn "/usr/libexec/rosetta/debugserver" "$TARGET/Library/Apple/usr/libexec/oah/debugserver"
-    cp "/Library/Apple/usr/libexec/oah/libRosettaRuntime" "$TRANSPLANTED_DIR/libRosettaRuntime"
-    cp "/Library/Apple/usr/lib/libRosettaAot.dylib" "$TRANSPLANTED_DIR/libRosettaAot.dylib"
+# Always patch tiny System-volume Rosetta binaries (/usr/libexec/rosetta/runtime & oahd-helper,
+# ~330 KB total) for 16 KiB AOT layout so Rosetta can be installed later onto writable
+# Preboot + Data without ever modifying read-only Macintosh HD.
+ROSETTA_SYS_PATCH_ARGS=()
+if [ -f "$TARGET/usr/libexec/rosetta/runtime" ]; then
+    ROSETTA_SYS_PATCH_ARGS+=(--runtime-bin "$TARGET/usr/libexec/rosetta/runtime")
+fi
+if [ -f "$TARGET/usr/libexec/rosetta/oahd-helper" ]; then
+    ROSETTA_SYS_PATCH_ARGS+=(--oahd-helper "$TARGET/usr/libexec/rosetta/oahd-helper")
+fi
+if [ "${#ROSETTA_SYS_PATCH_ARGS[@]}" -gt 0 ]; then
+    "$PYTHON" "$REPO/tools/patch_rosetta.py" "${ROSETTA_SYS_PATCH_ARGS[@]}"
+    [ -f "$TARGET/usr/libexec/rosetta/runtime" ] && cp "$TARGET/usr/libexec/rosetta/runtime" "$TRANSPLANTED_DIR/rosetta_runtime"
+    [ -f "$TARGET/usr/libexec/rosetta/oahd-helper" ] && cp "$TARGET/usr/libexec/rosetta/oahd-helper" "$TRANSPLANTED_DIR/oahd-helper"
+fi
+
+# Stage Rosetta 2 userspace translator libraries + rebuilt non-NEP aot_shared_cache.0..N
+# only when MACOSONIPAD_STAGE_ROSETTA_CRYPTEX=1 (~16.5 GB on iPad; can also be installed
+# anytime later via `./start.sh install-rosetta` or the interactive menu).
+if [ "$STAGE_ROSETTA_CRYPTEX" -eq 1 ]; then
+    if [ -f "/Library/Apple/usr/libexec/oah/libRosettaRuntime" ] && [ -f "/Library/Apple/usr/lib/libRosettaAot.dylib" ]; then
+        mkdir -p "$TARGET/Library/Apple/usr/libexec/oah" "$TARGET/Library/Apple/usr/lib" "$TARGET/Library/Apple/usr/share/rosetta"
+        install -m 755 "/Library/Apple/usr/libexec/oah/libRosettaRuntime" "$TARGET/Library/Apple/usr/libexec/oah/libRosettaRuntime"
+        install -m 755 "/Library/Apple/usr/lib/libRosettaAot.dylib" "$TARGET/Library/Apple/usr/lib/libRosettaAot.dylib"
+        if [ -f "/Library/Apple/usr/share/rosetta/rosetta" ]; then
+            install -m 644 "/Library/Apple/usr/share/rosetta/rosetta" "$TARGET/Library/Apple/usr/share/rosetta/rosetta"
+        fi
+        ln -sfn "/usr/libexec/rosetta/runtime" "$TARGET/Library/Apple/usr/libexec/oah/runtime"
+        ln -sfn "/usr/libexec/rosetta/translate_tool" "$TARGET/Library/Apple/usr/libexec/oah/translate_tool"
+        ln -sfn "/usr/libexec/rosetta/debugserver" "$TARGET/Library/Apple/usr/libexec/oah/debugserver"
+        "$PYTHON" "$REPO/tools/patch_rosetta.py" \
+            --runtime-lib "$TARGET/Library/Apple/usr/libexec/oah/libRosettaRuntime" \
+            --aot-lib "$TARGET/Library/Apple/usr/lib/libRosettaAot.dylib"
+        cp "$TARGET/Library/Apple/usr/libexec/oah/libRosettaRuntime" "$TRANSPLANTED_DIR/libRosettaRuntime"
+        cp "$TARGET/Library/Apple/usr/lib/libRosettaAot.dylib" "$TRANSPLANTED_DIR/libRosettaAot.dylib"
+
+        # Rebuild (or reuse cached) non-NEP, zero-trap ARMv8.3-A aot_shared_cache.0..N
+        ROSETTA_DYLD_DIR="$TARGET/System/Volumes/Preboot/Cryptexes/Rosetta/System/Library/dyld"
+        AOT_SC_CACHE_DIR="$SCRATCH_DIR/aot_sc_${MB}"
+        [ ! -f "$AOT_SC_CACHE_DIR/aot_sc_cdhashes.txt" ] && [ -f "$SCRATCH_DIR/aot_sc_arm83/aot_sc_cdhashes.txt" ] && AOT_SC_CACHE_DIR="$SCRATCH_DIR/aot_sc_arm83"
+        if [ -f "$ROSETTA_DYLD_DIR/dyld_shared_cache_x86_64" ] && [ -x "/usr/libexec/rosetta/oahd-helper" ]; then
+            if [ -f "$AOT_SC_CACHE_DIR/aot_sc_cdhashes.txt" ]; then
+                echo "  [*] Reusing cached non-NEP ARMv8.3-A aot_shared_cache from $AOT_SC_CACHE_DIR..."
+            else
+                echo "  [*] Building non-NEP, zero-trap ARMv8.3-A aot_shared_cache.0..N (one-time ~3m)..."
+                "$PYTHON" "$REPO/tools/patch_rosetta.py" \
+                    --build-aot-sc \
+                    --dsc-dir "$ROSETTA_DYLD_DIR" \
+                    --aot-lib "$TARGET/Library/Apple/usr/lib/libRosettaAot.dylib" \
+                    --out-dir "$AOT_SC_CACHE_DIR"
+            fi
+            if [ -f "$AOT_SC_CACHE_DIR/aot_sc_cdhashes.txt" ]; then
+                for f in "$AOT_SC_CACHE_DIR"/aot_shared_cache.*; do
+                    [ -f "$f" ] || continue
+                    bn="$(basename "$f")"
+                    install -m 755 "$f" "$ROSETTA_DYLD_DIR/$bn"
+                done
+            fi
+        fi
+    else
+        echo "  [!] Host Mac does not have Rosetta 2 installed (/Library/Apple/usr/libexec/oah/libRosettaRuntime missing); skipping Rosetta userspace libraries (install later with ./start.sh install-rosetta)."
+    fi
+else
+    echo "  [*] Skipping Rosetta 2 staging (MACOSONIPAD_STAGE_ROSETTA_CRYPTEX=0, saves ~16.5 GB; install anytime later with ./start.sh install-rosetta)."
 fi
 
 # Expose Cryptex1 OS /usr/lib/*.dylib and missing framework binaries/metallibs
@@ -1744,6 +1851,14 @@ done
 # Strip any stray AppleDouble (._*) files that can trigger -67014 unsealed bundle code-signing errors
 find "$TARGET" -maxdepth 1 -name '._*' -delete 2>/dev/null || true
 find "$TARGET/System" "$TARGET/Library" "$TARGET/Applications" "$TARGET/usr" -name '._*' -delete 2>/dev/null || true
+
+# Match stock macOS Data top-level ownership & modes (admin-writable /Applications)
+mkdir -p "$TARGET/Applications" "$TARGET/Users/Shared" "$TARGET/cores" "$TARGET/Library/Caches"
+maybe_chown 0:80 "$TARGET/Applications" "$TARGET/Users" "$TARGET/cores" "$TARGET/Library/Caches"
+chmod 0775 "$TARGET/Applications" 2>/dev/null || true
+chmod 0755 "$TARGET/Users" 2>/dev/null || true
+chmod 1775 "$TARGET/cores" 2>/dev/null || true
+chmod 1777 "$TARGET/Users/Shared" "$TARGET/Library/Caches" 2>/dev/null || true
 
 # Match stock macOS UF_HIDDEN flags so Finder hides UNIX root directories and
 # avoids a duplicate Safari.app alias in /Applications (System Information.app

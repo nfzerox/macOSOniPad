@@ -317,6 +317,14 @@ for _hp in ".vol" "Volumes" "bin" "cores" "etc" "home" "opt" "pkg" "private" "sb
     fi
 done
 [ -L "$DATA_MNT/Applications/Utilities/System Information.app" ] && rm -f "$DATA_MNT/Applications/Utilities/System Information.app"
+# Match stock macOS Data volume ownership & modes so admin users can drag apps
+# directly from mounted DMGs into /Applications without DesktopServicesHelper EACCES.
+chown 0:80 "$DATA_MNT/Applications" "$DATA_MNT/Users" "$DATA_MNT/cores" "$DATA_MNT/Library/Caches" 2>/dev/null || true
+chmod 0775 "$DATA_MNT/Applications" 2>/dev/null || true
+chmod 0755 "$DATA_MNT/Users" "$DATA_MNT/Library" "$DATA_MNT/private" 2>/dev/null || true
+chmod 1775 "$DATA_MNT/cores" 2>/dev/null || true
+chmod 1777 "$DATA_MNT/Users/Shared" "$DATA_MNT/private/tmp" "$DATA_MNT/private/var/tmp" "$DATA_MNT/Library/Caches" 2>/dev/null || true
+chflags sunlnk "$DATA_MNT/Applications" "$DATA_MNT/Library" "$DATA_MNT/Users" "$DATA_MNT/private" 2>/dev/null || true
 for _hp in "Volumes" "cores" "home" "mnt" "opt" "pkg" "private" "sw" "usr" "Applications/Safari.app"; do
     if [ -e "$DATA_MNT/$_hp" ] || [ -L "$DATA_MNT/$_hp" ]; then
         chflags -h hidden "$DATA_MNT/$_hp" 2>/dev/null || true

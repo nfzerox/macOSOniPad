@@ -52,6 +52,7 @@
 
 /* External kernel functions resolved at patch time */
 extern void    *pmap_create_options(void *ledger, uint64_t size, uint32_t flags);
+extern void     pmap_set_jit_entitled(void *pmap);
 extern void    *vm_map_create_with_page_shift(void *pmap, uint64_t min, uint64_t max, int page_shift, uint32_t flags);
 extern int      pmap_enter_options_addr(void *pmap, uint64_t v, uint64_t pa, int prot, int fault_type,
                                         uint32_t flags, int wired, uint32_t options);
@@ -81,6 +82,21 @@ extern void    *current_task(void);
 extern void    *get_task_map(void *task);
 extern int      mach_vm_allocate(void *map, uint64_t *addr, uint64_t size, int flags);
 extern int      mach_vm_protect(void *map, uint64_t start, uint64_t size, int set_max, int new_prot);
+extern int      vm_map_region_orig(void *map, uint64_t *address, uint64_t *size, int flavor,
+                                   void *info, uint32_t *count, void *object_name);
+extern int      vm_map_region_recurse_64_orig(void *map, uint64_t *address, uint64_t *size,
+                                              uint32_t *depth, void *info, uint32_t *count);
+extern int      mach_make_memory_entry_orig(void *map, uint64_t *size, uint64_t offset,
+                                            int perm, uint64_t a4, void **obj, void *parent);
+extern int      mach_vm_map_kernel_orig(void *map, uint64_t *address, uint64_t size, uint64_t mask,
+                                        uint64_t vmk_flags, void *object, uint64_t offset, int copy,
+                                        uint64_t prots, uint64_t inheritance, uint64_t extra0, uint64_t extra1);
+extern int      mach_vm_remap_orig(void *target_map, uint64_t *address, uint64_t size, uint64_t mask,
+                                   int flags, void *src_map, uint64_t memory_address, int copy,
+                                   uint32_t *cur_prot, uint32_t *max_prot, int inheritance);
+extern int      mach_vm_remap_new_orig(void *target_map, uint64_t *address, uint64_t size, uint64_t mask,
+                                       int flags, void *src_map, uint64_t memory_address, int copy,
+                                       uint32_t *cur_prot, uint32_t *max_prot, int inheritance);
 struct vm_map_switch_ctx {
     void    *old_map;
     void    *sec_ptr;
@@ -95,7 +111,12 @@ extern int      devfs_propogate(void *parent_dnp, void *de, void *vnode_arr);
 extern void    *current_thread(void);
 extern int      orig_mmap(void *p, void *uap, uint64_t *retval);
 extern int      orig_mprotect(void *p, void *uap, int32_t *retval);
+extern int      orig_munmap(void *p, void *uap, int32_t *retval);
+extern int      orig_madvise(void *p, void *uap, int32_t *retval);
+extern int      orig_bsdthread_terminate(void *p, void *uap, int32_t *retval);
 extern int      orig_mach_vm_allocate_trap(void *args);
+extern int      orig_mach_vm_deallocate_trap(void *args);
+extern int      mach_vm_deallocate_kernel(void *map, uint64_t start, uint64_t size);
 extern void     lck_mtx_lock(void *mtx);
 extern void     lck_mtx_unlock(void *mtx);
 extern void     procfdtbl_releasefd(void *p, int fd, void *fp);
@@ -104,6 +125,8 @@ extern int      copyin(uint64_t uaddr, void *kaddr, uint64_t len);
 extern int      copyout(const void *kaddr, uint64_t uaddr, uint64_t len);
 extern void    *current_proc(void);
 extern int      proc_is_translated(void *p);
+extern void     nanoseconds_to_absolutetime(uint64_t ns, uint64_t *result);
+extern void     absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *result);
 extern void     sysctl_register_oid(void *oidp);
 extern void     sysctl_register_oid_locked(void *oidp, void *oidp2);
 extern int      sysctl_handle_int(void *oidp, void *arg1, int arg2, void *req);
@@ -130,9 +153,24 @@ extern uint8_t  k_devfs_mutex[];            /* &devfs_mutex */
 extern uint8_t  k_cave_base_sym[];          /* code_va */
 extern uint8_t  k_uu_dupfd_off_sym[];       /* code_va + uu_dupfd_off */
 
+/* Externals for thread_raise_exception (MIG 3629) & x86_64 IOSurface/IOGPU ABI bridge */
+extern void    *convert_port_to_thread(void *port);
+extern void    *get_threadtask(void *thread);
+extern int      exception_deliver(void *thread, int exception, int64_t *code, uint32_t codeCnt,
+                                  void *exc_actions, void *lock);
+extern int      thread_resume(void *thread);
+extern void     thread_deallocate(void *thread);
+extern uint8_t  k_NDR_record[];
+extern uint8_t  k_realhost[];
+extern uint8_t  k_iosurface_table_page[];
+extern char     k_iosurface_ext_resume[];
+extern char     k_iogpu_ext_resume[];
+extern char     k_iogpu_nuc_resume[];
+
 /* Resume points for inline assembly hooks */
 extern void     ml_grade_binary_resume(void);
 extern void     exec_imgact_cputype_resume(void);
+extern void     vm_map_entry_cs_associate_resume(void);
 extern void     load_unixthread_arm_resume(void);
 extern void     load_unixthread_next_resume(void);
 extern void     load_unixthread_pc_arm_resume(void);
@@ -145,6 +183,14 @@ extern void     sr_enter_x86_64_reject(void);
 extern void     load_segment_align_resume(void);
 extern void     map_segment_resume(void);
 extern void     ipc_validate_kmsg_resume(void);
+extern void     parse_machfile_hdr_size_resume(void);
+extern void     fatfile_getarch_match_resume(void);
+extern void     vm_map_protect_resume(void);
+extern void     mach_vm_behavior_set_resume(void);
+extern void     mach_wait_until_trap_resume(void);
+extern void     mk_timer_arm_internal_resume(void);
+extern void     filt_timervalidate_resume(void);
+extern void     gettimeofday_resume(void);
 
 static const char k_rosetta_path[] = "/usr/libexec/rosetta/runtime";
 static const char k_dyld_path[]    = "/usr/lib/dyld";
@@ -187,12 +233,8 @@ static const char k_nm_kern_rw_strs[] =
     "hibernatefile\0"
     "osproductversioncompat\0"
     "bootsignature\0";
-static const char k_log_rosetta[]  = "[rosetta] loaded runtime @ 0x%llx dyld_mh=0x%llx dyld_fd=%d main_fd=%d\n";
-static const char k_log_ro_err[]   = "[rosetta] load_dylinker step=%llu ret=%llu\n";
-static const char k_log_hw4k[]     = "[rosetta] id_aa64mmfr0=0x%llx hw4k=%llu\n";
-static const char k_log_map4k[]    = "[rosetta] map4k step=%llu err=%llu va=0x%llx len=0x%llx\n";
-static const char k_log_p4k_f1[]   = "[p4k] va=0x%llx ft=%llu ret=%llu pa=0x%llx\n";
-static const char k_log_p4k_f2[]   = "[p4k] tcr=0x%llx ttbr0=0x%llx par=0x%llx is4k=%llu\n";
+static const char k_log_ro_err[]   = "[ro] ld %llu:%llu\n";
+static const char k_log_hw4k[]     = "[ro] mmfr0=%llx 4k=%llu\n";
 static const char k_fd_links[]     = "stdin\0stdout\0stderr\0fd/0\0fd/1\0fd/2";
 
 /* Darwin arm64 passes variadic args on the stack (not in x1..x7 like AAPCS64). */
@@ -204,21 +246,6 @@ __attribute__((naked)) static void darwin_printf2(const char *fmt, uint64_t a, u
         "stp x1, x2, [sp]\n"
         "bl  k_printf\n"
         "add sp, sp, #16\n"
-        "ldp x29, x30, [sp], #32\n"
-        "ret\n"
-    );
-}
-
-__attribute__((naked)) static void darwin_printf4(const char *fmt, uint64_t a, uint64_t b,
-                                                  uint64_t c, uint64_t d) {
-    __asm__ volatile(
-        "stp x29, x30, [sp, #-32]!\n"
-        "mov x29, sp\n"
-        "sub sp, sp, #32\n"
-        "stp x1, x2, [sp]\n"
-        "stp x3, x4, [sp, #16]\n"
-        "bl  k_printf\n"
-        "add sp, sp, #32\n"
         "ldp x29, x30, [sp], #32\n"
         "ret\n"
     );
@@ -248,6 +275,15 @@ struct imgp_dyld_slot {
 };
 static struct imgp_dyld_slot g_dyld_mh_ring[16];
 static uint32_t g_dyld_mh_idx;
+struct x86_exec_range_slot {
+    void    *map;
+    uint64_t start;
+    uint64_t end;
+};
+#define X86_EXEC_RANGE_SLOTS 1024u
+static struct x86_exec_range_slot *g_x86_exec_pages;
+static uint32_t g_x86_exec_page_idx;
+#define X86_RO_RANGE_SLOTS 512u
 
 /* ============================================================================
  * PAC helpers (matching arm64e kernel schema diversifiers)
@@ -275,8 +311,16 @@ static inline uint64_t pacia_const(uint64_t ptr, uint16_t disc) {
 }
 
 /* ============================================================================
- * 1. _ml_grade_binary: accept CPU_TYPE_X86_64 (0x01000007) -> grade 1
+ * 1. _ml_grade_binary: accept CPU_TYPE_X86_64 (0x01000007):
+ *    - grade 1 natively (below arm64/arm64e)
+ *    - grade 10 when parent process is already Rosetta-translated (matching
+ *      macOS so x86_64 shells/tools stay x86_64 across exec of universal bins)
  * ============================================================================ */
+
+int cave_grade_x86_64_for_current(void) {
+    void *p = current_proc();
+    return (p && proc_is_translated(p)) ? 100 : 1;
+}
 
 __attribute__((naked)) void cave_ml_grade_binary(void) {
     __asm__ volatile(
@@ -284,11 +328,40 @@ __attribute__((naked)) void cave_ml_grade_binary(void) {
         "movk w8, #0x100, lsl #16\n"
         "cmp  w0, w8\n"
         "b.ne 1f\n"
-        "mov  w0, #1\n"
-        "ret\n"
+        "b    cave_grade_x86_64_for_current\n"
         "1:\n"
         "mov  w8, #0xc\n"
         "b    ml_grade_binary_resume\n"
+    );
+}
+
+/* Allow CPU_TYPE_X86_64 slices to reach _ml_grade_binary during unconstrained
+ * fatfile_getbestarch (w25 == ~CPU_ARCH_MASK == 0x00ffffff), and treat exact
+ * CPU_SUBTYPE_X86_64_ALL (3) requests (e.g. `open --arch x86_64`) as matching
+ * x86_64h (8) slices too (matching macOS XNU). */
+__attribute__((naked)) void cave_fatfile_getarch_match(void) {
+    __asm__ volatile(
+        "and  w10, w10, w25\n"
+        "cbz  w10, 2f\n"
+        "mov  w11, #0xffff\n"
+        "movk w11, #0x00ff, lsl #16\n"
+        "cmp  w25, w11\n"
+        "b.ne 1f\n"
+        "mov  w11, #7\n"
+        "movk w11, #0x100, lsl #16\n"
+        "cmp  w0, w11\n"
+        "csel w10, wzr, w10, eq\n"
+        "b    1f\n"
+        "2:\n"
+        "cbz  w9, 1f\n"
+        "mov  w11, #7\n"
+        "movk w11, #0x100, lsl #16\n"
+        "cmp  w0, w11\n"
+        "b.ne 1f\n"
+        "cmp  w26, #3\n"
+        "csel w9, wzr, w9, eq\n"
+        "1:\n"
+        "b    fatfile_getarch_match_resume\n"
     );
 }
 
@@ -330,6 +403,30 @@ int cave_sysctl_hw_machine(void *oidp, void *arg1, int arg2, void *req) {
     (void)arg2;
     const char *m = proc_is_translated(current_proc()) ? k_mach_x86_64 : k_mach_arm64;
     return sysctl_handle_string(oidp, (void *)(uintptr_t)m, 0, req);
+}
+
+/* macOS parity for hw.pagesize / hw.pagesize_compat (getpagesize / sysconf(_SC_PAGESIZE)):
+ * Real Apple Silicon macOS returns 4096 for Rosetta 2 (P_LTRANSLATED) processes and 16384
+ * natively. On 16 KiB-only silicon (!g_has_hw_4k), the x86_64 vm_map has hardware page_shift=14,
+ * so stock _sysctl_pagesize returns 16384 — breaking Chromium PartitionAlloc PA_CHECK and
+ * PLCrashReporter vm_size calculations. */
+int cave_sysctl_hw_pagesize(void *oidp, void *arg1, int arg2, void *req) {
+    (void)arg1;
+    (void)arg2;
+    int val = (proc_is_translated(current_proc())) ? 4096 : 16384;
+    if (req && *(void **)((uint8_t *)req + 0x10u) != (void *)0 &&
+        *(uint64_t *)((uint8_t *)req + 0x18u) == 4ULL) {
+        return sysctl_handle_int(oidp, (void *)0, val, req);
+    }
+    int64_t qval = (int64_t)val;
+    return sysctl_handle_quad(oidp, &qval, 0, req);
+}
+
+int cave_sysctl_hw_pagesize_compat(void *oidp, void *arg1, int arg2, void *req) {
+    (void)arg1;
+    (void)arg2;
+    int val = (proc_is_translated(current_proc())) ? 4096 : 16384;
+    return sysctl_handle_int(oidp, (void *)0, val, req);
 }
 
 struct desktop_sysctls_block {
@@ -598,6 +695,14 @@ static void rosetta_init_commpage_once(void) {
     *(uint8_t  *)(pg + 0x048u) = 1u;                    /* _COMM_PAGE_USER_TIMEBASE */
     *(uint8_t  *)(pg + 0x04du) = 14u;                   /* _COMM_PAGE_KERNEL_PAGE_SHIFT */
     *(uint8_t  *)(pg + 0x04eu) = 12u;                   /* _COMM_PAGE_USER_PAGE_SHIFT_64 */
+    /* _COMM_PAGE_NEWTIMEBASE (+0x50..+0x6b): matches real Apple Silicon Rosetta commpage
+     * so x86_64 _mach_absolute_time() computes ((rdtsc << 1) * 0x80000000 >> 32) == rdtsc
+     * without spinning forever on _COMM_PAGE_NT_GENERATION == 0. */
+    *(uint64_t *)(pg + 0x050u) = 0ULL;                  /* _COMM_PAGE_NT_TSC_BASE */
+    *(uint32_t *)(pg + 0x058u) = 0x80000000u;           /* _COMM_PAGE_NT_SCALE */
+    *(uint32_t *)(pg + 0x05cu) = 1u;                    /* _COMM_PAGE_NT_SHIFT */
+    *(uint64_t *)(pg + 0x060u) = 0ULL;                  /* _COMM_PAGE_NT_NS_BASE */
+    *(uint32_t *)(pg + 0x068u) = 1u;                    /* _COMM_PAGE_NT_GENERATION */
     *(uint32_t *)(pg + 0x0f0u) = 1000000000u;           /* timebase scale (1e9 ns/s) */
 
     const uint8_t *arm_cp = *(const uint8_t * const *)(void *)k_arm64_commpage_ptr;
@@ -621,6 +726,126 @@ static void rosetta_init_commpage_once(void) {
     g_commpage_x86_64 = pg;
 }
 
+static struct x86_exec_range_slot *g_x86_ro_pages __attribute__((section(".bss.ro")));
+static uint32_t g_x86_ro_page_idx __attribute__((section(".bss.ro")));
+
+__attribute__((noinline))
+static void clear_x86_range_map(struct x86_exec_range_slot **tblp, uint32_t cap, void *map) {
+    struct x86_exec_range_slot *tbl = __atomic_load_n(tblp, __ATOMIC_ACQUIRE);
+    if (!tbl) return;
+    for (uint32_t i = 0; i < cap; i++) {
+        if (__atomic_load_n(&tbl[i].map, __ATOMIC_ACQUIRE) == map) {
+            __atomic_store_n(&tbl[i].map, (void *)0, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static void clear_x86_exec_pages(void *map) {
+    clear_x86_range_map(&g_x86_exec_pages, X86_EXEC_RANGE_SLOTS, map);
+    clear_x86_range_map(&g_x86_ro_pages, X86_RO_RANGE_SLOTS, map);
+}
+
+__attribute__((noinline))
+static void record_x86_range_tbl(struct x86_exec_range_slot **tblp, uint32_t *idxp,
+                                 uint32_t cap, void *map, uint64_t start,
+                                 uint64_t end, uint64_t mask) {
+    if (!map || end <= start) return;
+    uint64_t s = start & ~mask;
+    uint64_t e = (end + mask) & ~mask;
+    if (e <= s) return;
+    struct x86_exec_range_slot *tbl = __atomic_load_n(tblp, __ATOMIC_ACQUIRE);
+    if (!tbl) {
+        tbl = (struct x86_exec_range_slot *)kalloc_data(cap * sizeof(*tbl), Z_WAITOK_ZERO);
+        if (!tbl) return;
+        struct x86_exec_range_slot *expected = (struct x86_exec_range_slot *)0;
+        if (!__atomic_compare_exchange_n(tblp, &expected, tbl,
+                                         0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            kfree_data(tbl, cap * sizeof(*tbl));
+            tbl = expected;
+        }
+    }
+    int empty_slot = -1;
+    for (uint32_t i = 0; i < cap; i++) {
+        void *m = __atomic_load_n(&tbl[i].map, __ATOMIC_ACQUIRE);
+        if (m == map) {
+            uint64_t rs = tbl[i].start, re = tbl[i].end;
+            if (s <= re && e >= rs) {
+                if (s < rs) tbl[i].start = s;
+                if (e > re) tbl[i].end = e;
+                return;
+            }
+        } else if (m == (void *)0 && empty_slot < 0) {
+            empty_slot = (int)i;
+        }
+    }
+    uint32_t idx = (empty_slot >= 0)
+        ? (uint32_t)empty_slot
+        : (__atomic_fetch_add(idxp, 1u, __ATOMIC_RELAXED) & (cap - 1u));
+    tbl[idx].start = s;
+    tbl[idx].end   = e;
+    __atomic_store_n(&tbl[idx].map, map, __ATOMIC_RELEASE);
+}
+
+__attribute__((noinline))
+static int is_x86_range_tbl(struct x86_exec_range_slot **tblp, uint32_t cap,
+                            void *map, uint64_t va, uint64_t mask) {
+    struct x86_exec_range_slot *tbl = __atomic_load_n(tblp, __ATOMIC_ACQUIRE);
+    if (!tbl) return 0;
+    uint64_t pg = va & ~mask;
+    for (uint32_t i = 0; i < cap; i++) {
+        if (__atomic_load_n(&tbl[i].map, __ATOMIC_ACQUIRE) == map) {
+            if (pg >= tbl[i].start && pg < tbl[i].end) return 1;
+        }
+    }
+    return 0;
+}
+
+static void record_x86_ro_range(void *map, uint64_t start, uint64_t end) {
+    record_x86_range_tbl(&g_x86_ro_pages, &g_x86_ro_page_idx,
+                         X86_RO_RANGE_SLOTS, map, start, end, 0xfffULL);
+}
+
+static void clear_x86_ro_range(void *map, uint64_t start, uint64_t end) {
+    struct x86_exec_range_slot *tbl = __atomic_load_n(&g_x86_ro_pages, __ATOMIC_ACQUIRE);
+    if (!tbl || !map || end <= start) return;
+    uint64_t s4 = start & ~0xfffULL;
+    uint64_t e4 = (end + 0xfffULL) & ~0xfffULL;
+    for (uint32_t i = 0; i < X86_RO_RANGE_SLOTS; i++) {
+        if (__atomic_load_n(&tbl[i].map, __ATOMIC_ACQUIRE) == map) {
+            uint64_t rs = tbl[i].start, re = tbl[i].end;
+            if (s4 < re && e4 > rs) {
+                if (s4 <= rs && e4 >= re) {
+                    __atomic_store_n(&tbl[i].map, (void *)0, __ATOMIC_RELEASE);
+                } else if (s4 <= rs) {
+                    tbl[i].start = e4;
+                } else if (e4 >= re) {
+                    tbl[i].end = s4;
+                } else {
+                    __atomic_store_n(&tbl[i].map, (void *)0, __ATOMIC_RELEASE);
+                }
+            }
+        }
+    }
+}
+
+static int is_x86_ro_page(void *map, uint64_t va) {
+    return is_x86_range_tbl(&g_x86_ro_pages, X86_RO_RANGE_SLOTS, map, va, 0xfffULL);
+}
+
+static void record_x86_exec_range(void *map, uint64_t start, uint64_t end) {
+    record_x86_range_tbl(&g_x86_exec_pages, &g_x86_exec_page_idx,
+                         X86_EXEC_RANGE_SLOTS, map, start, end, 0x3fffULL);
+}
+
+static void record_x86_exec_page(void *map, uint64_t page_va) {
+    uint64_t pg = page_va & ~0x3fffULL;
+    record_x86_exec_range(map, pg, pg + 0x4000ULL);
+}
+
+static int is_x86_exec_page(void *map, uint64_t va) {
+    return is_x86_range_tbl(&g_x86_exec_pages, X86_EXEC_RANGE_SLOTS, map, va, 0x3fffULL);
+}
+
 void *cave_rosetta_vm_map_create(void *pmap, uint64_t min, uint64_t max,
                                  int page_shift, uint32_t flags, void *imgp) {
     rosetta_init_sysctl_once();
@@ -633,6 +858,7 @@ void *cave_rosetta_vm_map_create(void *pmap, uint64_t min, uint64_t max,
         }
         void *map = vm_map_create_with_page_shift(pmap, min, max, page_shift, flags);
         if (map) {
+            clear_x86_exec_pages(map);
             rosetta_init_commpage_once();
             if (g_commpage_x86_64_pa) {
                 (void)pmap_enter_options_addr(pmap, X86_64_COMMPAGE_VA, g_commpage_x86_64_pa,
@@ -685,14 +911,38 @@ __attribute__((naked)) void cave_load_machfile_pmap_create_tramp(void) {
     );
 }
 
+void *cave_vm_map_fork_pmap_create(void *ledger, uint64_t size, uint32_t flags,
+                                   void *old_map, void *old_pmap) {
+    if (old_pmap && *(const uint8_t *)((const uint8_t *)old_pmap + 0xcau)) {
+        flags |= 0x10u; /* PMAP_CREATE_FORCE_4K_PAGES */
+    }
+    void *pmap = pmap_create_options(ledger, size, flags);
+    if (pmap && old_map &&
+        (*(const uint64_t *)((const uint8_t *)old_map + 0x18u) == X86_64_COMMPAGE_VA)) {
+        pmap_set_jit_entitled(pmap);
+        if (g_commpage_x86_64_pa) {
+            (void)pmap_enter_options_addr(pmap, X86_64_COMMPAGE_VA, g_commpage_x86_64_pa,
+                                          VM_PROT_READ, 0, 0, 0, 0);
+        }
+    }
+    return pmap;
+}
+
+__attribute__((naked)) void cave_parse_machfile_hdr_size(void) {
+    __asm__ volatile(
+        "and  x21, x8, #0x3ffffc000\n"
+        "ldur x8, [x29, #-0x70]\n"          /* macho_size */
+        "cmp  x21, x8\n"
+        "csel x21, x8, x21, hi\n"           /* min(round_page(hdr+cmds), macho_size) for <16 KiB thin x86_64 bins */
+        "b    parse_machfile_hdr_size_resume\n"
+    );
+}
+
 __attribute__((naked)) void cave_vm_map_fork_pmap_create_tramp(void) {
     __asm__ volatile(
-        "cbz  x16, 1f\n"
-        "ldrb w8, [x16, #0xca]\n"
-        "cbz  w8, 1f\n"
-        "orr  x2, x2, #0x10\n"
-        "1:\n"
-        "b    pmap_create_options\n"
+        "mov x3, x19\n"
+        "mov x4, x16\n"
+        "b   cave_vm_map_fork_pmap_create\n"
     );
 }
 
@@ -708,7 +958,8 @@ __attribute__((naked)) void cave_sr_enter_x86_64(void) {
         "b    sr_enter_x86_64_reject\n"
         "2:\n"
         "movz x25, #0x7ff8, lsl #32\n"      /* SHARED_REGION_BASE_X86_64 = 0x7ff800000000 */
-        "movz x24, #0x0008, lsl #32\n"      /* SHARED_REGION_SIZE_X86_64 = 0x000800000000 (32 GiB) */
+        "movz x24, #0x0007, lsl #32\n"      /* SHARED_REGION_SIZE_X86_64 = 0x0007fe000000 (32 GiB - 32 MiB) */
+        "movk x24, #0xfe00, lsl #16\n"      /* ends at 0x7ffffe000000, strictly below X86_64_COMMPAGE_VA */
         "adrp x9, g_has_hw_4k\n"
         "ldr  w9, [x9, :lo12:g_has_hw_4k]\n"
         "mov  w22, #1\n"                    /* PMAP_CREATE_64BIT */
@@ -744,10 +995,30 @@ static int ensure_16k_rw_range(void *map, uint64_t start, uint64_t end) {
         if (kr != 0 && kr != 3 /* KERN_NO_SPACE (already mapped by neighbor 4K seg) */) {
             return kr;
         }
+        /* Always keep vm_map_entry->protection strictly RW (3) to satisfy XNU's
+         * prot_policy check1 invariant (never prot=7 on non-MAP_JIT entries).
+         * Shared 16 KiB __TEXT+__DATA pages report VM_PROT_EXECUTE to Rosetta via
+         * cave_rosetta_vm_map_region / cave_rosetta_vm_map_region_recurse_64. */
         (void)mach_vm_protect(map, p, 0x4000ULL, 0, 3 /* VM_PROT_READ | VM_PROT_WRITE */);
         p += 0x4000ULL;
     }
     return 0;
+}
+
+__attribute__((naked)) void cave_vm_map_entry_cs_associate_tramp(void) {
+    __asm__ volatile(
+        "cbz  x0, 1f\n"
+        "ldr  x16, [x0, #0x18]\n"
+        "movz x17, #0x7fff, lsl #32\n"
+        "movk x17, #0xffe0, lsl #16\n"
+        "cmp  x16, x17\n"
+        "b.ne 1f\n"
+        "mov  w0, #0\n"
+        "ret\n"
+        "1:\n"
+        "ldr  x16, [x0, #0x58]!\n"
+        "b    vm_map_entry_cs_associate_resume\n"
+    );
 }
 
 static int write_kbuf_to_map(void *map, uint64_t dst_va, const void *kbuf, uint64_t len) {
@@ -772,9 +1043,78 @@ int cave_load_segment_wrap(void *lcp, uint32_t filetype, void *control, int64_t 
             }
         }
     }
+    /* On 16 KiB hardware (!g_has_hw_4k), non-16K-aligned segments in x86_64 binaries
+     * (like dyld __TPRO_CONST @ +0xde000 and __LINKEDIT @ +0xdf000) share their leading
+     * 16 KiB page (+0xdc000..+0xe0000) with preceding writable __DATA_DIRTY (+0xda000..+0xde000).
+     * XNU's load_segment marks __TPRO_CONST with VM_PROT_TPRO (read-only in EL0) and
+     * __LINKEDIT with initprot=1/maxprot=1, stripping VM_PROT_WRITE from __DATA_DIRTY!
+     * Temporarily neutralize __TPRO_CONST name/flags and preserve RW on non-16K-aligned
+     * non-exec segments around load_segment_orig, then restore lcp in-place. */
+    uint32_t saved_maxprot = 0u, saved_initprot = 0u, saved_flags = 0u;
+    uint8_t saved_ch2 = 0u;
+    int patched_prot = 0, patched_tpro = 0, patched_vmsize = 0;
+    uint64_t seg_vmaddr_local = 0ULL;
+    uint64_t saved_vmsize = 0ULL, seg_fsize_local = 0ULL;
+    uint32_t seg_initp_local = 0u;
+    if (!g_has_hw_4k && is_x86_64_map(map) && lcp) {
+        uint32_t cmd = *(const uint32_t *)((const uint8_t *)lcp + 0x00u);
+        if (cmd == 0x19u /* LC_SEGMENT_64 */) {
+            uint8_t *sn = (uint8_t *)lcp + 0x08u;
+            seg_vmaddr_local = *(const uint64_t *)((const uint8_t *)lcp + 0x18u);
+            uint64_t seg_vmsize_local = *(const uint64_t *)((const uint8_t *)lcp + 0x20u);
+            seg_fsize_local  = *(const uint64_t *)((const uint8_t *)lcp + 0x30u);
+            uint32_t seg_maxp   = *(const uint32_t *)((const uint8_t *)lcp + 0x38u);
+            seg_initp_local     = *(const uint32_t *)((const uint8_t *)lcp + 0x3cu);
+            if (sn[0] == '_' && sn[1] == '_' && sn[2] == 'T' && sn[3] == 'P' &&
+                sn[4] == 'R' && sn[5] == 'O') {
+                saved_ch2 = sn[2];
+                saved_flags = *(const uint32_t *)((const uint8_t *)lcp + 0x44u);
+                sn[2] = 'D';
+                *(uint32_t *)((uint8_t *)lcp + 0x44u) = 0u;
+                patched_tpro = 1;
+            }
+            if ((seg_vmaddr_local & 0x3fffULL) != 0ULL &&
+                ((seg_initp_local & 2u) == 0u || (seg_maxp & 2u) == 0u)) {
+                saved_maxprot  = seg_maxp;
+                saved_initprot = seg_initp_local;
+                *(uint32_t *)((uint8_t *)lcp + 0x38u) = seg_maxp | 2u;
+                *(uint32_t *)((uint8_t *)lcp + 0x3cu) = seg_initp_local | 2u;
+                patched_prot = 1;
+            }
+            if (seg_fsize_local > 0ULL && seg_vmsize_local > seg_fsize_local &&
+                (((seg_vmaddr_local + seg_fsize_local) & 0x3fffULL) != 0ULL)) {
+                saved_vmsize = seg_vmsize_local;
+                *(uint64_t *)((uint8_t *)lcp + 0x20u) = (seg_fsize_local + 0xfffULL) & ~0xfffULL;
+                patched_vmsize = 1;
+            }
+        }
+    }
+
     uint64_t prev_mh = result ? *(const uint64_t *)result : 0ULL;
     int ret = load_segment_orig(lcp, filetype, control, pager_offset, macho_size,
                                 vp, map, slide, result, imgp);
+    if (patched_tpro) {
+        ((uint8_t *)lcp)[0x08u + 2u] = saved_ch2;
+        *(uint32_t *)((uint8_t *)lcp + 0x44u) = saved_flags;
+    }
+    if (patched_prot) {
+        *(uint32_t *)((uint8_t *)lcp + 0x38u) = saved_maxprot;
+        *(uint32_t *)((uint8_t *)lcp + 0x3cu) = saved_initprot;
+    }
+    if (patched_vmsize) {
+        *(uint64_t *)((uint8_t *)lcp + 0x20u) = saved_vmsize;
+    }
+    if (ret == 0 && patched_vmsize) {
+        uint64_t tail_start = seg_vmaddr_local + (uint64_t)slide + ((seg_fsize_local + 0xfffULL) & ~0xfffULL);
+        uint64_t tail_end   = seg_vmaddr_local + (uint64_t)slide + saved_vmsize;
+        if (tail_end > tail_start) {
+            (void)ensure_16k_rw_range(map, tail_start, tail_end);
+        }
+    }
+    if (ret == 0 && (patched_tpro || patched_prot) && (seg_initp_local & 4u) == 0u) {
+        uint64_t head16 = (seg_vmaddr_local + (uint64_t)slide) & ~0x3fffULL;
+        (void)mach_vm_protect(map, head16, 0x4000ULL, 0, 3 /* VM_PROT_READ | VM_PROT_WRITE */);
+    }
     if (ret == 0 && filetype == 7u /* MH_DYLINKER */ && prev_mh == 0ULL &&
         is_x86_64_map(map) && result && imgp) {
         uint64_t mh = *(const uint64_t *)result;
@@ -820,18 +1160,16 @@ __attribute__((naked)) void cave_load_segment_align_check(void) {
 
 int cave_map_segment_4k(void *map, uint64_t vm_start, uint64_t vm_end, uint64_t tag,
                         void *control, uint64_t file_start, uint64_t file_end, uint32_t initprot) {
-    (void)tag; (void)initprot;
+    (void)tag;
     if (vm_end < vm_start || file_end < file_start) return 2; /* LOAD_BADMACHO */
     if (vm_end == vm_start || file_end == file_start) return 0;
-    if (((vm_start | vm_end | file_start | file_end) & 0xfffULL) != 0ULL) return 2;
+    /* Allow unaligned file_end at EOF (e.g. thin x86_64 __LINKEDIT filesize) */
+    if (((vm_start | vm_end | file_start) & 0xfffULL) != 0ULL) return 2;
 
     uint64_t copy_len = file_end - file_start;
     if (copy_len > (vm_end - vm_start)) copy_len = vm_end - vm_start;
     int kr = ensure_16k_rw_range(map, vm_start, vm_start + copy_len);
-    if (kr != 0) {
-        darwin_printf4(k_log_map4k, 1ULL, (uint64_t)(uint32_t)kr, vm_start, copy_len);
-        return 5; /* LOAD_NOSPACE */
-    }
+    if (kr != 0) return 5; /* LOAD_NOSPACE */
 
     uint8_t *kbuf = (uint8_t *)kalloc_data(16384ULL, Z_WAITOK_ZERO);
     if (!kbuf) return 5;
@@ -859,7 +1197,6 @@ int cave_map_segment_4k(void *map, uint64_t vm_start, uint64_t vm_end, uint64_t 
                                   (int64_t)chunk, (int64_t)(file_start + done),
                                   2 /* UIO_SYSSPACE */, 0, cred, &resid, p);
             if (rerr != 0) {
-                darwin_printf4(k_log_map4k, 2ULL, (uint64_t)(uint32_t)rerr, file_start + done, chunk);
                 err = 5;
                 break;
             }
@@ -870,7 +1207,6 @@ int cave_map_segment_4k(void *map, uint64_t vm_start, uint64_t vm_end, uint64_t 
         }
         int werr = write_kbuf_to_map(map, vm_start + done, kbuf, chunk);
         if (werr != 0) {
-            darwin_printf4(k_log_map4k, 3ULL, (uint64_t)(uint32_t)werr, vm_start + done, chunk);
             err = 5;
             break;
         }
@@ -878,6 +1214,13 @@ int cave_map_segment_4k(void *map, uint64_t vm_start, uint64_t vm_end, uint64_t 
     }
 
     kfree_data(kbuf, 16384ULL);
+    if (err == 0 && (initprot & 4u)) {
+        uint64_t s16 = vm_start & ~0x3fffULL;
+        uint64_t e16 = (vm_end + 0x3fffULL) & ~0x3fffULL;
+        (void)mach_vm_protect(map, s16, e16 - s16, 0, 5 /* VM_PROT_READ | VM_PROT_EXECUTE */);
+        if ((vm_start & 0x3fffULL) != 0ULL) record_x86_exec_page(map, vm_start);
+        if ((vm_end & 0x3fffULL) != 0ULL)   record_x86_exec_page(map, vm_end - 1ULL);
+    }
     return err;
 }
 
@@ -923,92 +1266,244 @@ int cave_rosetta_mmap(void *p, void *uap_raw, uint64_t *retval) {
         int32_t  flags = uap->flags;
         int32_t  fd    = uap->fd;
         int64_t  pos   = uap->pos;
-        /* Handle 4 KiB-aligned (non-16 KiB-aligned) MAP_PRIVATE file or fixed-anon mappings,
-         * including MAP_FIXED mappings whose length is not 16 KiB-aligned so neighboring 4 KiB
-         * segments / BSS sharing the same 16 KiB page stay anonymous RAM and never fault past EOF. */
+        /* Handle 4 KiB-aligned (non-16 KiB-aligned) MAP_PRIVATE mappings:
+         *   (1) MAP_FIXED with any 4 KiB-unaligned addr/pos/len:
+         *       - MAP_ANON: use orig_mmap on strictly interior 16 KiB pages (O(1) demand-zero,
+         *         never dirtying multi-GiB reservations like PartitionAlloc/V8!) and only touch
+         *         the <=2 partial 4 KiB edge slivers.
+         *       - File-backed: copy via vn_rdwr_64 + copyout into 16 KiB-backed RAM so neighbor
+         *         4 KiB segments sharing a 16 KiB page never fault past EOF.
+         *   (2) Non-MAP_FIXED file-backed with 4 KiB-unaligned file offset `pos`:
+         *       allocate 16 KiB-aligned anonymous RAM and copy file contents via vn_rdwr_64.
+         *   (3) Non-MAP_FIXED with 4 KiB-unaligned hint `addr` (and 16 KiB-aligned `pos` or
+         *       MAP_ANON): align hint down to 16 KiB and forward directly to orig_mmap in O(1). */
+        int is_fixed = (flags & 0x0010 /* MAP_FIXED */) != 0;
+        int is_anon  = ((flags & 0x1000 /* MAP_ANON */) != 0) || (fd < 0);
+        /* x86_64 guest JIT buffers (JavaScriptCore/WebKit, SpiderMonkey, V8, etc.) are data to
+         * the ARM64 CPU and get translated by Rosetta; never back guest MAP_JIT with ARM64 APRR
+         * MAP_JIT pages (which fault infinitely when x86_64 code writes while APRR_EL0=RX).
+         * Keep MAP_JIT strictly for Rosetta's own VM_MEMORY_ROSETTA_* tags (0xe6..0xef). */
+        uint32_t vm_tag = (is_anon && fd != -1) ? ((uint32_t)fd >> 24) : 0u;
+        int is_rosetta_tag = (vm_tag >= 0xe6u && vm_tag <= 0xefu);
+        int is_guest_jit = ((flags & 0x0800 /* MAP_JIT */) != 0) && !is_rosetta_tag;
+        if (is_guest_jit) {
+            flags &= ~0x0800;
+        }
+        int is_rwx = ((flags & 0x0800 /* MAP_JIT */) == 0) && ((uap->prot & 6) == 6);
         if (!(flags & 0x0001 /* MAP_SHARED */) && len > 0ULL &&
-            (((addr & 0x3fffULL) != 0ULL) || (((uint64_t)pos & 0x3fffULL) != 0ULL) ||
-             ((flags & 0x0010 /* MAP_FIXED */) && ((len & 0x3fffULL) != 0ULL))) &&
-            (((addr & 0xfffULL) == 0ULL) && (((uint64_t)pos & 0xfffULL) == 0ULL))) {
-            if (uap->prot == 0 /* PROT_NONE */ && (flags & 0x0010 /* MAP_FIXED */)) {
+            ((addr & 0xfffULL) == 0ULL) && (is_anon || (((uint64_t)pos & 0xfffULL) == 0ULL))) {
+            int is_aot_exec = !is_anon && ((flags & 0x20000 /* MAP_TRANSLATED_ALLOW_EXECUTE */) != 0) &&
+                              (((addr | (uint64_t)pos) & 0x3fffULL) == 0ULL);
+            int need_4k_fixed = is_fixed && !is_aot_exec &&
+                                ((((addr | len) & 0x3fffULL) != 0ULL) ||
+                                 (!is_anon && (((uint64_t)pos & 0x3fffULL) != 0ULL)));
+            int need_4k_file  = !is_fixed && !is_anon && (((uint64_t)pos & 0x3fffULL) != 0ULL);
+
+            if (need_4k_fixed && is_anon) {
+                void *map = get_task_map(current_task());
+                uint64_t rlen = (len + 0xfffULL) & ~0xfffULL;
+                uint64_t s16 = (addr + 0x3fffULL) & ~0x3fffULL;
+                uint64_t e16 = (addr + rlen) & ~0x3fffULL;
+                if (uap->prot == 0 /* PROT_NONE */) {
+                    if (e16 > s16) {
+                        struct bsd_mmap_args mid;
+                        mid.addr  = s16;
+                        mid.len   = e16 - s16;
+                        mid.prot  = 0;
+                        mid.pad1  = 0;
+                        mid.flags = flags;
+                        mid.pad2  = 0;
+                        mid.fd    = fd;
+                        mid.pad3  = 0;
+                        mid.pos   = 0;
+                        uint64_t dummy = 0ULL;
+                        (void)orig_mmap(p, &mid, &dummy);
+                    }
+                    /* If a partial edge 16 KiB page is completely unmapped (e.g. Dobby
+                     * NearMemoryArena reserving a 4 KiB PROT_NONE slot before mprotect(RW)),
+                     * allocate it with VM_FLAGS_FIXED (no OVERWRITE so live neighbors stay
+                     * untouched) and set cur_prot = PROT_NONE. */
+                    uint64_t c_s16 = addr & ~0x3fffULL;
+                    uint64_t c_e16 = (addr + rlen + 0x3fffULL) & ~0x3fffULL;
+                    uint64_t edges[2] = { c_s16, c_e16 - 0x4000ULL };
+                    for (int ei = 0; ei < ((edges[1] != edges[0]) ? 2 : 1); ei++) {
+                        uint64_t a = edges[ei];
+                        if (a >= s16 && a < e16) continue;
+                        if (mach_vm_allocate(map, &a, 0x4000ULL, 0) == 0) {
+                            (void)mach_vm_protect(map, a, 0x4000ULL, 0, 0);
+                        }
+                    }
+                    *retval = addr;
+                    return 0;
+                }
+                if (e16 > s16) {
+                    struct bsd_mmap_args mid;
+                    mid.addr  = s16;
+                    mid.len   = e16 - s16;
+                    mid.prot  = is_rwx ? (uap->prot & ~4) : uap->prot;
+                    mid.pad1  = 0;
+                    mid.flags = flags;
+                    mid.pad2  = 0;
+                    mid.fd    = fd;
+                    mid.pad3  = 0;
+                    mid.pos   = 0;
+                    uint64_t dummy = 0ULL;
+                    int merr = orig_mmap(p, &mid, &dummy);
+                    if (merr != 0) return merr;
+                }
+                uint8_t *zbuf = (uint8_t *)kalloc_data(16384ULL, Z_WAITOK_ZERO);
+                if (!zbuf) return 12; /* ENOMEM */
+                int zerr = 0;
+                if (e16 <= s16) {
+                    if (ensure_16k_rw_range(map, addr, addr + rlen) != 0) {
+                        zerr = 12;
+                    } else if (copyout(zbuf, addr, rlen) != 0) {
+                        zerr = 14;
+                    }
+                } else {
+                    if (addr < s16) {
+                        if (ensure_16k_rw_range(map, addr, s16) != 0) {
+                            zerr = 12;
+                        } else if (copyout(zbuf, addr, s16 - addr) != 0) {
+                            zerr = 14;
+                        }
+                    }
+                    if (zerr == 0 && (addr + rlen) > e16) {
+                        if (ensure_16k_rw_range(map, e16, addr + rlen) != 0) {
+                            zerr = 12;
+                        } else if (copyout(zbuf, e16, (addr + rlen) - e16) != 0) {
+                            zerr = 14;
+                        }
+                    }
+                }
+                kfree_data(zbuf, 16384ULL);
+                if (zerr != 0) return zerr;
+                if (is_rwx) {
+                    record_x86_exec_range(map, addr, addr + rlen);
+                } else if (uap->prot & 4 /* PROT_EXEC */) {
+                    if ((addr & 0x3fffULL) != 0ULL)          record_x86_exec_page(map, addr);
+                    if (((addr + rlen) & 0x3fffULL) != 0ULL) record_x86_exec_page(map, addr + rlen - 1ULL);
+                }
                 *retval = addr;
                 return 0;
             }
-            void *map = get_task_map(current_task());
-            uint64_t rlen = (len + 0xfffULL) & ~0xfffULL;
-            if (!(flags & 0x0010 /* MAP_FIXED */)) {
-                uint64_t alloc_sz = (rlen + 0x3fffULL) & ~0x3fffULL;
-                uint64_t alloc_addr = 0ULL;
-                if (mach_vm_allocate(map, &alloc_addr, alloc_sz, 1 /* VM_FLAGS_ANYWHERE */) != 0) {
-                    return 12; /* ENOMEM */
-                }
-                addr = alloc_addr;
-            } else {
-                if (ensure_16k_rw_range(map, addr, addr + rlen) != 0) {
-                    return 12; /* ENOMEM */
-                }
-            }
 
-            uint8_t *kbuf = (uint8_t *)kalloc_data(16384ULL, Z_WAITOK_ZERO);
-            if (!kbuf) return 12;
-
-            void *fp = (void *)0, *vp = (void *)0;
-            int has_fp = 0;
-            if (!(flags & 0x1000 /* MAP_ANON */) && fd >= 0) {
-                if (fp_getfvp(p, fd, &fp, &vp) != 0 || !vp) {
-                    kfree_data(kbuf, 16384ULL);
-                    return 9; /* EBADF */
+            if (need_4k_fixed || need_4k_file) {
+                void *map = get_task_map(current_task());
+                uint64_t rlen = (len + 0xfffULL) & ~0xfffULL;
+                if (!is_fixed) {
+                    uint64_t alloc_sz = (rlen + 0x3fffULL) & ~0x3fffULL;
+                    uint64_t alloc_addr = 0ULL;
+                    if (mach_vm_allocate(map, &alloc_addr, alloc_sz, 1 /* VM_FLAGS_ANYWHERE */) != 0) {
+                        return 12; /* ENOMEM */
+                    }
+                    addr = alloc_addr;
+                } else {
+                    if (ensure_16k_rw_range(map, addr, addr + rlen) != 0) {
+                        return 12; /* ENOMEM */
+                    }
                 }
-                has_fp = 1;
-            }
 
-            int err = 0;
-            void *cred = kauth_cred_get();
-            if (vp && (flags & 0x0010 /* MAP_FIXED */) && (uap->prot & 4 /* PROT_EXEC */) &&
-                ((addr & 0x3fffULL) != 0ULL)) {
-                /* Native ARM64 AOT files cannot execute at a non-16K-aligned VA on 16 KiB-only
-                 * silicon. If this fixed executable mapping is NOT an x86_64 Mach-O segment,
-                 * return EINVAL so rosetta/runtime cleanly falls back to its built-in JIT. */
-                uint32_t hdr[2] = { 0u, 0u };
-                int64_t hresid = 0;
-                if (vn_rdwr_64(0, vp, (uint64_t)(uintptr_t)hdr, 8, pos,
-                               2 /* UIO_SYSSPACE */, 0, cred, &hresid, p) == 0 &&
-                    !(hdr[0] == 0xfeedfacfu && hdr[1] == CPU_TYPE_X86_64)) {
-                    if (has_fp) (void)file_drop(fd);
-                    kfree_data(kbuf, 16384ULL);
-                    return 22; /* EINVAL */
+                uint8_t *kbuf = (uint8_t *)kalloc_data(16384ULL, Z_WAITOK_ZERO);
+                if (!kbuf) return 12;
+
+                void *fp = (void *)0, *vp = (void *)0;
+                int has_fp = 0;
+                if (!is_anon && fd >= 0) {
+                    if (fp_getfvp(p, fd, &fp, &vp) != 0 || !vp) {
+                        kfree_data(kbuf, 16384ULL);
+                        return 9; /* EBADF */
+                    }
+                    has_fp = 1;
                 }
-            }
-            uint64_t done = 0ULL;
-            while (done < rlen) {
-                uint64_t chunk = rlen - done;
-                if (chunk > 16384ULL) chunk = 16384ULL;
-                if (vp) {
-                    int64_t resid = 0;
-                    if (vn_rdwr_64(0 /* UIO_READ */, vp, (uint64_t)(uintptr_t)kbuf,
-                                   (int64_t)chunk, pos + (int64_t)done,
-                                   2 /* UIO_SYSSPACE */, 0, cred, &resid, p) != 0) {
-                        err = 5; /* EIO */
+
+                int err = 0;
+                void *cred = kauth_cred_get();
+                uint64_t done = 0ULL;
+                while (done < rlen) {
+                    uint64_t chunk = rlen - done;
+                    if (chunk > 16384ULL) chunk = 16384ULL;
+                    if (vp) {
+                        int64_t resid = 0;
+                        if (vn_rdwr_64(0 /* UIO_READ */, vp, (uint64_t)(uintptr_t)kbuf,
+                                       (int64_t)chunk, pos + (int64_t)done,
+                                       2 /* UIO_SYSSPACE */, 0, cred, &resid, p) != 0) {
+                            err = 5; /* EIO */
+                            break;
+                        }
+                        if (resid > 0 && (uint64_t)resid <= chunk) {
+                            uint64_t got = chunk - (uint64_t)resid;
+                            for (uint64_t z = got; z < chunk; z++) kbuf[z] = 0u;
+                        }
+                    }
+                    if (copyout(kbuf, addr + done, chunk) != 0) {
+                        err = 14; /* EFAULT */
                         break;
                     }
-                    if (resid > 0 && (uint64_t)resid <= chunk) {
-                        uint64_t got = chunk - (uint64_t)resid;
-                        for (uint64_t z = got; z < chunk; z++) kbuf[z] = 0u;
+                    done += chunk;
+                }
+                if (has_fp) (void)file_drop(fd);
+                kfree_data(kbuf, 16384ULL);
+                if (err == 0) {
+                    if (is_rwx) {
+                        /* Keep kernel vm_map_entry strictly RW (never non-MAP_JIT prot=7, which
+                         * panics vm_fault_enter_prepare !cs_bypass) and report EXEC to Rosetta. */
+                        record_x86_exec_range(map, addr, addr + rlen);
+                    } else if (uap->prot & 4 /* PROT_EXEC */) {
+                        uint64_t s16 = addr & ~0x3fffULL;
+                        uint64_t e16 = (addr + rlen + 0x3fffULL) & ~0x3fffULL;
+                        (void)mach_vm_protect(map, s16, e16 - s16, 0, 5 /* VM_PROT_READ | VM_PROT_EXECUTE */);
+                        if ((addr & 0x3fffULL) != 0ULL)          record_x86_exec_page(map, addr);
+                        if (((addr + rlen) & 0x3fffULL) != 0ULL) record_x86_exec_page(map, addr + rlen - 1ULL);
                     }
+                    *retval = addr;
                 }
-                if (copyout(kbuf, addr + done, chunk) != 0) {
-                    err = 14; /* EFAULT */
-                    break;
-                }
-                done += chunk;
+                return err;
             }
-            if (has_fp) (void)file_drop(fd);
-            kfree_data(kbuf, 16384ULL);
-            if (err == 0) *retval = addr;
+        }
+        /* Non-MAP_FIXED with 4 KiB-aligned hint address, guest MAP_JIT, or non-MAP_JIT RWX mmap:
+         * align hint to 16 KiB, strip guest MAP_JIT, map strictly RW in kernel + record EXEC. */
+        if (len > 0ULL && (is_rwx || is_guest_jit || (!is_fixed && ((addr & 0x3fffULL) != 0ULL)))) {
+            struct bsd_mmap_args rw_uap;
+            rw_uap.addr  = is_fixed ? addr : (addr & ~0x3fffULL);
+            rw_uap.len   = len;
+            rw_uap.prot  = is_rwx ? (uap->prot & ~4) : uap->prot;
+            rw_uap.pad1  = 0;
+            rw_uap.flags = flags;
+            rw_uap.pad2  = 0;
+            rw_uap.fd    = fd;
+            rw_uap.pad3  = 0;
+            rw_uap.pos   = pos;
+            int err = orig_mmap(p, &rw_uap, retval);
+            if ((is_rwx || (is_guest_jit && (uap->prot & 4))) && err == 0 && *retval != (uint64_t)-1LL) {
+                void *map = get_task_map(current_task());
+                record_x86_exec_range(map, *retval, *retval + len);
+            }
             return err;
         }
     }
     return orig_mmap(p, uap_raw, retval);
+}
+
+struct bsd_munmap_args {
+    uint64_t addr;
+    uint64_t len;
+};
+
+int cave_rosetta_munmap(void *p, void *uap_raw, int32_t *retval) {
+    if (!g_has_hw_4k && proc_is_translated(p)) {
+        struct bsd_munmap_args *uap = (struct bsd_munmap_args *)uap_raw;
+        if (((uap->addr & 0x3fffULL) != 0ULL) || ((uap->len & 0x3fffULL) != 0ULL)) {
+            uint64_t s16 = (uap->addr + 0x3fffULL) & ~0x3fffULL;
+            uint64_t e16 = (uap->addr + uap->len) & ~0x3fffULL;
+            if (e16 > s16) {
+                struct bsd_munmap_args aligned = { s16, e16 - s16 };
+                (void)orig_munmap(p, &aligned, retval);
+            }
+            return 0;
+        }
+    }
+    return orig_munmap(p, uap_raw, retval);
 }
 
 struct bsd_mprotect_args {
@@ -1017,24 +1512,462 @@ struct bsd_mprotect_args {
     int32_t  prot;
 };
 
+struct bsd_madvise_args {
+    uint64_t addr;
+    uint64_t len;
+    int32_t  behav;
+};
+
+__attribute__((naked)) static int vm_map_protect_orig(void *map, uint64_t start, uint64_t end,
+                                                      int set_max, uint32_t new_prot) {
+    __asm__ volatile(
+        "pacibsp\n"
+        "b   vm_map_protect_resume\n"
+    );
+}
+
+__attribute__((naked)) static int mach_vm_behavior_set_orig(void *map, uint64_t start,
+                                                            uint64_t size, int behav) {
+    __asm__ volatile(
+        "mov w8, #4\n"
+        "b   mach_vm_behavior_set_resume\n"
+    );
+}
+
+static uint32_t query_page_prot(void *map, uint64_t pg) {
+    uint64_t addr = pg, sz = 0ULL;
+    uint32_t depth = 0u, cnt = 19u;
+    uint32_t info[24];
+    for (int i = 0; i < 24; i++) info[i] = 0u;
+    if (vm_map_region_recurse_64_orig(map, &addr, &sz, &depth, info, &cnt) == 0 &&
+        addr <= pg && pg < addr + sz) {
+        return info[0];
+    }
+    return 0u;
+}
+
+int cave_rosetta_vm_map_protect(void *map, uint64_t start, uint64_t end,
+                                int set_max, uint32_t new_prot) {
+    if (!g_has_hw_4k && is_x86_64_map(map) && end > start) {
+        uint32_t rwx = new_prot & 7u;
+        if (((start | end) & 0x3fffULL) != 0ULL) {
+            uint64_t s16 = (start + 0x3fffULL) & ~0x3fffULL;
+            uint64_t e16 = end & ~0x3fffULL;
+            uint64_t c_s16 = start & ~0x3fffULL;
+            uint64_t c_e16 = (end + 0x3fffULL) & ~0x3fffULL;
+            if (set_max != 0) {
+                /* Never strip READ/WRITE max_prot from partial 16 KiB pages shared with live
+                 * neighbor 4 KiB buffers (e.g. ImageIO guard page inside a 16 KiB allocation). */
+                if ((rwx & 3u) != 3u) {
+                    return (e16 > s16) ? vm_map_protect_orig(map, s16, e16, set_max, new_prot) : 0;
+                }
+                return vm_map_protect_orig(map, c_s16, c_e16, set_max, new_prot);
+            }
+            if (rwx == 0u) {
+                /* VM_PROT_NONE (guard): only downgrade strictly interior 16K pages. */
+                return (e16 > s16) ? vm_map_protect_orig(map, s16, e16, 0, new_prot) : 0;
+            }
+            uint64_t edges[2] = { c_s16, c_e16 - 0x4000ULL };
+            int nedges = (edges[1] != edges[0]) ? 2 : 1;
+            if (rwx == 1u) {
+                /* Pure VM_PROT_READ:
+                 * - On recorded RWX/executable pages (Rosetta's 4 KiB SMC write-protection
+                 *   trap), apply real hardware RO so self-modifying writes fault into
+                 *   com.apple.rosetta.exceptionserver and invalidate stale JIT blocks.
+                 * - On non-exec data pages (Chrome/Electron ProtectedMemory sharing a 16K
+                 *   page with __DATA), record software-RO without downgrading hardware RW. */
+                record_x86_ro_range(map, start, end);
+                if (e16 > s16) (void)vm_map_protect_orig(map, s16, e16, 0, new_prot);
+                for (int ei = 0; ei < nedges; ei++) {
+                    uint64_t pg = edges[ei];
+                    if ((pg < s16 || pg >= e16) && is_x86_exec_page(map, pg)) {
+                        (void)vm_map_protect_orig(map, pg, pg + 0x4000ULL, 0, 1u);
+                    }
+                }
+                return 0;
+            }
+            if ((rwx & 6u) == 6u) {
+                clear_x86_ro_range(map, start, end);
+                record_x86_exec_range(map, c_s16, c_e16);
+                return vm_map_protect_orig(map, c_s16, c_e16, 0, new_prot & ~4u);
+            }
+            if ((rwx & 2u) != 0u) {
+                clear_x86_ro_range(map, start, end);
+                for (int ei = 0; ei < nedges; ei++) {
+                    uint64_t pg = edges[ei];
+                    if ((pg < s16 || pg >= e16) && (query_page_prot(map, pg) & 4u)) {
+                        record_x86_exec_page(map, pg);
+                    }
+                }
+                return vm_map_protect_orig(map, c_s16, c_e16, 0, new_prot);
+            }
+            /* Pure RX on a sub-16K range: apply RX to strictly interior 16K pages; on partial edge
+             * pages, record EXEC for Rosetta and downgrade to hardware RO (1) if it is a recorded
+             * RWX/exec page (arming Rosetta SMC write-trap), or hardware RX if not currently RW. */
+            if (e16 > s16) (void)vm_map_protect_orig(map, s16, e16, 0, new_prot);
+            for (int ei = 0; ei < nedges; ei++) {
+                uint64_t pg = edges[ei];
+                if (pg >= s16 && pg < e16) continue;
+                int was_exec = is_x86_exec_page(map, pg);
+                record_x86_exec_page(map, pg);
+                if ((query_page_prot(map, pg) & 2u) == 0u) {
+                    (void)vm_map_protect_orig(map, pg, pg + 0x4000ULL, 0, new_prot);
+                } else if (was_exec) {
+                    record_x86_ro_range(map, start, end);
+                    (void)vm_map_protect_orig(map, pg, pg + 0x4000ULL, 0, 1u);
+                }
+            }
+            return 0;
+        }
+        /* 16 KiB-aligned RW/RWX: clear any software-RO tracking covering this range. */
+        if (set_max == 0 && (rwx & 2u) != 0u) {
+            clear_x86_ro_range(map, start, end);
+        }
+        /* 16 KiB-aligned RWX: NEVER set kernel prot=7 on non-MAP_JIT x86_64 mappings
+         * (vm_fault_enter_prepare panics !cs_bypass on read faults like copyin/sample/CrashReporter).
+         * Keep kernel RW (W^X clean) and report EXEC to Rosetta's translator. */
+        if (set_max == 0 && (rwx & 6u) == 6u) {
+            record_x86_exec_range(map, start, end);
+            return vm_map_protect_orig(map, start, end, 0, new_prot & ~4u);
+        }
+    }
+    return vm_map_protect_orig(map, start, end, set_max, new_prot);
+}
+
+__attribute__((naked)) void cave_rosetta_vm_map_protect_tramp(void) {
+    __asm__ volatile(
+        "adrp x16, g_has_hw_4k\n"
+        "ldr  w16, [x16, :lo12:g_has_hw_4k]\n"
+        "cbnz w16, 1f\n"
+        "cbz  x0, 1f\n"
+        "ldr  x16, [x0, #0x18]\n"
+        "movz x17, #0x7fff, lsl #32\n"
+        "movk x17, #0xffe0, lsl #16\n"
+        "cmp  x16, x17\n"
+        "b.eq cave_rosetta_vm_map_protect\n"
+        "1:\n"
+        "pacibsp\n"
+        "b    vm_map_protect_resume\n"
+    );
+}
+
 int cave_rosetta_mprotect(void *p, void *uap_raw, int32_t *retval) {
     if (!g_has_hw_4k && proc_is_translated(p)) {
         struct bsd_mprotect_args *uap = (struct bsd_mprotect_args *)uap_raw;
         if (((uap->addr & 0x3fffULL) != 0ULL) || ((uap->len & 0x3fffULL) != 0ULL)) {
-            /* Sub-16K mprotect on 16 KiB hardware cannot safely revoke permissions on a
-             * 4 KiB subpage without breaking neighboring 4 KiB segments sharing the same
-             * 16 KiB hardware page. If expanding to RW, apply RW on covering 16K pages;
-             * otherwise succeed as a safe no-op. */
-            if (uap->prot & 2 /* PROT_WRITE */) {
-                void *map = get_task_map(current_task());
-                uint64_t s = uap->addr & ~0x3fffULL;
-                uint64_t e = (uap->addr + uap->len + 0x3fffULL) & ~0x3fffULL;
-                (void)mach_vm_protect(map, s, e - s, 0, uap->prot | 1);
+            if (uap->len == 0ULL) return 0;
+            void *map = get_task_map(current_task());
+            int kr = cave_rosetta_vm_map_protect(map, uap->addr, uap->addr + uap->len,
+                                                 0, (uint32_t)(uap->prot & 7));
+            if (kr == 0) return 0;
+            return (kr == 2) ? 13 /* EACCES */ : 12 /* ENOMEM */;
+        }
+    }
+    return orig_mprotect(p, uap_raw, retval);
+}
+
+int cave_rosetta_madvise(void *p, void *uap_raw, int32_t *retval) {
+    struct bsd_madvise_args *uap = (struct bsd_madvise_args *)uap_raw;
+    int32_t b = uap->behav;
+    if (!g_has_hw_4k && proc_is_translated(p)) {
+        int destructive = (b == 4 || b == 5 || b == 6 || b == 7 || b == 10 || b == 11);
+        if (destructive && uap->len > 0ULL && (((uap->addr | uap->len) & 0x3fffULL) != 0ULL)) {
+            uint64_t s16 = (uap->addr + 0x3fffULL) & ~0x3fffULL;
+            uint64_t e16 = (uap->addr + uap->len) & ~0x3fffULL;
+            if (e16 > s16) {
+                struct bsd_madvise_args aligned = { s16, e16 - s16, b };
+                int err = orig_madvise(p, &aligned, retval);
+                if (err == 1 /* EPERM */ && (b == 7 || b == 8)) return 0;
+                return err;
             }
             return 0;
         }
     }
-    return orig_mprotect(p, uap_raw, retval);
+    int err = orig_madvise(p, uap_raw, retval);
+    /* macOS allows MADV_FREE_REUSABLE(7)/MADV_FREE_REUSE(8) on PROT_NONE reservations
+     * (Firefox SpiderMonkey ProcessExecutableMemory::init); iPadOS XNU returns EPERM. */
+    if (err == 1 /* EPERM */ && (b == 7 || b == 8)) return 0;
+    return err;
+}
+
+int cave_rosetta_mach_vm_behavior_set(void *map, uint64_t start, uint64_t size, int behav) {
+    int destructive = (behav == 5 || behav == 6 || behav == 7 || behav == 8 || behav == 11 || behav == 12);
+    if (!g_has_hw_4k && is_x86_64_map(map) && destructive && size > 0ULL &&
+        (((start | size) & 0x3fffULL) != 0ULL)) {
+        uint64_t s16 = (start + 0x3fffULL) & ~0x3fffULL;
+        uint64_t e16 = (start + size) & ~0x3fffULL;
+        if (e16 > s16) {
+            return mach_vm_behavior_set_orig(map, s16, e16 - s16, behav);
+        }
+        return 0; /* KERN_SUCCESS */
+    }
+    return mach_vm_behavior_set_orig(map, start, size, behav);
+}
+
+__attribute__((naked)) void cave_rosetta_mach_vm_behavior_set_tramp(void) {
+    __asm__ volatile(
+        "adrp x16, g_has_hw_4k\n"
+        "ldr  w16, [x16, :lo12:g_has_hw_4k]\n"
+        "cbnz w16, 1f\n"
+        "cbz  x0, 1f\n"
+        "ldr  x16, [x0, #0x18]\n"
+        "movz x17, #0x7fff, lsl #32\n"
+        "movk x17, #0xffe0, lsl #16\n"
+        "cmp  x16, x17\n"
+        "b.eq cave_rosetta_mach_vm_behavior_set\n"
+        "1:\n"
+        "mov  w8, #4\n"
+        "b    mach_vm_behavior_set_resume\n"
+    );
+}
+
+int cave_rosetta_mach_vm_deallocate_ext(void *map, uint64_t start, uint64_t size) {
+    if (!g_has_hw_4k && is_x86_64_map(map) && size > 0ULL &&
+        (((start | size) & 0x3fffULL) != 0ULL)) {
+        uint64_t s16 = (start + 0x3fffULL) & ~0x3fffULL;
+        uint64_t e16 = (start + size) & ~0x3fffULL;
+        if (e16 > s16) {
+            return mach_vm_deallocate_kernel(map, s16, e16 - s16);
+        }
+        return 0; /* KERN_SUCCESS */
+    }
+    return mach_vm_deallocate_kernel(map, start, size);
+}
+
+int cave_rosetta_mach_make_memory_entry_64(void *map, uint64_t *size, uint64_t offset,
+                                           int perm, uint64_t a4, void **obj, void *parent) {
+    uint64_t req_size = size ? *size : 0ULL;
+    int kr = mach_make_memory_entry_orig(map, size, offset, perm, a4, obj, parent);
+    if (kr == 0 && !g_has_hw_4k && is_x86_64_map(map) && size &&
+        req_size > 0ULL && *size > req_size) {
+        /* Prevent 16 KiB outward rounding from inflating *size past caller's
+         * mach_vm_allocate(req_size) buffer (fixes PLCrashReporter VM_FLAGS_OVERWRITE
+         * & mach_vm_deallocate clobbering adjacent Rosetta slab pages in BBEdit/etc.). */
+        *size = req_size;
+    }
+    return kr;
+}
+
+int cave_rosetta_mach_vm_map_ext(void *map, uint64_t *address, uint64_t size, uint64_t mask,
+                                 uint64_t vmk_flags, void *object, uint64_t offset, int copy,
+                                 uint64_t prots, uint64_t inheritance, uint64_t extra0, uint64_t extra1) {
+    /* On 16 KiB-only silicon, sub-16K anonymous VM_FLAGS_FIXED|VM_FLAGS_OVERWRITE
+     * (e.g. WebKit/JSC g_jscConfig sharing a 16 KiB dyld_shared_cache page with
+     * pas_heap_ref) must NOT wipe adjacent 4 KiB subpages on the same 16 KiB page. */
+    if (!g_has_hw_4k && is_x86_64_map(map) && object == (void *)0 && address && size > 0ULL &&
+        (vmk_flags & 1ULL /* FIXED after eor #1 */) && (vmk_flags & 0x4000ULL /* VM_FLAGS_OVERWRITE */)) {
+        uint64_t addr = *address;
+        if ((((addr | size) & 0x3fffULL) != 0ULL) && ((addr & 0xfffULL) == 0ULL)) {
+            uint64_t rlen = (size + 0xfffULL) & ~0xfffULL;
+            uint64_t s16 = (addr + 0x3fffULL) & ~0x3fffULL;
+            uint64_t e16 = (addr + rlen) & ~0x3fffULL;
+            if (e16 > s16) {
+                uint64_t mid_addr = s16;
+                int kr = mach_vm_map_kernel_orig(map, &mid_addr, e16 - s16, mask, vmk_flags,
+                                                 object, offset, copy, prots, inheritance, extra0, extra1);
+                if (kr != 0) return kr;
+            }
+            uint32_t cur_prot = (uint32_t)(prots & 7ULL);
+            if (cur_prot != 0u) {
+                uint8_t *zbuf = (uint8_t *)kalloc_data(16384ULL, Z_WAITOK_ZERO);
+                if (!zbuf) return 3; /* KERN_NO_SPACE */
+                int zerr = 0;
+                if (e16 <= s16) {
+                    if (ensure_16k_rw_range(map, addr, addr + rlen) != 0 ||
+                        write_kbuf_to_map(map, addr, zbuf, rlen) != 0) zerr = 3;
+                } else {
+                    if (addr < s16 && (ensure_16k_rw_range(map, addr, s16) != 0 ||
+                                       write_kbuf_to_map(map, addr, zbuf, s16 - addr) != 0)) zerr = 3;
+                    if (zerr == 0 && (addr + rlen) > e16 &&
+                        (ensure_16k_rw_range(map, e16, addr + rlen) != 0 ||
+                         write_kbuf_to_map(map, e16, zbuf, (addr + rlen) - e16) != 0)) zerr = 3;
+                }
+                kfree_data(zbuf, 16384ULL);
+                if (zerr != 0) return zerr;
+                if ((cur_prot & 6u) == 6u) {
+                    record_x86_exec_range(map, addr, addr + rlen);
+                }
+            }
+            return 0; /* KERN_SUCCESS */
+        }
+    }
+    return mach_vm_map_kernel_orig(map, address, size, mask, vmk_flags, object, offset, copy,
+                                   prots, inheritance, extra0, extra1);
+}
+
+static int rosetta_mach_vm_remap_common(void *target_map, uint64_t *address, uint64_t size,
+                                        uint64_t mask, int flags, void *src_map,
+                                        uint64_t memory_address, int copy,
+                                        uint32_t *cur_prot, uint32_t *max_prot,
+                                        int inheritance, int is_new) {
+    /* On 16 KiB-only silicon, sub-16K copy=TRUE mach_vm_remap (e.g. WebKit/Safari
+     * WebCore::SharedMemory::wrapMapWithZeroedEdges remapping a 4 KiB slice of
+     * dyld_shared_cache_x86_64 SafariSharedUI into a writable SharedMemory buffer)
+     * would otherwise round down to 16 KiB and overwrite leading/trailing writable
+     * 4 KiB edge pages with a read-only mapping. Materialize the exact 4 KiB copy. */
+    if (!g_has_hw_4k && is_x86_64_map(target_map) && target_map == src_map &&
+        (flags & 1 /* VM_FLAGS_ANYWHERE */) == 0 && (flags & 0x4000 /* VM_FLAGS_OVERWRITE */) != 0 &&
+        address && size > 0ULL &&
+        (((((*address) | size | memory_address) & 0x3fffULL) != 0ULL) &&
+         (((*address) & 0xfffULL) == 0ULL) && ((memory_address & 0xfffULL) == 0ULL))) {
+        uint64_t rlen = (size + 0xfffULL) & ~0xfffULL;
+        uint64_t dst = *address;
+        int is_exec = ((query_page_prot(src_map, memory_address) & 4u) != 0u) ||
+                      is_x86_exec_page(src_map, memory_address) ||
+                      ((query_page_prot(target_map, dst & ~0x3fffULL) & 4u) != 0u) ||
+                      is_x86_exec_page(target_map, dst);
+        if (copy == 0 && !is_exec) goto fallback;
+        int ekr = ensure_16k_rw_range(target_map, dst, dst + rlen);
+        if (ekr != 0) return ekr;
+        uint8_t *kbuf = (uint8_t *)kalloc_data(16384ULL, Z_WAITOK_ZERO);
+        if (!kbuf) return 3; /* KERN_NO_SPACE */
+        int cerr = 0;
+        for (uint64_t done = 0ULL; done < rlen; ) {
+            uint64_t chunk = rlen - done;
+            if (chunk > 16384ULL) chunk = 16384ULL;
+            if (copyin(memory_address + done, kbuf, chunk) != 0 ||
+                write_kbuf_to_map(target_map, dst + done, kbuf, chunk) != 0) {
+                cerr = 1; /* KERN_INVALID_ADDRESS */
+                break;
+            }
+            done += chunk;
+        }
+        kfree_data(kbuf, 16384ULL);
+        if (cerr != 0) return cerr;
+        if (is_exec) record_x86_exec_range(target_map, dst, dst + rlen);
+        *address = dst;
+        if (cur_prot) *cur_prot = is_exec ? 5u : 3u;
+        if (max_prot) *max_prot = is_exec ? 7u : 3u;
+        return 0; /* KERN_SUCCESS */
+    }
+fallback:
+    if (is_new) {
+        return mach_vm_remap_new_orig(target_map, address, size, mask, flags, src_map,
+                                      memory_address, copy, cur_prot, max_prot, inheritance);
+    }
+    return mach_vm_remap_orig(target_map, address, size, mask, flags, src_map,
+                              memory_address, copy, cur_prot, max_prot, inheritance);
+}
+
+int cave_rosetta_mach_vm_remap(void *target_map, uint64_t *address, uint64_t size,
+                               uint64_t mask, int flags, void *src_map,
+                               uint64_t memory_address, int copy,
+                               uint32_t *cur_prot, uint32_t *max_prot, int inheritance) {
+    return rosetta_mach_vm_remap_common(target_map, address, size, mask, flags, src_map,
+                                        memory_address, copy, cur_prot, max_prot, inheritance, 0);
+}
+
+int cave_rosetta_mach_vm_remap_new(void *target_map, uint64_t *address, uint64_t size,
+                                   uint64_t mask, int flags, void *src_map,
+                                   uint64_t memory_address, int copy,
+                                   uint32_t *cur_prot, uint32_t *max_prot, int inheritance) {
+    return rosetta_mach_vm_remap_common(target_map, address, size, mask, flags, src_map,
+                                        memory_address, copy, cur_prot, max_prot, inheritance, 1);
+}
+
+/* ============================================================================
+ * 3b. Rosetta 2 1/1 ns -> native 24 MHz mach_absolute_time timer conversions
+ *
+ * Rosetta 2 x86_64 processes run with mach_timebase_info = 1/1 (nanoseconds)
+ * and mach_absolute_time()/mach_continuous_time() in nanoseconds. Without
+ * CONFIG_ROSETTA compiled into iPadOS XNU, kernel traps taking mach time units
+ * interpret those nanosecond deadlines as raw 24 MHz CNTVCT_EL0 ticks (41.67x
+ * too far in the future!), hanging NSTimer/CFRunLoopTimer/NSAnimation/
+ * dispatch_after/mach_wait_until for hours. Convert ns -> absolutetime here
+ * strictly for P_TRANSLATED processes, matching macOS XNU CONFIG_ROSETTA.
+ * ============================================================================ */
+
+__attribute__((naked)) static int mach_wait_until_trap_orig(void *args) {
+    __asm__ volatile(
+        "pacibsp\n"
+        "b   mach_wait_until_trap_resume\n"
+    );
+}
+
+int cave_rosetta_mach_wait_until_trap(void *args_raw) {
+    void *p = current_proc();
+    if (p && proc_is_translated(p)) {
+        uint64_t ns = *(const uint64_t *)args_raw;
+        uint64_t ticks = ns;
+        if (ns != 0ULL && ns != ~0ULL) {
+            nanoseconds_to_absolutetime(ns, &ticks);
+        }
+        return mach_wait_until_trap_orig(&ticks);
+    }
+    return mach_wait_until_trap_orig(args_raw);
+}
+
+__attribute__((naked)) static int mk_timer_arm_internal_orig(uint32_t name, uint64_t expire_time,
+                                                             uint64_t mk_leeway, uint64_t flags) {
+    __asm__ volatile(
+        "pacibsp\n"
+        "b   mk_timer_arm_internal_resume\n"
+    );
+}
+
+int cave_rosetta_mk_timer_arm_internal(uint32_t name, uint64_t expire_time,
+                                       uint64_t mk_leeway, uint64_t flags) {
+    void *p = current_proc();
+    if (p && proc_is_translated(p)) {
+        if (expire_time != 0ULL && expire_time != ~0ULL) {
+            nanoseconds_to_absolutetime(expire_time, &expire_time);
+        }
+        if (mk_leeway != 0ULL && mk_leeway != ~0ULL) {
+            nanoseconds_to_absolutetime(mk_leeway, &mk_leeway);
+        }
+    }
+    return mk_timer_arm_internal_orig(name, expire_time, mk_leeway, flags);
+}
+
+__attribute__((naked)) static int filt_timervalidate_orig(const void *kev, void *params) {
+    __asm__ volatile(
+        "pacibsp\n"
+        "b   filt_timervalidate_resume\n"
+    );
+}
+
+int cave_rosetta_filt_timervalidate(const void *kev, void *params) {
+    void *p = current_proc();
+    if (p && proc_is_translated(p)) {
+        uint32_t fflags = *(const uint32_t *)((const uint8_t *)kev + 0x18u);
+        if ((fflags & 0x107u) == 0x100u /* NOTE_MACHTIME */) {
+            uint64_t tmp[10];
+            const uint64_t *src = (const uint64_t *)kev;
+            for (int i = 0; i < 10; i++) tmp[i] = src[i];
+            int64_t data = (int64_t)tmp[4];
+            if (data > 0 && (uint64_t)data < 0x7fffffffffffffffULL) {
+                nanoseconds_to_absolutetime((uint64_t)data, &tmp[4]);
+            }
+            if ((fflags & 0x10u /* NOTE_LEEWAY */) &&
+                tmp[6] != 0ULL && tmp[6] < 0x7fffffffffffffffULL) {
+                nanoseconds_to_absolutetime(tmp[6], &tmp[6]);
+            }
+            return filt_timervalidate_orig(tmp, params);
+        }
+    }
+    return filt_timervalidate_orig(kev, params);
+}
+
+__attribute__((naked)) static int gettimeofday_orig(void *p, void *uap, int32_t *retval) {
+    __asm__ volatile(
+        "pacibsp\n"
+        "b   gettimeofday_resume\n"
+    );
+}
+
+int cave_rosetta_gettimeofday(void *p, void *uap_raw, int32_t *retval) {
+    int err = gettimeofday_orig(p, uap_raw, retval);
+    if (err == 0 && p && proc_is_translated(p)) {
+        uint64_t u_mat = *(const uint64_t *)((const uint8_t *)uap_raw + 0x10u);
+        if (u_mat != 0ULL) {
+            uint64_t ticks = 0ULL, ns = 0ULL;
+            if (copyin(u_mat, &ticks, 8ULL) == 0 && ticks != 0ULL) {
+                absolutetime_to_nanoseconds(ticks, &ns);
+                (void)copyout(&ns, u_mat, 8ULL);
+            }
+        }
+    }
+    return err;
 }
 
 struct mach_vm_alloc_trap_args {
@@ -1055,20 +1988,87 @@ int cave_rosetta_mach_vm_allocate_trap(void *args_raw) {
                 void *map = get_task_map(current_task());
                 uint64_t head = addr & ~0x3fffULL;
                 uint64_t next16k = (addr + 0x3fffULL) & ~0x3fffULL;
+                uint64_t tail16k = (addr + a->size) & ~0x3fffULL;
                 uint64_t end16k = (addr + a->size + 0x3fffULL) & ~0x3fffULL;
                 uint64_t h = head;
                 int kr = mach_vm_allocate(map, &h, 0x4000ULL, 0 /* VM_FLAGS_FIXED */);
-                if (kr != 0 && kr != 3 /* KERN_NO_SPACE */) return kr;
-                if (end16k > next16k) {
+                if (kr != 0 && kr != 3 /* KERN_NO_SPACE on shared partial head 16K page */) return kr;
+                int alloc_head = (kr == 0);
+                if (tail16k > next16k) {
+                    /* Full interior 16 KiB pages must NOT swallow KERN_NO_SPACE (would alias
+                     * an already-mapped region such as Rosetta's runtime arena/RB-tree!). */
                     uint64_t t = next16k;
-                    kr = mach_vm_allocate(map, &t, end16k - next16k, 0 /* VM_FLAGS_FIXED */);
-                    if (kr != 0 && kr != 3) return kr;
+                    int ikr = mach_vm_allocate(map, &t, tail16k - next16k, 0 /* VM_FLAGS_FIXED */);
+                    if (ikr != 0) {
+                        if (alloc_head) (void)mach_vm_deallocate_kernel(map, head, 0x4000ULL);
+                        return ikr;
+                    }
+                }
+                if (end16k > tail16k && tail16k >= next16k) {
+                    uint64_t tp = tail16k;
+                    int tkr = mach_vm_allocate(map, &tp, 0x4000ULL, 0 /* VM_FLAGS_FIXED */);
+                    if (tkr != 0 && tkr != 3) {
+                        if (tail16k > next16k) (void)mach_vm_deallocate_kernel(map, next16k, tail16k - next16k);
+                        if (alloc_head) (void)mach_vm_deallocate_kernel(map, head, 0x4000ULL);
+                        return tkr;
+                    }
                 }
                 return 0; /* KERN_SUCCESS, preserving 4K-aligned *addr_ptr */
             }
         }
     }
     return orig_mach_vm_allocate_trap(args_raw);
+}
+
+struct bsdthread_terminate_args {
+    uint64_t stackaddr;
+    uint64_t freesize;
+    uint32_t port;
+    uint32_t pad0;
+    uint32_t sem;
+};
+
+int cave_rosetta_bsdthread_terminate(void *p, void *uap_raw, int32_t *retval) {
+    if (!g_has_hw_4k && proc_is_translated(p)) {
+        struct bsdthread_terminate_args *uap = (struct bsdthread_terminate_args *)uap_raw;
+        if (uap->freesize > 0ULL && (((uap->stackaddr | uap->freesize) & 0x3fffULL) != 0ULL)) {
+            uint64_t s16 = (uap->stackaddr + 0x3fffULL) & ~0x3fffULL;
+            uint64_t e16 = (uap->stackaddr + uap->freesize) & ~0x3fffULL;
+            if (e16 > s16) {
+                uap->stackaddr = s16;
+                uap->freesize = e16 - s16;
+            } else {
+                uap->stackaddr = 0ULL;
+                uap->freesize = 0ULL;
+            }
+        }
+    }
+    return orig_bsdthread_terminate(p, uap_raw, retval);
+}
+
+struct mach_vm_dealloc_trap_args {
+    uint32_t target;
+    uint32_t pad0;
+    uint64_t address;
+    uint64_t size;
+};
+
+int cave_rosetta_mach_vm_deallocate_trap(void *args_raw) {
+    if (!g_has_hw_4k && proc_is_translated(current_proc())) {
+        struct mach_vm_dealloc_trap_args *a = (struct mach_vm_dealloc_trap_args *)args_raw;
+        if (a->size > 0ULL && (((a->address | a->size) & 0x3fffULL) != 0ULL)) {
+            uint64_t s16 = (a->address + 0x3fffULL) & ~0x3fffULL;
+            uint64_t e16 = (a->address + a->size) & ~0x3fffULL;
+            if (e16 > s16) {
+                struct mach_vm_dealloc_trap_args aligned = *a;
+                aligned.address = s16;
+                aligned.size = e16 - s16;
+                return orig_mach_vm_deallocate_trap(&aligned);
+            }
+            return 0; /* KERN_SUCCESS */
+        }
+    }
+    return orig_mach_vm_deallocate_trap(args_raw);
 }
 
 /* Naked trampoline from _load_machfile (where x20 = imgp) */
@@ -1134,11 +2134,11 @@ struct rosetta_dylinker_cmd {
 
 int cave_load_dylinker_or_rosetta(void *dlp, uint32_t cputype, void *map, void *thread,
                                   int depth, uint64_t slide, void *result, void *imgp) {
-    /* Place x86_64 /usr/lib/dyld well above 0x100000000 (matching real macOS ~0x200000000+)
-     * so large x86_64 executables (e.g. Geekbench 5 + 71 MiB contiguous AOT) never collide
-     * with ASLR'd dyld right above the main binary's end address. */
-    if (depth == 1 && cputype == CPU_TYPE_X86_64 && slide < 0x200000000ULL) {
-        slide += 0x200000000ULL;
+    /* Place x86_64 /usr/lib/dyld at 0x400000000+ (16 GiB, safely above the ARM64 shared
+     * region 0x180000000..0x380000000) so neither ARM64 vm_map_exec placeholder nor large
+     * x86_64 executables + contiguous AOT images (0x100000000..0x180000000) ever collide. */
+    if (depth == 1 && cputype == CPU_TYPE_X86_64 && slide < 0x400000000ULL) {
+        slide += 0x400000000ULL;
     }
     int ret = load_dylinker(dlp, cputype, map, thread, depth, slide, result, imgp);
     if (ret != 0) {
@@ -1240,6 +2240,7 @@ void cave_exec_post_dyld(void *prefault_arg, void *p, void *imgp, void *thread, 
     }
 
     *p_lflag |= P_LTRANSLATED;
+    __atomic_store_n(&g_4k_fault_logs, 0u, __ATOMIC_RELAXED);
 
     void *ctx = *(void **)((uint8_t *)imgp + 0x2a8u);
     void *main_vp = *(void **)((uint8_t *)imgp + 0x20u);
@@ -1279,8 +2280,6 @@ void cave_exec_post_dyld(void *prefault_arg, void *p, void *imgp, void *thread, 
         (void)copyout(words, sp, sizeof(words));
     }
 
-    darwin_printf4(k_log_rosetta, ROSETTA_LOAD_ADDR, dyld_mh,
-                   (uint64_t)(uint32_t)dyld_fd, (uint64_t)(uint32_t)main_fd);
     exec_prefault_data(prefault_arg);
 }
 
@@ -1386,26 +2385,19 @@ __attribute__((naked)) void cave_amfi_policy_syscall_tramp(void) {
 int cave_rosetta_vm_fault_diag_c(void *map, uint64_t vaddr, uint32_t fault_type,
                                  uint32_t a3, int a4, uint64_t a5, uint64_t a6, void *a7) {
     int ret = vm_fault_internal_orig(map, vaddr, fault_type, a3, a4, a5, a6, a7, 0ULL);
-    uint32_t seq = __atomic_fetch_add(&g_4k_fault_logs, 1u, __ATOMIC_RELAXED);
-    if (seq < 8u && map) {
-        uint8_t *pmap_slot = (uint8_t *)map + 0x58u;
-        void *pmap = autda_disc(*(void **)pmap_slot, (uint64_t)(uintptr_t)pmap_slot, 0x250cu);
-        uint64_t pa = pmap ? pmap_vtophys_fn(pmap, vaddr) : 0ULL;
-        uint64_t is4k = pmap ? *(const uint8_t *)((const uint8_t *)pmap + 0xcau) : 0ULL;
-        uint64_t tcr = 0, ttbr0 = 0, par = 0, daif = 0;
-        __asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
-        __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
-        __asm__ volatile(
-            "mrs %0, daif\n"
-            "msr daifset, #7\n"
-            "at s1e0w, %2\n"
-            "isb\n"
-            "mrs %1, par_el1\n"
-            "msr daif, %0\n"
-            : "=&r"(daif), "=&r"(par) : "r"(vaddr) : "memory"
-        );
-        darwin_printf4(k_log_p4k_f1, vaddr, (uint64_t)fault_type, (uint64_t)(uint32_t)ret, pa);
-        darwin_printf4(k_log_p4k_f2, tcr, ttbr0, par, is4k);
+    if (ret == 2 && (fault_type & 2u) && map && !g_has_hw_4k) {
+        /* On 16 KiB-only silicon, a 4 KiB read-only/TPRO segment (e.g. dyld __TPRO_CONST)
+         * can share a 16 KiB hardware page with writable __DATA_DIRTY; if a write fault
+         * hits KERN_PROTECTION_FAILURE on a non-executable page whose max_prot still permits
+         * write, restore RW on the shared 16 KiB page and retry once.
+         * NEVER swallow write faults on executable/JIT pages (Rosetta write-protects x86_64
+         * code pages to RX so self-modifying code/JIT traps to com.apple.rosetta.exceptionserver). */
+        uint64_t pg = vaddr & ~0x3fffULL;
+        if (!is_x86_ro_page(map, vaddr) && (query_page_prot(map, pg) & 4u) == 0u) {
+            if (mach_vm_protect(map, pg, 0x4000ULL, 0, 3 /* VM_PROT_READ | VM_PROT_WRITE */) == 0) {
+                ret = vm_fault_internal_orig(map, vaddr, fault_type, a3, a4, a5, a6, a7, 0ULL);
+            }
+        }
     }
     return ret;
 }
@@ -1413,14 +2405,248 @@ int cave_rosetta_vm_fault_diag_c(void *map, uint64_t vaddr, uint32_t fault_type,
 __attribute__((naked)) void cave_rosetta_vm_fault_diag_tramp(void) {
     __asm__ volatile(
         "cbz  x0, 1f\n"
-        "ldrb w16, [x0, #0x2c]\n"
-        "cmp  w16, #12\n"
-        "b.ne 1f\n"
-        "adrp x17, g_4k_fault_logs\n"
-        "ldr  w16, [x17, :lo12:g_4k_fault_logs]\n"
-        "cmp  w16, #8\n"
-        "b.lo cave_rosetta_vm_fault_diag_c\n"
+        "ldr  x16, [x0, #0x18]\n"
+        "movz x17, #0x7fff, lsl #32\n"
+        "movk x17, #0xffe0, lsl #16\n"
+        "cmp  x16, x17\n"
+        "b.eq cave_rosetta_vm_fault_diag_c\n"
         "1:\n"
         "b    vm_fault_internal_orig\n"
+    );
+}
+
+/* ============================================================================
+ * 10. _mach_vm_region / _mach_vm_region_recurse shared-16K __TEXT reporting
+ *     On 16 KiB-only silicon, a <16 KiB x86_64 binary's __TEXT (4 KiB) shares
+ *     a 16 KiB hardware page with __DATA_CONST/__DATA, so its kernel vm_map_entry
+ *     must remain strictly RW (3) to satisfy XNU's prot_policy check1 W^X invariant.
+ *     Report VM_PROT_EXECUTE in mach_vm_region / mach_vm_region_recurse replies for
+ *     recorded shared-16K exec pages so Rosetta's translator JITs them cleanly.
+ * ============================================================================ */
+
+static void patch_x86_shared_exec_prot(void *map, uint64_t start, uint64_t size, void *info) {
+    if (g_has_hw_4k || !is_x86_64_map(map) || !info || size == 0ULL) return;
+    struct x86_exec_range_slot *tbl = __atomic_load_n(&g_x86_exec_pages, __ATOMIC_ACQUIRE);
+    if (!tbl) return;
+    uint64_t end = start + size;
+    for (uint32_t i = 0; i < X86_EXEC_RANGE_SLOTS; i++) {
+        if (__atomic_load_n(&tbl[i].map, __ATOMIC_ACQUIRE) == map) {
+            if (tbl[i].start < end && tbl[i].end > start) {
+                uint32_t *p = (uint32_t *)info;
+                p[0] |= 4u; /* protection     |= VM_PROT_EXECUTE */
+                p[1] |= 4u; /* max_protection |= VM_PROT_EXECUTE */
+                return;
+            }
+        }
+    }
+}
+
+int cave_rosetta_vm_map_region(void *map, uint64_t *address, uint64_t *size, int flavor,
+                               void *info, uint32_t *count, void *object_name) {
+    uint64_t req_addr = address ? *address : 0ULL;
+    int ret = vm_map_region_orig(map, address, size, flavor, info, count, object_name);
+    if (ret == 0 && (flavor == 9 /* VM_REGION_BASIC_INFO_64 */ || flavor == 10 /* VM_REGION_BASIC_INFO */) &&
+        address && size) {
+        patch_x86_shared_exec_prot(map, *address, *size, info);
+        if (!g_has_hw_4k && is_x86_64_map(map) && info) {
+            uint64_t q = (req_addr >= *address && req_addr < *address + *size) ? req_addr : *address;
+            if (is_x86_ro_page(map, q)) {
+                ((uint32_t *)info)[0] &= ~2u; /* strip VM_PROT_WRITE for 4 KiB software-RO subpage */
+            }
+        }
+    }
+    return ret;
+}
+
+int cave_rosetta_vm_map_region_recurse_64(void *map, uint64_t *address, uint64_t *size,
+                                          uint32_t *depth, void *info, uint32_t *count) {
+    uint64_t req_addr = address ? *address : 0ULL;
+    int ret = vm_map_region_recurse_64_orig(map, address, size, depth, info, count);
+    if (ret == 0 && address && size) {
+        patch_x86_shared_exec_prot(map, *address, *size, info);
+        if (!g_has_hw_4k && is_x86_64_map(map) && info) {
+            uint64_t q = (req_addr >= *address && req_addr < *address + *size) ? req_addr : *address;
+            if (is_x86_ro_page(map, q)) {
+                ((uint32_t *)info)[0] &= ~2u;
+            }
+        }
+    }
+    return ret;
+}
+
+/* ============================================================================
+ * 11. Mach MIG 3629 (thread_raise_exception) — exact macOS XNU parity
+ *     Rosetta's com.apple.rosetta.exceptionserver calls MIG 3629 on the target
+ *     thread port to re-raise unhandled x86_64 exceptions (SIGSEGV/SIGILL/
+ *     SIGFPE/SIGBUS/SIGTRAP/Mach exc) via realhost.exc_actions (ux_handler).
+ * ============================================================================ */
+
+__attribute__((used, noinline))
+int cave_thread_raise_exception_c(void *thread, uint32_t exception,
+                                  uint32_t codeCnt, int64_t code0, int64_t code1) {
+    if (!thread) return 4; /* KERN_INVALID_ARGUMENT */
+    void *t_task = get_threadtask(thread);
+    if (!t_task || t_task != current_task()) return 5; /* KERN_FAILURE */
+    if (!proc_is_translated(current_proc())) return 5;
+    if (exception == 10u /* EXC_CRASH */ || exception > 13u) return 4;
+    int64_t codes[2] = { code0, code1 };
+    int kr = exception_deliver(thread, (int)exception, codes, codeCnt,
+                               k_realhost + 0x138, k_realhost);
+    if (kr == 0) {
+        kr = thread_resume(thread);
+    }
+    return kr;
+}
+
+/* MIG stub matching _Xthread_raise_exception (InHeadP=x0, InBody=x1, OutHeadP=x3, OutBody=x4). */
+__attribute__((naked)) void cave_Xthread_raise_exception(void) {
+    __asm__ volatile(
+        "ldr    w8, [x0]\n"
+        "tbnz   w8, #31, .Lmig_bad_args\n"
+        "ldr    w8, [x0, #4]\n"
+        "cmp    w8, #0x40\n"
+        "b.ne   .Lmig_bad_args\n"
+        "pacibsp\n"
+        "stp    x22, x21, [sp, #-0x30]!\n"
+        "stp    x20, x19, [sp, #0x10]\n"
+        "stp    x29, x30, [sp, #0x20]\n"
+        "add    x29, sp, #0x20\n"
+        "ldr    x0, [x0, #8]\n"
+        "mov    x20, x4\n"
+        "mov    x21, x1\n"
+        "bl     convert_port_to_thread\n"
+        "mov    x19, x0\n"
+        "ldp    w1, w2, [x21, #8]\n"
+        "ldp    x3, x4, [x21, #0x10]\n"
+        "bl     cave_thread_raise_exception_c\n"
+        "str    w0, [x20, #8]\n"
+        "mov    x0, x19\n"
+        "cbz    x0, 1f\n"
+        "bl     thread_deallocate\n"
+    "1:\n"
+        "adrp   x8, k_NDR_record\n"
+        "ldr    x8, [x8, :lo12:k_NDR_record]\n"
+        "str    x8, [x20]\n"
+        "ldp    x29, x30, [sp, #0x20]\n"
+        "ldp    x20, x19, [sp, #0x10]\n"
+        "ldp    x22, x21, [sp], #0x30\n"
+        "autibsp\n"
+        "ret\n"
+    ".Lmig_bad_args:\n"
+        "mov    w8, #-0x130\n"          /* MIG_BAD_ARGUMENTS (-304) */
+        "str    w8, [x3, #0x28]\n"
+        "adrp   x8, k_NDR_record\n"
+        "ldr    x8, [x8, :lo12:k_NDR_record]\n"
+        "str    x8, [x3, #0x20]\n"
+        "ret\n"
+    );
+}
+
+/* ============================================================================
+ * 12. Unified in-kernel macOS -> iPadOS IOSurface & IOGPU selector & userclient
+ *     ABI bridge for BOTH arm64e and Rosetta 2 (x86_64) tasks — single source of
+ *     truth with zero IOSurface/IOGPU dyld_shared_cache patching.
+ * ============================================================================ */
+
+/* Returns (1ULL<<32)|kr if short-circuited, else mapped selector in low 32 bits. */
+__attribute__((used, noinline))
+uint64_t cave_iosurface_map_sel_c(uint32_t sel) {
+    if (sel < 0x2Bu) return sel;
+    if (sel == 0x2Bu) return (1ULL << 32) | 0u;  /* macOS-only sel #43 -> KERN_SUCCESS */
+    if (sel == 0x2Cu) return (1ULL << 32) | 1u;  /* macOS-only sel #44 -> skip */
+    if (sel == 0x2Du) return 0x2Bu;
+    if (sel == 0x2Eu) return (1ULL << 32) | 1u;  /* macOS-only sel #46 -> skip */
+    if (sel == 0x2Fu) return 0x2Cu;
+    if (sel >= 0x31u && sel <= 0x37u) return sel - 3u;
+    if (sel == 0x39u) return 0x36u;
+    if (sel == 0x3Du) return 0x3Au;
+    return sel;
+}
+
+__attribute__((naked)) void cave_iosurface_ext_method(void) {
+    __asm__ volatile(
+        "pacibsp\n"
+        "stp    x29, x30, [sp, #-0x50]!\n"
+        "stp    x0, x1, [sp, #0x10]\n"
+        "stp    x2, x3, [sp, #0x20]\n"
+        "stp    x4, x5, [sp, #0x30]\n"
+        "stp    x6, x7, [sp, #0x40]\n"
+        "mov    w0, w1\n"
+        "bl     cave_iosurface_map_sel_c\n"
+        "tbnz   x0, #32, 1f\n"
+        "mov    w8, w0\n"
+        "ldp    x0, x1, [sp, #0x10]\n"
+        "mov    w1, w8\n"
+        "ldp    x2, x3, [sp, #0x20]\n"
+        "ldp    x4, x5, [sp, #0x30]\n"
+        "ldp    x6, x7, [sp, #0x40]\n"
+        "ldp    x29, x30, [sp], #0x50\n"
+        "autibsp\n"
+        "adrp   x8, k_iosurface_table_page\n"
+        "b      k_iosurface_ext_resume\n"
+    "1:\n"
+        "mov    w0, w0\n"
+        "ldp    x29, x30, [sp], #0x50\n"
+        "retab\n"
+    );
+}
+
+__attribute__((used, noinline))
+uint64_t cave_iogpu_map_sel_c(uint32_t sel, void *args) {
+    if (sel == 3u) {
+        /* macOS-only _IOGPUDeviceGetSurfaceInfo: zero 16-byte structureOutput & return 0 */
+        if (args) {
+            uint8_t *out = *(uint8_t **)((uint8_t *)args + 0x58);
+            uint32_t osz = *(uint32_t *)((uint8_t *)args + 0x60);
+            if (out && osz >= 16u) {
+                for (uint32_t i = 0; i < 16u; i++) out[i] = 0;
+            }
+        }
+        return (1ULL << 32) | 0u;
+    }
+    if (sel >= 0x04u && sel <= 0x09u) return sel - 1u;
+    if (sel >= 0x0Eu && sel <= 0x11u) return sel - 2u;
+    if ((sel >= 0x15u && sel <= 0x19u) || (sel >= 0x1Bu && sel <= 0x23u) ||
+        (sel >= 0x25u && sel <= 0x3Bu)) {
+        return sel - 4u;
+    }
+    return sel;
+}
+
+__attribute__((naked)) void cave_iogpu_ext_method(void) {
+    __asm__ volatile(
+        "pacibsp\n"
+        "stp    x29, x30, [sp, #-0x50]!\n"
+        "stp    x0, x1, [sp, #0x10]\n"
+        "stp    x2, x3, [sp, #0x20]\n"
+        "stp    x4, x5, [sp, #0x30]\n"
+        "stp    x6, x7, [sp, #0x40]\n"
+        "mov    w0, w1\n"
+        "mov    x1, x2\n"
+        "bl     cave_iogpu_map_sel_c\n"
+        "tbnz   x0, #32, 1f\n"
+        "mov    w9, w0\n"
+        "ldp    x0, x1, [sp, #0x10]\n"
+        "mov    w1, w9\n"
+        "ldp    x2, x3, [sp, #0x20]\n"
+        "ldp    x4, x5, [sp, #0x30]\n"
+        "ldp    x6, x7, [sp, #0x40]\n"
+        "ldp    x29, x30, [sp], #0x50\n"
+        "autibsp\n"
+        "mov    w8, #0x2c2\n"
+        "b      k_iogpu_ext_resume\n"
+    "1:\n"
+        "mov    w0, w0\n"
+        "ldp    x29, x30, [sp], #0x50\n"
+        "retab\n"
+    );
+}
+
+/* Accept macOS IOGPUDeviceCreateWithOptions userclient type=5 (bit 2 set) -> iPadOS type=1. */
+__attribute__((naked)) void cave_iogpu_new_user_client_type(void) {
+    __asm__ volatile(
+        "and    w9, w9, #0xfffffffb\n"
+        "cmp    w9, #1\n"
+        "b      k_iogpu_nuc_resume\n"
     );
 }

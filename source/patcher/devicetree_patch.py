@@ -141,6 +141,7 @@ def patch_devicetree_for_macos(
     vm_spec: str | None = None,
     enable_aop: bool = False,
     enable_macaudio: bool = False,
+    rw_system: bool = True,
 ) -> list[str]:
     """Apply macOS DeviceTree mutations onto an iPadOS ADT."""
     raw = Path(in_path).read_bytes()
@@ -285,7 +286,10 @@ def patch_devicetree_for_macos(
     asmb = chosen.ensure_child("asmb")
     asmb.set_prop("lp-sip0", struct.pack("<Q", 0x7EF))  # SIP disabled (bit 0x10 cleared)
     asmb.set_prop("lp-sip1", struct.pack("<Q", 1))      # CSR_ALLOW_UNAUTHENTICATED_ROOT (0x800) -> 0xfef total
-    changes.append("/chosen/asmb/lp-sip0 = 0x7ef, lp-sip1 = 1")
+    asmb.set_prop("lp-sip2", struct.pack("<I", 1))      # uint32: boot-arg filtering disabled (matches custom boot-args)
+    asmb.set_prop("lp-sip3", struct.pack("<I", 1))      # uint32: CTRR/KTRR enforcement disabled (Permissive Security)
+    asmb.set_prop("lp-smb1", struct.pack("<I", 1))      # uint32: Permissive Security (AppleImage4 & csrutil expect 4B!)
+    changes.append("/chosen/asmb/lp-sip0=0x7ef, lp-sip1..3=1, lp-smb1=1 (Permissive, SIP disabled)")
 
     if enable_aop:
         aop_nub = root.resolve("/arm-io/aop/iop-aop-nub")
@@ -363,12 +367,13 @@ def patch_devicetree_for_macos(
             kept = []
             for entry in fstab.children:
                 if entry.name == "system-vol":
+                    fs_type = "rw" if rw_system else "ro"
                     entry.set_prop("vol.fs_spec", system_spec.encode("ascii") + b"\x00")
                     entry.set_prop("vol.fs_file", b"/\x00")
-                    entry.set_prop("vol.fs_type", b"ro\x00")
+                    entry.set_prop("vol.fs_type", fs_type.encode("ascii") + b"\x00")
                     entry.set_prop("vol.fs_mntopts", b"\x00")
                     kept.append(entry)
-                    changes.append(f"/filesystems/fstab/system-vol -> / (ro, spec={system_spec})")
+                    changes.append(f"/filesystems/fstab/system-vol -> / ({fs_type}, spec={system_spec})")
                 elif entry.name == "data-vol":
                     entry.set_prop("vol.fs_spec", data_spec.encode("ascii") + b"\x00")
                     entry.set_prop("vol.fs_file", b"/System/Volumes/Data\x00")

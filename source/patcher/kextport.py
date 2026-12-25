@@ -359,7 +359,9 @@ def _prepare_kext(
                 "_syncbag_entropy_bump",
                 "_get_session_uid",
                 "_match_iokit_registry_entry_byname",
+                "_sb_evaluate",
                 "_hook_proc_notify_exec_complete",
+                "__ZN10BootPolicy14sendSEPCommandEPvmS0_Pjb",
             ):  # exported / external (or targeted stub)
                 exports[nm] = va
 
@@ -785,6 +787,7 @@ def _emit_stub_cave(
     symbols: dict[str, int] | None = None,
     sandbox_iokit_match_targets: tuple[int, int, int] | None = None,
     sandbox_superclass_targets: tuple[int, int] | None = None,
+    sandbox_eval_resume_va: int | None = None,
 ) -> tuple[bytes, dict[str, int]]:
     """Emit tiny ARM64e stub functions for macOS KPIs absent from iPadOS (CONFIG_CSR=0, AVP, QUOTA=0, etc.)."""
     insns: list[int] = []
@@ -1156,6 +1159,37 @@ def _emit_stub_cave(
             else:
                 raise ValueError(f"Unknown op {op}")
         insns.extend(s_words)
+
+    # Sandbox _sb_evaluate+4 hook: allow mach-lookup for "com.macosonipad.agx_metal_proxy"
+    # under EVERY Seatbelt profile (including custom Chromium/Electron/Firefox/WebKit GPU
+    # sandboxes that do not include system.sb), matching Metal IOAccelDevice2 availability.
+    if sandbox_eval_resume_va is not None:
+        p_base = cave_va + len(insns) * 4
+        syms["__sandbox_allow_agx_proxy_hook"] = p_base
+        # 16 instructions + 8 words ("com.macosonipad.agx_metal_proxy\0", 32 bytes exact)
+        # idx 0..13: fast check; idx 14: miss (pacibsp); idx 15: b sandbox_eval_resume_va; idx 16..23: literal
+        svc_bytes = b"com.macosonipad.agx_metal_proxy\x00"
+        assert len(svc_bytes) == 32
+        p_words = [
+            0xB4000002 | ((14 - 0) << 5),   #  0: cbz  x2, miss
+            0x39400048,                     #  1: ldrb w8, [x2]
+            0x71001D1F,                     #  2: cmp  w8, #7 (GLOBAL_NAME filter)
+            0x54000001 | ((14 - 3) << 5),   #  3: b.ne miss
+            0xF9406448,                     #  4: ldr  x8, [x2, #0xc8]
+            0xB4000008 | ((14 - 5) << 5),   #  5: cbz  x8, miss
+            0x10000009 | (((16 - 6) * 4 >> 2) << 5),  #  6: adr  x9, str_lit (+40 bytes)
+            0x3840150A,                     #  7: ldrb w10, [x8], #1  (loop)
+            0x3840152B,                     #  8: ldrb w11, [x9], #1
+            0x6B0B015F,                     #  9: cmp  w10, w11
+            0x54000001 | ((14 - 10) << 5),  # 10: b.ne miss
+            0x3500000A | (((7 - 11) & 0x7FFFF) << 5), # 11: cbnz w10, loop
+            0xD2800000,                     # 12: mov  x0, #0 (SB_RESULT_ALLOW)
+            0xD65F03C0,                     # 13: ret
+            0xD503237F,                     # 14: pacibsp (miss)
+            _encode_b(p_base + 15 * 4, sandbox_eval_resume_va, link=False),  # 15: b _sb_evaluate+8
+        ]
+        p_words.extend(struct.unpack("<8I", svc_bytes))
+        insns.extend(p_words)
 
     # AppleVirtualPlatformSealedRegisters::metaClassE -> zero slot in data_stub_va
     syms["__ZN35AppleVirtualPlatformSealedRegisters9metaClassE"] = data_stub_va
@@ -1726,9 +1760,13 @@ def port_kexts(
     sb_iokit_targets: tuple[int, int, int] | None = None
     sb_superclass_targets: tuple[int, int] | None = None
     sb_ms_hook_orig: int | None = None
+    sb_eval_resume_va: int | None = None
     sb_pk = next((p for p in prepared if p.name == "Sandbox"), None)
     if sb_pk is not None:
         sb_e_vm, _sb_e_vs, sb_e_fo, _sb_e_fs = sb_pk.segs["__TEXT_EXEC"]
+        if "_sb_evaluate" in sb_pk.exports:
+            sb_ev_orig = sb_pk.exports["_sb_evaluate"]
+            sb_eval_resume_va = sb_pk.new_exec_va + (sb_ev_orig - sb_e_vm) + 8
         if "_match_iokit_registry_entry_byname" in sb_pk.exports:
             sb_mi_orig = sb_pk.exports["_match_iokit_registry_entry_byname"]
             sb_mi_va = sb_pk.new_exec_va + (sb_mi_orig - sb_e_vm)
@@ -1756,6 +1794,7 @@ def port_kexts(
         symbols=symbols,
         sandbox_iokit_match_targets=sb_iokit_targets,
         sandbox_superclass_targets=sb_superclass_targets,
+        sandbox_eval_resume_va=sb_eval_resume_va,
     )
     if len(stub_code) > stub_exec_sz:
         raise ValueError(f"Stub cave ({len(stub_code):#x}) exceeds reserved {stub_exec_sz:#x}")
@@ -2006,6 +2045,17 @@ def port_kexts(
                 struct.pack_into("<I", new_buf, ms_hook_fo, _encode_b(ms_hook_va, symbols["__sandbox_iokit_superclass_hook"], link=False))
                 if verbose:
                     print(f"[kextport] Sandbox: hooked match_superclasses @ {ms_hook_va:#x} -> {symbols['__sandbox_iokit_superclass_hook']:#x} (AGX/IOGPU -> IOAccelerator filter alias)")
+            # 1c) Hook _sb_evaluate+4 (`pacibsp`) to allow com.macosonipad.agx_metal_proxy under all Seatbelt profiles
+            if "_sb_evaluate" in pk.exports and "__sandbox_allow_agx_proxy_hook" in symbols:
+                ev_orig = pk.exports["_sb_evaluate"]
+                ev_hook_va = pk.new_exec_va + (ev_orig - e_vm) + 4
+                ev_hook_fo = dst_exec_fo + (ev_orig - e_vm) + 4
+                w_pac = struct.unpack_from("<I", new_buf, ev_hook_fo)[0]
+                if w_pac != 0xD503237F:
+                    raise LookupError(f"Sandbox: expected `pacibsp` at _sb_evaluate+4, got {w_pac:#010x}")
+                struct.pack_into("<I", new_buf, ev_hook_fo, _encode_b(ev_hook_va, symbols["__sandbox_allow_agx_proxy_hook"], link=False))
+                if verbose:
+                    print(f"[kextport] Sandbox: hooked _sb_evaluate+4 @ {ev_hook_va:#x} -> {symbols['__sandbox_allow_agx_proxy_hook']:#x} (allow agx_metal_proxy mach-lookup)")
             # 2) In _hook_proc_notify_exec_complete, don't kill PLATFORM_DRIVERKIT dexts if launched
             #    without a pre-assigned sandbox profile (matches iPadOS IOUserServer dext launch).
             if "_hook_proc_notify_exec_complete" in pk.exports:
@@ -2049,24 +2099,76 @@ def port_kexts(
             if verbose:
                 print(f"[kextport] Sandbox: patched _hook_cred_label_update_execve @ {pk.new_exec_va + b_off:#x} -> {pk.new_exec_va + clr_off:#x} (allow DriverKit unsandboxed exec)")
 
-        if pk.name == "Quarantine" and "__qtn_no_translocate_hook" in symbols:
-            # App translocation runs an app that was just downloaded from a nullfs mount. iPadOS has
-            # no nullfs, so such apps failed to open with error -36. The user space library learns
-            # the flags from this syscall only, so tell it that none of them needs translocation.
-            # The question at the first start does not change, nor does the attribute of the file,
-            # unless a program writes back the flags that it has read.
-            seq = (0xF94003F8, 0x91000AC1, 0xAA1403E0, 0xAA1803E2)  # ldr x24, [sp] ; add x1, x22, #2 ; mov x0, x20 ; mov x2, x24
-            hits = [
-                off
-                for off in range(0, e_copy - 16, 4)
-                if struct.unpack_from("<IIII", new_buf, dst_exec_fo + off) == seq
-            ]
-            if len(hits) != 1:
-                raise LookupError(f"Quarantine: expected 1 copyout of the info string, got {len(hits)}")
-            off = hits[0] + 8
-            struct.pack_into("<I", new_buf, dst_exec_fo + off, _encode_b(pk.new_exec_va + off, symbols["__qtn_no_translocate_hook"], link=True))
+        # App translocation now runs natively via real in-kernel nullfs
+        # (registered in kernel_patches.py::patch_nullfs_and_nvram_boot_args),
+        # so Quarantine keeps full stock macOS translocation behavior.
+
+        if pk.name == "BootPolicy":
+            # Redirect BootPolicy::sendSEPCommand(this, inBuf, inLen, outBuf, outLen, lock)
+            # to a self-contained read-only pure-GPR ABI shim (188 B inside the 748 B function)
+            # so libbootpolicy clients (bputil, kernelmanagerd, syspolicyd, mobileassetd,
+            # softwareupdated) talk to a real BootPolicy IOService/BootPolicyUserClient without
+            # depending on Mac-only SEP LocalPolicy endpoints or NVRAM writes.
+            sep_cmd_sym = "__ZN10BootPolicy14sendSEPCommandEPvmS0_Pjb"
+            if sep_cmd_sym not in pk.exports:
+                raise LookupError(f"BootPolicy: missing {sep_cmd_sym}")
+            bp_fo = dst_exec_fo + (pk.exports[sep_cmd_sym] - e_vm)
+            bp_shim = (
+                0xD503245F,  # bti c
+                0x52805840,  # mov w0, #0x2c2
+                0x72BC0000,  # movk w0, #0xe000, lsl #16 (kIOReturnBadArgument)
+                0xB4000561,  # cbz x1, ret
+                0xF100805F,  # cmp x2, #0x20
+                0x54000523,  # b.lo ret
+                0xB4000503,  # cbz x3, ret
+                0xB40004E4,  # cbz x4, ret
+                0xB9400088,  # ldr w8, [x4] (cap)
+                0x7100811F,  # cmp w8, #0x20
+                0x54000483,  # b.lo ret
+                0xB9400429,  # ldr w9, [x1, #4] (cmd)
+                0xA9017C7F,  # stp xzr, xzr, [x3, #0x10]
+                0xA9007C7F,  # stp xzr, xzr, [x3]
+                0x528E4D0A,  # mov w10, #0x7268
+                0x72A84A0A,  # movk w10, #0x4250, lsl #16 ("BPrh")
+                0xB900006A,  # str w10, [x3]
+                0x51003929,  # sub w9, w9, #0xe
+                0x7100D53F,  # cmp w9, #0x35
+                0x540002C8,  # b.hi enotsup
+                0x5280002A,  # mov w10, #1
+                0x9AC9214A,  # lsl x10, x10, x9
+                0xF240095F,  # tst x10, #7 (cmds 0x0e, 0x0f, 0x10: blessed nonces)
+                0x54000161,  # b.ne nonce_48
+                0x5280002A,  # mov w10, #1
+                0x9AC92149,  # lsl x9, x10, x9
+                0xD2E0046A,  # mov x10, #0x23000000000000 (cmds 0x3e, 0x3f, 0x43)
+                0xEA0A013F,  # tst x9, x10
+                0x540001A0,  # b.eq enotsup
+                0x7100911F,  # cmp w8, #0x24
+                0x54000203,  # b.lo ret
+                0xB900207F,  # str wzr, [x3, #0x20] (os_type=0 macOS / override=0 / not paired)
+                0x52800488,  # mov w8, #0x24
+                0x1400000B,  # b ok
+                0x7101411F,  # nonce_48: cmp w8, #0x50
+                0x54000163,  # b.lo ret
+                0xA9047C7F,  # stp xzr, xzr, [x3, #0x40]
+                0xA9037C7F,  # stp xzr, xzr, [x3, #0x30]
+                0x52800A08,  # mov w8, #0x50
+                0xA9027C7F,  # stp xzr, xzr, [x3, #0x20]
+                0x14000004,  # b ok
+                0x528005A8,  # enotsup: mov w8, #45 (ENOTSUP)
+                0xB9000468,  # str w8, [x3, #4]
+                0x52800408,  # mov w8, #0x20
+                0x52800000,  # ok: mov w0, #0 (kIOReturnSuccess)
+                0xB9000088,  # str w8, [x4]
+                0xD65F03C0,  # ret
+            )
+            struct.pack_into(f"<{len(bp_shim)}I", new_buf, bp_fo, *bp_shim)
             if verbose:
-                print(f"[kextport] Quarantine: no app translocation (hook @ {pk.new_exec_va + off:#x})")
+                print(
+                    f"[kextport] BootPolicy: shimmed {sep_cmd_sym} @ "
+                    f"{pk.new_exec_va + (pk.exports[sep_cmd_sym] - e_vm):#x} "
+                    f"({len(bp_shim) * 4} B read-only permissive ABI shim)"
+                )
 
         if pk.name == "AppleVPKeyStore":
             def _vpks_fo(sym_nm: str) -> int:

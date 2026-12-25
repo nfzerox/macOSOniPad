@@ -178,11 +178,15 @@ static int g_rotate_deg = 270; /* default landscapeRight (270 deg) */
 static bool g_verbose = false;
 static uint16_t g_last_x = 16384;
 static uint16_t g_last_y = 16384;
+static uint16_t g_last_sent_x = 0xFFFFu;
+static uint16_t g_last_sent_y = 0xFFFFu;
 static bool g_in_range = false;
 static bool g_tip_down = false;
 static bool g_barrel_down = false;
 static bool g_low_threshold_ok = false;
 static uint64_t g_event_count = 0;
+static uint64_t g_diag_stroke_logs = 0;
+static uint64_t g_diag_hover_logs = 0;
 static uint64_t g_max_ts = 0;
 static uint64_t g_last_send_ns = 0;
 static uint64_t g_tip_watchdog_gen = 0;
@@ -324,6 +328,10 @@ static void send_pen_report(bool in_range, bool tip, bool barrel,
 
     if (ts == 0) ts = mach_absolute_time();
     IOHIDUserDeviceHandleReportWithTimeStamp(g_dev, ts, (const uint8_t *)&rpt, sizeof(rpt));
+    if (in_range) {
+        g_last_sent_x = x;
+        g_last_sent_y = y;
+    }
 }
 
 static bool configure_virtual_pen_threshold(int max_attempts);
@@ -365,13 +373,26 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
      */
     if (!tip) {
         if (g_tip_down || g_in_range) {
+            if (g_diag_stroke_logs < 12) {
+                fprintf(stderr, "[pencil_bridge] stroke UP #%llu x=%u y=%u (rng=%ld tch=%ld p=%.3f)\n",
+                        (unsigned long long)g_event_count, g_last_x, g_last_y,
+                        (long)range, (long)touching, pressure);
+                fflush(stderr);
+                g_diag_stroke_logs++;
+            }
             send_pen_report(true, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks);
-            send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks + 100);
+            send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks + 1);
             g_tip_down = false;
             g_in_range = false;
             g_barrel_down = false;
             g_last_send_ns = now_ns;
             schedule_finger_touch_restore();
+        } else if (range != 0 && g_event_count == 0 && g_diag_hover_logs < 8) {
+            fprintf(stderr, "[pencil_bridge] hover-only #%llu rng=%ld tch=%ld raw=(%.4f,%.4f) p=%.4f ble=%.2f\n",
+                    (unsigned long long)g_diag_hover_logs, (long)range, (long)touching,
+                    raw_x, raw_y, pressure, g_ble_force_grams);
+            fflush(stderr);
+            g_diag_hover_logs++;
         }
         return;
     }
@@ -415,12 +436,11 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     }
 
     /*
-     * AppleUserHIDEventDriver enforces a 75% (12288/16384) TipPressure threshold
+     * WindowServer/SkyLight enforces a 75% (12288/16384) TipPressure threshold
      * before synthesizing LeftMouseDown from a HID Pen report (even when
-     * DigitizerTipThreshold is written to HIDEventServiceProperties via
-     * IOHIDServiceClientSetProperty). Always map active tip-down strokes onto
-     * [12500..16384] so every light tap and drag registers LeftMouseDown
-     * immediately while still preserving pressure variation across the stroke.
+     * DigitizerTipThreshold is lowered to 1 on the HID service). Map active
+     * tip-down strokes onto [13108..16384] (80%..100%) so every light tap and
+     * drag registers LeftMouseDown immediately while preserving pressure range.
      */
     double norm = 0.25;
     if (pressure > 1.0) {
@@ -428,7 +448,7 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     } else if (pressure > 0.001) {
         norm = clamp01(pressure);
     }
-    double floor_p = 12500.0;
+    double floor_p = 13108.0;
     uint16_t up = (uint16_t)llround(floor_p + norm * (16384.0 - floor_p));
 
     int8_t itx = clamp_deg(rtx);
@@ -444,14 +464,26 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     }
 
     /*
-     * On stroke start (tip false->true), move cursor to the exact touch-down
-     * point via a hover-in-range frame first, then assert tip-down with a 1-LSB
-     * (~0.03 px) nudge so LeftMouseDown fires immediately at the new location
-     * without dragging from the previous stroke's lift-off coordinate.
+     * On stroke start (tip false->true), emit tip-down directly in a single
+     * report rather than a paired hover+tip burst (where dropping/coalescing
+     * the second report moves the cursor to the hover location without clicking).
+     * Because AppleUserHIDEventDriver omits the Position bit (0x4) — causing
+     * SkyLight to drop LeftMouseDown — if X/Y match the last in-range report,
+     * nudge X by 1 LSB (~0.03 px) whenever (ux, uy) equals (g_last_sent_x, g_last_sent_y).
      */
     if (!g_tip_down) {
-        send_pen_report(true, false, false, ux, uy, 0, itx, ity, now_ticks);
-        send_pen_report(true, true, barrel, (uint16_t)(ux ^ 1u), uy, up, itx, ity, now_ticks + 100);
+        uint16_t send_x = ux;
+        if (send_x == g_last_sent_x && uy == g_last_sent_y) {
+            send_x ^= 1u;
+        }
+        if (g_diag_stroke_logs < 12) {
+            fprintf(stderr, "[pencil_bridge] stroke DOWN #%llu (%u,%u)->(%u,%u) p=%.3f->%u ble=%.2f\n",
+                    (unsigned long long)g_event_count, ux, uy, send_x, uy,
+                    pressure, up, g_ble_force_grams);
+            fflush(stderr);
+            g_diag_stroke_logs++;
+        }
+        send_pen_report(true, true, barrel, send_x, uy, up, itx, ity, now_ticks);
     } else {
         send_pen_report(true, true, barrel, ux, uy, up, itx, ity, now_ticks);
     }

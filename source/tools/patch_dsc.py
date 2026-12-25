@@ -9,16 +9,9 @@ and writes the updated 20-byte cdhashes for TrustCache v2 merging:
   1. libsystem_platform.dylib (subcache .01):
        Replace _OSAtomicFifoEnqueue & _OSAtomicFifoDequeue with self-contained per-queue
        ldaxr/stlxr spinlocks (68 B / 72 B) so iPadOS commpage_pfz_base == 0 never aborts.
-  2. IOSurface.framework (subcache .01):
-       Shift 12 IOSurfaceRootUserClient selectors (macOS -> iPadOS) and neutralize 3 macOS-only
-       GPU-policy/origin calls (#43, #44, #46).
-  3. IOGPU.framework (subcache .05):
-       - _IOGPUDeviceCreateWithOptions: mov w8, #5 -> mov w8, #1 (clear bit 4)
-       - _IOGPUDeviceGetSurfaceInfo: zero 16-byte out struct & return 0 (macOS-only sel 3)
-       - All 47 IOGPUDeviceUserClient selectors (macOS -> iPadOS)
-  4. IOAccelerator.framework (subcache .05):
-       - All 12 IOAccelDeviceUserClient / IOAccelSharedUserClient selectors (macOS -> iPadOS)
-  5. libobjc.A.dylib + libswiftCore.dylib (subcache .01):
+  (IOSurface, IOGPU, and IOGPU::newUserClient macOS -> iPadOS selector/type translation is
+   handled uniformly in-kernel for both arm64e and x86_64, leaving subcache .05 stock Apple.)
+  2. libobjc.A.dylib + libswiftCore.dylib (subcache .01):
        - Narrow 47-bit ISA_MASK (#0x7ffffffffff8) -> 43-bit (#0x7fffffffff8) for A12/A13 T0SZ=21.
   6. SkyLight.framework (subcache .01):
        - _WSInitialize: tolerate missing legacy IOHIDSystem without -virtualonly (skip
@@ -148,93 +141,7 @@ FIFO_DEQUEUE_WORDS = [
     0xD65F03C0,  # ret
 ]
 
-# Dynamic per-function selector maps: (function_name, mac_sel, ipad_sel)
-IOSURFACE_SELECTORS: list[tuple[str, int, int]] = [
-    ("_IOSurfaceClientInitDetachModeCode", 0x2D, 0x2B),
-    ("_IOSurfaceClientSetDetachModeCode", 0x2D, 0x2B),
-    ("_IOSurfaceClientSetOwnershipIdentity", 0x2F, 0x2C),
-    ("-[IOSurfaceMemoryPool initWithProperties:]", 0x31, 0x2E),
-    ("-[IOSurfaceMemoryPool ensureMemory:]", 0x32, 0x2F),
-    ("-[IOSurfaceMemoryPool flush:]", 0x33, 0x30),
-    ("-[IOSurfaceMemoryPool copyDebugInfo]", 0x34, 0x31),
-    ("_IOSurfaceClientSetDataProperty", 0x35, 0x32),
-    ("_IOSurfaceClientGetDataProperty", 0x36, 0x33),
-    ("_IOSurfaceClientClearDataProperties", 0x37, 0x34),
-    ("_IOSurfaceClientSetCoreVideoBridgedKeys", 0x39, 0x36),
-    ("_IOSurfaceClientQueryTransactionList", 0x3D, 0x3A),
-]
-
-IOSURFACE_MACONLY_BLS: list[tuple[str, int, int]] = [
-    # (func, mac_sel_loaded_before_bl, replacement_insn)
-    ("____ioSurfaceConnectInternal_block_invoke", 0x2C, 0x52800020),  # sel #44 -> mov w0, #1
-    ("____ioSurfaceConnectInternal_block_invoke", 0x2B, 0x52800000),  # sel #43 -> mov w0, #0
-    ("_IOSurfaceClientSetImageOriginAndExtents", 0x2E, 0x52800020),   # sel #46 -> mov w0, #1
-]
-
-IOGPU_SELECTORS: list[tuple[str, int, int]] = [
-    ("_IOGPUDeviceGetCurrentTraceFilter", 0x04, 0x03),
-    ("_IOGPUDeviceCreateWithOptions", 0x05, 0x04),
-    ("_IOGPUDeviceGetNextGlobalTraceID", 0x06, 0x05),
-    ("_IOGPUCommandQueueCreate", 0x07, 0x06),
-    ("_ioGPUCommandQueueFinalize", 0x08, 0x07),
-    ("_IOGPUResourceCreate", 0x09, 0x08),
-    ("_IOGPUDeviceCreateDeviceShmem", 0x0E, 0x0C),
-    ("_IOGPUDeviceDestroyDeviceShmem", 0x0F, 0x0D),
-    ("_IOGPUNotificationQueueCreate", 0x10, 0x0E),
-    ("_ioGPUNotificationQueueFinalize", 0x11, 0x0F),
-    ("-[IOGPUMTLFence initWithDevice:]", 0x15, 0x11),
-    ("-[IOGPUMTLFence dealloc]", 0x16, 0x12),
-    ("-[IOGPUMTLEvent initWithDeviceRef:options:]", 0x17, 0x13),
-    ("-[IOGPUMTLEvent dealloc]", 0x18, 0x14),
-    ("_IOGPUDeviceGetMemoryData", 0x19, 0x15),
-    ("_IOGPUDeviceGetAllocatedSize", 0x1B, 0x17),
-    ("_IOGPUCommandQueueCreate", 0x1C, 0x18),
-    ("_IOGPUCommandQueueSubmitCommandBuffers", 0x1D, 0x19),
-    ("_IOGPUCommandQueueSetPriorityAndBackground", 0x1E, 0x1A),
-    ("_IOGPUCommandQueueSetQualityOfService", 0x1F, 0x1B),
-    ("-[IOGPUMTLLateEvalEvent initWithDevice:]", 0x20, 0x1C),
-    ("-[IOGPUMTLLateEvalEvent dealloc]", 0x21, 0x1D),
-    ("-[IOGPUMTLLateEvalEvent setSignaledValue:]", 0x22, 0x1E),
-    ("-[IOGPUMTLLateEvalEvent signaledValue]", 0x23, 0x1F),
-    ("_IOGPUDeviceSetAppGPURole", 0x25, 0x21),
-    ("_IOGPUDeviceGetAppGPURole", 0x26, 0x22),
-    ("_IOGPUResourceSetOwnerIdentity", 0x27, 0x23),
-    ("_IOGPUResourceCreateIOSurface", 0x28, 0x24),
-    ("_IOGPUResourceDetachBacking", 0x29, 0x25),
-    ("_IOGPUResourceReplaceBackingWithBytes", 0x2A, 0x26),
-    ("_IOGPUResourceReplaceBackingWithRanges", 0x2B, 0x27),
-    ("_IOGPUDeviceCreateVNIODesc", 0x2C, 0x28),
-    ("_IOGPUDeviceDestroyVNIODesc", 0x2D, 0x29),
-    ("_IOGPUIOCommandQueueCreate", 0x2E, 0x2A),
-    ("_ioGPUIOCommandQueueFinalize", 0x2F, 0x2B),
-    ("_IOGPUIOCommandQueueCreate", 0x30, 0x2C),
-    ("_IOGPUIOCommandQueueSubmitIOCommands", 0x31, 0x2D),
-    ("_IOGPUIOCommandQueueCreateIOCommandBuffer", 0x32, 0x2E),
-    ("_IOGPUIOCommandQueueDestroyIOCommandBuffer", 0x33, 0x2F),
-    ("_IOGPUIOCommandQueueTryCancelIOCommandBuffer", 0x34, 0x30),
-    ("_IOGPUIOCommandQueuePerformIO", 0x35, 0x31),
-    ("_IOGPUIOCommandQueueIOCommandBufferComplete", 0x36, 0x32),
-    ("_IOGPUIOCommandQueueIOCommandBufferBarrierComplete", 0x37, 0x33),
-    ("_IOGPUResourceGroupUpdateResources", 0x38, 0x34),
-    ("_IOGPUResourceGroupUpdateResources", 0x39, 0x35),
-    ("_IOGPUDeviceCreateDeviceAssertion", 0x3A, 0x36),
-    ("_IOGPUDevicePerformMapping", 0x3B, 0x37),
-]
-
-IOACCEL_SELECTORS: list[tuple[str, int, int]] = [
-    ("_IOAccelDeviceGetCurrentTraceFilter", 0x06, 0x04),
-    ("_IOAccelDeviceGetNextGlobalTraceID", 0x08, 0x06),
-    ("_IOAccelDeviceCreateWithAPIProperty", 0x09, 0x07),
-    ("_IOAccelDeviceCreateWithAPIProperty", 0x07, 0x05),
-    ("_IOAccelSharedCreate", 0x09, 0x07),
-    ("_IOAccelSharedCreateDeviceShmem", 0x07, 0x05),
-    ("_IOAccelSharedDestroyDeviceShmem", 0x08, 0x06),
-    ("_IOAccelSharedAllocateFenceMemory", 0x0C, 0x08),
-    ("-[IOAccelMTLEvent initWithShared:options:]", 0x0D, 0x09),
-    ("-[IOAccelMTLEvent dealloc]", 0x0E, 0x0A),
-    ("_IOAccelSharedGetMemoryData", 0x0F, 0x0B),
-    ("_IOAccelSharedGetAllocatedSize", 0x13, 0x0D),
-]
+# (IOSurface / IOGPU / IOAccelerator selector tables removed — unified in-kernel in rosetta_cave.c)
 
 
 def _parse_subcache_mappings(path: Path) -> tuple[list[tuple[int, int, int]], int, int]:
@@ -573,71 +480,10 @@ def patch_dsc_dir(
                 print(f"  [OK] {name:24s} @ {va:#x} ({len(words) * 4} B per-queue spinlock)")
             mark_dirty(p, foff, len(words) * 4)
 
-        # 2. IOSurface.framework: 12 shifted selectors + 3 macOS-only BL neutralizations
-        iso_funcs = _disasm_dsc_image(ref, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", ipsw)
-        iso_used: set[int] = set()
-        for fn_name, mac_sel, ipad_sel in IOSURFACE_SELECTORS:
-            va = _find_mov_w1_in_func(iso_funcs, fn_name, mac_sel, fallback_sel=ipad_sel, exclude_vas=iso_used)
-            iso_used.add(va)
-            patch_u32_va(va, enc_movz_w(1, mac_sel), enc_movz_w(1, ipad_sel), fn_name)
-        print(f"  [OK] Patched all {len(IOSURFACE_SELECTORS)} IOSurfaceRootUserClient selectors")
-        for fn_name, mac_sel, repl in IOSURFACE_MACONLY_BLS:
-            va = _find_bl_after_mov_w1(iso_funcs, fn_name, mac_sel)
-            patch_u32_va(va, None, repl, f"{fn_name} (sel {mac_sel})", bl_ok=True)
-        print(f"  [OK] Neutralized {len(IOSURFACE_MACONLY_BLS)} macOS-only IOSurfaceRootUserClient calls")
+        # IOSurface + IOGPU selector/type translation is handled uniformly in-kernel
+        # (rosetta_cave.c) for both arm64e and x86_64, so subcache .05 stays pristine stock Apple.
 
-        # 3. IOGPU.framework: type bit-4, GetSurfaceInfo, and 47 shifted selectors
-        iogpu_funcs = _disasm_dsc_image(ref, "/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU", ipsw)
-        cwo_insns = iogpu_funcs["_IOGPUDeviceCreateWithOptions"]
-        cwo_hits = [va for va, t in cwo_insns if t in ("mov\tw8, #0x5", "mov\tw8, #0x1")]
-        if not cwo_hits:
-            raise LookupError("Could not find `mov w8, #0x5/#0x1` in _IOGPUDeviceCreateWithOptions")
-        # First `mov w8, #0x5` (or already-patched #0x1 at the same prologue offset before IOServiceOpen)
-        cwo_va = next((va for va, t in cwo_insns if t == "mov\tw8, #0x5"), cwo_hits[0])
-        patch_u32_va(cwo_va, enc_movz_w(8, 5), enc_movz_w(8, 1), "_IOGPUDeviceCreateWithOptions")
-        print(f"  [OK] _IOGPUDeviceCreateWithOptions @ {cwo_va:#x}: type 5 -> 1")
-
-        gsi_insns = iogpu_funcs["_IOGPUDeviceGetSurfaceInfo"]
-        gsi_va = None
-        for idx in range(len(gsi_insns) - 2):
-            t0, t1, t2 = gsi_insns[idx][1], gsi_insns[idx + 1][1], gsi_insns[idx + 2][1]
-            if (t0 == "mov\tx6, #0x0" and t1 == "mov\tx7, #0x0" and t2.startswith("bl\t")) or (
-                t0.startswith("cbz\tx19") and t1 == "stp\txzr, xzr, [x19]"
-            ):
-                gsi_va = gsi_insns[idx][0]
-                break
-        if gsi_va is None:
-            raise LookupError("Could not find IOConnectCallMethod inside _IOGPUDeviceGetSurfaceInfo")
-        p_gsi, foff_gsi = _locate_va(subcaches, gsi_va)
-        f_gsi = get_fh(p_gsi)
-        f_gsi.seek(foff_gsi)
-        w0, w1, w2 = struct.unpack("<III", f_gsi.read(12))
-        repl_si = (0xB4000053, 0xA9007E7F, 0x52800000)
-        if (w0, w1, w2) != repl_si:
-            if w0 != 0xD2800006 or w1 != 0xD2800007 or (w2 & 0xFC000000) != 0x94000000:
-                raise AssertionError(f"_IOGPUDeviceGetSurfaceInfo unexpected insns @ {gsi_va:#x}")
-            f_gsi.seek(foff_gsi)
-            f_gsi.write(struct.pack("<III", *repl_si))
-        mark_dirty(p_gsi, foff_gsi, 12)
-        print(f"  [OK] _IOGPUDeviceGetSurfaceInfo    @ {gsi_va:#x}: zero out16 + return 0")
-
-        iogpu_used: set[int] = set()
-        for fn_name, mac_sel, ipad_sel in IOGPU_SELECTORS:
-            va = _find_mov_w1_in_func(iogpu_funcs, fn_name, mac_sel, fallback_sel=ipad_sel, exclude_vas=iogpu_used)
-            iogpu_used.add(va)
-            patch_u32_va(va, enc_movz_w(1, mac_sel), enc_movz_w(1, ipad_sel), fn_name)
-        print(f"  [OK] Patched all {len(IOGPU_SELECTORS)} IOGPUDeviceUserClient selectors")
-
-        # 4. IOAccelerator.framework: 12 shifted selectors
-        ioa_funcs = _disasm_dsc_image(ref, "/System/Library/PrivateFrameworks/IOAccelerator.framework/Versions/A/IOAccelerator", ipsw)
-        ioa_used: set[int] = set()
-        for fn_name, mac_sel, ipad_sel in IOACCEL_SELECTORS:
-            va = _find_mov_w1_in_func(ioa_funcs, fn_name, mac_sel, fallback_sel=ipad_sel, exclude_vas=ioa_used)
-            ioa_used.add(va)
-            patch_u32_va(va, enc_movz_w(1, mac_sel), enc_movz_w(1, ipad_sel), fn_name)
-        print(f"  [OK] Patched all {len(IOACCEL_SELECTORS)} IOAccelerator UserClient selectors")
-
-        # 5. libobjc.A.dylib + libswiftCore.dylib: narrow 47-bit ISA/FAST_DATA mask
+        # 2. libobjc.A.dylib + libswiftCore.dylib: narrow 47-bit ISA/FAST_DATA mask
         #    (#0x7ffffffffff8, bits 46..3) -> 43-bit (#0x7fffffffff8, bits 42..3) for 43-bit VA SoCs
         #    hardware where TCR_EL1.T0SZ=21 puts PAC signature bits in [55:43].
         for img_path in ("/usr/lib/libobjc.A.dylib", "/usr/lib/swift/libswiftCore.dylib"):

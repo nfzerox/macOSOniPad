@@ -91,6 +91,7 @@ dt_changes = patch_devicetree_for_macos(
     single_volume=(os.environ.get("MACOSONIPAD_VOLUME_LAYOUT", "split") != "split"),
     enable_aop=(os.environ.get("MACOSONIPAD_ENABLE_AOP", "1") == "1"),
     enable_macaudio=(os.environ.get("MACOSONIPAD_MACAUDIO", "1") == "1"),
+    rw_system=(os.environ.get("MACOSONIPAD_RW_SYSTEM", "1") == "1"),
     boot_uuid=system_uuid or None,
     boot_manifest_hash=bmh,
 )
@@ -107,6 +108,8 @@ ipad_tcs = sorted(
 tcs.extend(p for p in ipad_tcs if p not in tcs)
 extras = [
     repo / "out/shims/libagxa12_macos_glue.dylib",
+    repo / "out/shims/agx_metal_proxy",
+    repo / "out/shims/AGXMetalA12_x86_64",
     repo / "out/shims/absentd",
     repo / "out/shims/apfs_boot_util",
     repo / "out/shims/set_default_audio",
@@ -123,6 +126,7 @@ extras = [
     repo / "out/shims/pencil_hid_bridge",
     repo / "out/shims/kbd_power",
     repo / "out/shims/trackpad_bridge",
+    repo / "out/shims/kpatch_cli",
     repo / "out/shims/libbt_btsync.dylib",
     repo / "out/shims/libbtleserver_stub.dylib",
     repo / "out/shims/libbtleserver_stub_bb.dylib",
@@ -152,6 +156,23 @@ for cf in cdhash_candidates:
                 extra_cdhashes.append(bytes.fromhex(line.split()[0]))
         if extra_cdhashes:
             break
+# Rebuilt non-NEP, zero-trap ARMv8.3-A aot_shared_cache.0..N CDHashes
+aot_sc_cdhash_candidates = [
+    scratch_dir / f"aot_sc_{mb}" / "aot_sc_cdhashes.txt",
+    scratch_dir / "aot_sc_arm83" / "aot_sc_cdhashes.txt",
+]
+aot_sc_count = 0
+for cf in aot_sc_cdhash_candidates:
+    if cf.is_file():
+        for line in cf.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                h = bytes.fromhex(line.split()[0])
+                if len(h) == 20 and h not in extra_cdhashes:
+                    extra_cdhashes.append(h)
+                    aot_sc_count += 1
+        if aot_sc_count:
+            break
 if g9g12_dir and Path(g9g12_dir).is_dir():
     for p in sorted(Path(g9g12_dir).iterdir()):
         if not p.is_file() or p.name.startswith("._") or p.name.startswith("patched_dsc_cdhashes"):
@@ -166,10 +187,9 @@ if not extra_cdhashes and mb == "26C62":
         bytes.fromhex("c83d0be971b623edbbeb001cfa9c9bdb7c5688b0"),
     ]
 elif not extra_cdhashes and mb == "26C91":
-    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C91 subcaches (.01, .05, .13, .15)
+    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C91 subcaches (.01, .13, .15; .05 is pristine stock Apple)
     extra_cdhashes = [
-        bytes.fromhex("d0fa457f00d05359cb8106695df3e8bb5e0832ba"),
-        bytes.fromhex("6b212865a3effd2c12ed8c1941a7be352e4d6113"),
+        bytes.fromhex("fb53842f58a03483443253c54b33e20ecfb59b7e"),
         bytes.fromhex("9d72595b81714a9709eb4077da683b7245368a69"),
         bytes.fromhex("9c044597a68be6ca9bcf292614135a4648165a6d"),
     ]
@@ -209,10 +229,12 @@ print(
     f"incl. {len(extras)} custom/transplanted binaries + {len(extra_cdhashes)} patched DSC subcaches)"
 )
 
+_gpu_cores = {"A12Z": 8, "A12X": 7, "A12": 4, "A13": 4}.get(spec.soc)
 fk = apply_all_kernel_patches(
     paths["kernel"],
     out / "kernelcache.raw",
     single_volume=(os.environ.get("MACOSONIPAD_VOLUME_LAYOUT", "split") != "split"),
+    gpu_core_count=_gpu_cores,
 )
 print(f"  KernelCache ({paths['kernel'].name}): {len(fk.patches)} patches applied, corecrypto FIPS={fk.verify_corecrypto_fips()}")
 (out / "BOOTARGS.txt").write_text(bootargs + "\n")

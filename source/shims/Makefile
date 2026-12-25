@@ -13,7 +13,7 @@ TOOLSDIR := ../out/tools
 
 .PHONY: all clean
 
-all: $(OUTDIR)/libagxa12_macos_glue.dylib $(OUTDIR)/libAppleCVHWA_ipad.dylib $(OUTDIR)/libbt_btsync.dylib $(OUTDIR)/libbtleserver_stub.dylib $(OUTDIR)/libbtleserver_stub_bb.dylib $(OUTDIR)/libbtleserver_stub_sl.dylib $(OUTDIR)/libbtleserver_stub_vv.dylib $(OUTDIR)/AccessoryiAP2Shim $(OUTDIR)/apfs_boot_util $(OUTDIR)/absentd $(OUTDIR)/set_default_audio $(OUTDIR)/mt_probe $(OUTDIR)/smc_dump $(OUTDIR)/hdiutil_shim $(OUTDIR)/ipad_ramdiskd $(OUTDIR)/ipad_buttond $(OUTDIR)/hid_prefs_sync $(OUTDIR)/cameracaptured_h10 $(OUTDIR)/awc_enable $(OUTDIR)/pencil_pair $(OUTDIR)/pencil_hid_bridge $(OUTDIR)/kbd_power $(OUTDIR)/trackpad_bridge $(TOOLSDIR)/da_block_mount
+all: $(OUTDIR)/libagxa12_macos_glue.dylib $(OUTDIR)/agx_metal_proxy $(OUTDIR)/AGXMetalA12_x86_64 $(OUTDIR)/libAppleCVHWA_ipad.dylib $(OUTDIR)/libbt_btsync.dylib $(OUTDIR)/libbtleserver_stub.dylib $(OUTDIR)/libbtleserver_stub_bb.dylib $(OUTDIR)/libbtleserver_stub_sl.dylib $(OUTDIR)/libbtleserver_stub_vv.dylib $(OUTDIR)/AccessoryiAP2Shim $(OUTDIR)/apfs_boot_util $(OUTDIR)/absentd $(OUTDIR)/set_default_audio $(OUTDIR)/mt_probe $(OUTDIR)/smc_dump $(OUTDIR)/hdiutil_shim $(OUTDIR)/ipad_ramdiskd $(OUTDIR)/ipad_buttond $(OUTDIR)/hid_prefs_sync $(OUTDIR)/cameracaptured_h10 $(OUTDIR)/awc_enable $(OUTDIR)/pencil_pair $(OUTDIR)/pencil_hid_bridge $(OUTDIR)/kbd_power $(OUTDIR)/trackpad_bridge $(OUTDIR)/kpatch_cli $(TOOLSDIR)/da_block_mount
 
 $(OUTDIR) $(TOOLSDIR):
 	mkdir -p $@
@@ -57,6 +57,10 @@ $(OUTDIR)/kbd_power: kbd_power.c kbd_power.entitlements | $(OUTDIR)
 $(OUTDIR)/trackpad_bridge: trackpad_bridge.c trackpad_bridge.entitlements | $(OUTDIR)
 	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -o $@ $<
 	codesign -f -s - --timestamp=none --entitlements trackpad_bridge.entitlements $@
+
+$(OUTDIR)/kpatch_cli: kpatch_cli.c | $(OUTDIR)
+	$(CC) $(CFLAGS) -o $@ $<
+	codesign -f -s - --timestamp=none $@
 
 $(OUTDIR)/smc_dump: smc_dump.c smc_dump.entitlements | $(OUTDIR)
 	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -o $@ $<
@@ -134,6 +138,17 @@ $(OUTDIR)/libbtleserver_stub_vv.dylib: btleserver_stub.m | $(OUTDIR)
 		-install_name /usr/local/lib/libbtleserver_stub_vv.dylib \
 		-compatibility_version 1.0.0 -current_version 1.0.0 -o $@ $<
 	codesign -f -s - --timestamp=none $@
+
+$(OUTDIR)/agx_metal_proxy: agx_metal_proxy_daemon.m agx_metal_proxy_proto.h | $(OUTDIR)
+	$(CC) $(CFLAGS) -fobjc-arc -framework Foundation -framework Metal -framework IOSurface -o $@ agx_metal_proxy_daemon.m
+	codesign -f -s - --timestamp=none $@
+
+$(OUTDIR)/AGXMetalA12_x86_64: agx_metal_x86_plugin.m agx_metal_proxy_proto.h metal_private.tbd | $(OUTDIR)
+	$(CC) -arch x86_64 $(MINVER) -O2 -Wall -Wextra -bundle -fobjc-arc \
+		agx_metal_x86_plugin.m metal_private.tbd \
+		-framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
+		-o $@
+	codesign -f -s - -i com.apple.AGXMetalA12 --timestamp=none $@
 
 $(TOOLSDIR)/da_block_mount: ../tools/da_block_mount.c | $(TOOLSDIR)
 	$(CC) -O2 -Wall -Wextra -framework DiskArbitration -framework CoreFoundation \

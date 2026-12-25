@@ -21,6 +21,232 @@ extern void ml_sign_thread_state(void *st, uint64_t pc, uint64_t cpsr,
 extern void sleh_undef_prev_trampoline(void);
 extern void sleh_sync_clean_exit(void);
 
+static inline uint64_t ax_ror(uint64_t v, uint32_t s, uint32_t w) {
+    if (w == 32u) {
+        uint32_t v32 = (uint32_t)v;
+        s &= 31u;
+        return (uint64_t)(s ? ((v32 >> s) | (v32 << (32u - s))) : v32);
+    }
+    s &= 63u;
+    return s ? ((v >> s) | (v << (64u - s))) : v;
+}
+
+/* On Apple M1+, Rosetta's AXFLAG sets undocumented PSTATE/NZCV bit 26 (x86 PF)
+ * to V (1 iff unordered/NaN) and translated x86_64 code reads PF via
+ * `mrs Xt, NZCV; ubfx/sbfx Wt, Wt, #26, #1` within 1..8 straight-line insns.
+ * ARMv8.3-A hardware ignores NZCV[26] (always reads 0), breaking isnan() and
+ * `a == b` on NaNs. When v==1 (unordered/NaN), step straight-line insns after
+ * AXFLAG until `mrs Xt, NZCV` and return `new_cpsr | (1u << 26)`. */
+static uint64_t axflag_step_nan_pf(char *st, uint64_t pc, uint32_t new_cpsr) {
+    uint32_t avail = (uint32_t)((0x4000u - (uint32_t)(pc & 0x3FFFu)) >> 2);
+    if (avail > 24u) avail = 24u;
+    if (avail == 0u) return pc;
+    uint32_t seq[24];
+    if (copyin(pc, seq, (uint64_t)avail * 4u) != 0) return pc;
+
+    uint64_t *xregs = (uint64_t *)(st + 0x08u);
+    for (uint32_t i = 0u; i < avail; i++) {
+        uint32_t cw = seq[i];
+        /* mrs Xt, NZCV -> supply new_cpsr with bit 26 (x86 PF) = 1.
+         * Continue stepping if another mrs Xt, NZCV (e.g. setp + setnp) follows
+         * within the same straight-line window. */
+        if ((cw & 0xFFFFFFE0u) == 0xD53B4200u) {
+            uint32_t rt = cw & 31u;
+            if (rt < 31u) xregs[rt] = (uint64_t)(new_cpsr | (1u << 26));
+            pc += 4u;
+            /* Check if another mrs Xt, NZCV exists later in seq before returning */
+            int more_mrs = 0;
+            for (uint32_t j = i + 1u; j < avail; j++) {
+                if ((seq[j] & 0xFFFFFFE0u) == 0xD53B4200u) { more_mrs = 1; break; }
+            }
+            if (!more_mrs) return pc;
+            continue;
+        }
+        /* UBFM / UBFX / LSR / LSL (32/64-bit, e.g. ubfx w22, w22, #26, #1 between setp & setnp) */
+        if ((cw & 0x7F800000u) == 0x53000000u) {
+            uint32_t sf = (cw >> 31) & 1u;
+            uint32_t nbit = (cw >> 22) & 1u;
+            if (sf != nbit) break;
+            uint32_t width = sf ? 64u : 32u;
+            uint32_t immr = (cw >> 16) & 63u;
+            uint32_t imms = (cw >> 10) & 63u;
+            if (!sf && (immr >= 32u || imms >= 32u)) break;
+            uint32_t rd = cw & 31u, rn = (cw >> 5) & 31u;
+            uint64_t src = (rn < 31u) ? xregs[rn] : 0ULL;
+            uint64_t rot = ax_ror(src, immr, width);
+            uint64_t out;
+            if (imms >= immr) {
+                uint32_t len = imms - immr + 1u;
+                uint64_t m = (len >= 64u) ? ~0ULL : ((1ULL << len) - 1ULL);
+                out = rot & m;
+            } else {
+                uint32_t len = imms + 1u;
+                uint32_t pos = width - immr;
+                uint64_t m = (len >= 64u) ? ~0ULL : ((1ULL << len) - 1ULL);
+                out = (rot & (m << pos));
+            }
+            if (rd < 31u) xregs[rd] = sf ? out : (uint64_t)(uint32_t)out;
+            pc += 4u;
+            continue;
+        }
+        /* EOR (immediate, 32-bit single-bit flip like eor w22, w22, #1 after setnp) */
+        if ((cw & 0xFF800000u) == 0x52000000u) {
+            uint32_t immr = (cw >> 16) & 63u;
+            uint32_t imms = (cw >> 10) & 63u;
+            if (immr == 0u && imms == 0u) {
+                uint32_t rd = cw & 31u, rn = (cw >> 5) & 31u;
+                uint32_t v = (rn < 31u) ? (uint32_t)xregs[rn] : 0u;
+                if (rd < 31u) xregs[rd] = (uint64_t)(v ^ 1u);
+                pc += 4u;
+                continue;
+            }
+            break;
+        }
+        /* b.cond */
+        if ((cw & 0xFF000010u) == 0x54000000u) {
+            uint32_t n = (new_cpsr >> 31) & 1u, z = (new_cpsr >> 30) & 1u;
+            uint32_t c = (new_cpsr >> 29) & 1u, v = (new_cpsr >> 28) & 1u;
+            uint32_t cond = cw & 0xFu;
+            int res = 1;
+            switch (cond >> 1) {
+            case 0: res = (int)z; break;
+            case 1: res = (int)c; break;
+            case 2: res = (int)n; break;
+            case 3: res = (int)v; break;
+            case 4: res = (c != 0u && z == 0u); break;
+            case 5: res = (n == v); break;
+            case 6: res = (z == 0u && n == v); break;
+            default: res = 1; break;
+            }
+            if ((cond & 1u) && cond < 14u) res = !res;
+            if (res) {
+                int32_t simm19 = ((int32_t)((cw >> 5) & 0x7FFFFu) << 13) >> 13;
+                return pc + (uint64_t)((int64_t)simm19 * 4);
+            }
+            pc += 4u;
+            continue;
+        }
+        /* CSEL / CSINC / CSINV / CSNEG */
+        if ((cw & 0x1FE00800u) == 0x1A800000u) {
+            uint32_t sf = (cw >> 31) & 1u;
+            uint32_t op = (cw >> 30) & 1u;
+            uint32_t o2 = (cw >> 10) & 1u;
+            uint32_t cond = (cw >> 12) & 0xFu;
+            uint32_t n = (new_cpsr >> 31) & 1u, z = (new_cpsr >> 30) & 1u;
+            uint32_t c = (new_cpsr >> 29) & 1u, v = (new_cpsr >> 28) & 1u;
+            int res = 1;
+            switch (cond >> 1) {
+            case 0: res = (int)z; break;
+            case 1: res = (int)c; break;
+            case 2: res = (int)n; break;
+            case 3: res = (int)v; break;
+            case 4: res = (c != 0u && z == 0u); break;
+            case 5: res = (n == v); break;
+            case 6: res = (z == 0u && n == v); break;
+            default: res = 1; break;
+            }
+            if ((cond & 1u) && cond < 14u) res = !res;
+            uint32_t rd = cw & 31u, rn = (cw >> 5) & 31u, rm = (cw >> 16) & 31u;
+            uint64_t vn = (rn < 31u) ? xregs[rn] : 0ULL;
+            uint64_t vm = (rm < 31u) ? xregs[rm] : 0ULL;
+            uint64_t out = res ? vn : (op ? (o2 ? (uint64_t)-(int64_t)vm : ~vm) : (o2 ? vm + 1ULL : vm));
+            if (rd < 31u) xregs[rd] = sf ? out : (uint64_t)(uint32_t)out;
+            pc += 4u;
+            continue;
+        }
+        /* MOVN / MOVZ / MOVK */
+        if ((cw & 0x1F800000u) == 0x12800000u) {
+            uint32_t opc = (cw >> 29) & 3u;
+            if (opc == 1u) break;
+            uint32_t sf = (cw >> 31) & 1u;
+            uint32_t hw = (cw >> 21) & 3u;
+            if (!sf && hw >= 2u) break;
+            uint32_t rd = cw & 31u;
+            uint64_t imm = (uint64_t)((cw >> 5) & 0xFFFFu) << (hw * 16u);
+            uint64_t out;
+            if (opc == 0u) out = ~imm;
+            else if (opc == 2u) out = imm;
+            else out = (((rd < 31u) ? xregs[rd] : 0ULL) & ~(0xFFFFULL << (hw * 16u))) | imm;
+            if (rd < 31u) xregs[rd] = sf ? out : (uint64_t)(uint32_t)out;
+            pc += 4u;
+            continue;
+        }
+        /* BFM (BFI / BFXIL) */
+        if ((cw & 0x7F800000u) == 0x33000000u) {
+            uint32_t sf = (cw >> 31) & 1u;
+            uint32_t nbit = (cw >> 22) & 1u;
+            if (sf != nbit) break;
+            uint32_t width = sf ? 64u : 32u;
+            uint32_t immr = (cw >> 16) & 63u;
+            uint32_t imms = (cw >> 10) & 63u;
+            if (!sf && (immr >= 32u || imms >= 32u)) break;
+            uint32_t rd = cw & 31u, rn = (cw >> 5) & 31u;
+            uint64_t src = (rn < 31u) ? xregs[rn] : 0ULL;
+            uint64_t dst = (rd < 31u) ? xregs[rd] : 0ULL;
+            uint64_t rot = ax_ror(src, immr, width);
+            uint64_t wmask;
+            if (imms >= immr) {
+                uint32_t len = imms - immr + 1u;
+                uint64_t m = (len >= 64u) ? ~0ULL : ((1ULL << len) - 1ULL);
+                wmask = m;
+            } else {
+                uint32_t len = imms + 1u;
+                uint32_t pos = width - immr;
+                uint64_t m = (len >= 64u) ? ~0ULL : ((1ULL << len) - 1ULL);
+                wmask = m << pos;
+            }
+            uint64_t out = (dst & ~wmask) | (rot & wmask);
+            if (rd < 31u) xregs[rd] = sf ? out : (uint64_t)(uint32_t)out;
+            pc += 4u;
+            continue;
+        }
+        /* ADRP / ADR */
+        if ((cw & 0x1F000000u) == 0x10000000u) {
+            uint32_t op = (cw >> 31) & 1u;
+            uint32_t rd = cw & 31u;
+            int64_t immhi = (int64_t)(int32_t)((cw >> 5) & 0x7FFFFu);
+            if (immhi & 0x40000) immhi |= ~0x7FFFFLL;
+            int64_t imm = (immhi << 2) | (int64_t)((cw >> 29) & 3u);
+            uint64_t base = op ? (pc & ~0xFFFULL) : pc;
+            uint64_t val = base + (uint64_t)(op ? (imm << 12) : imm);
+            if (rd < 31u) xregs[rd] = val;
+            pc += 4u;
+            continue;
+        }
+        /* MOV Vd.16B, Vn.16B (ORR Vd.16B, Vn.16B, Vn.16B) */
+        if ((cw & 0xFFE0FC00u) == 0x4EA01C00u) {
+            uint32_t rd = cw & 31u, rn = (cw >> 5) & 31u, rm = (cw >> 16) & 31u;
+            if (rn != rm) break;
+            uint64_t *vd = (uint64_t *)(st + 0x140u + (uint64_t)rd * 16u);
+            const uint64_t *vn = (const uint64_t *)(st + 0x140u + (uint64_t)rn * 16u);
+            vd[0] = vn[0];
+            vd[1] = vn[1];
+            pc += 4u;
+            continue;
+        }
+        /* LDR Dt, [Xn|SP, #uimm] (scale 8) */
+        if ((cw & 0xFFC00000u) == 0xFD400000u) {
+            uint32_t rt = cw & 31u, rn = (cw >> 5) & 31u;
+            uint32_t uimm = (cw >> 10) & 0xFFFu;
+            uint64_t base = (rn == 31u) ? *(const uint64_t *)(st + 0x100u) : xregs[rn];
+            uint64_t tmp = 0ULL;
+            if (copyin(base + (uint64_t)uimm * 8u, &tmp, 8u) != 0) break;
+            uint64_t *vd = (uint64_t *)(st + 0x140u + (uint64_t)rt * 16u);
+            vd[0] = tmp;
+            vd[1] = 0ULL;
+            pc += 4u;
+            continue;
+        }
+        /* NOP */
+        if (cw == 0xD503201Fu) {
+            pc += 4u;
+            continue;
+        }
+        break;
+    }
+    return pc;
+}
+
 static uint32_t f16_to_f32_exact(uint16_t h) {
     uint32_t s = (uint32_t)(h >> 15) << 31;
     uint32_t e = (h >> 10) & 0x1Fu;
@@ -434,6 +660,83 @@ int emulate_arm64_fhm_el0(void *state_ptr) {
     uint64_t pc = *(const uint64_t *)(st + 0x108u);
     uint32_t w = 0;
     if (copyin(pc, &w, 4u) != 0) return 0;
+
+    /* 0. Fast-path FEAT_FlagM / FEAT_FlagM2 (Rosetta 2 hot path on ARMv8.3-A):
+     *    Handled first in the EC=0x00 chain (1 copyin, 0 cave hops). */
+    if (w == 0xD500401Fu) { /* CFINV */
+        uint32_t new_cpsr = cpsr ^ (1u << 29);
+        *(uint32_t *)(st + 0x110u) = new_cpsr;
+        uint64_t new_pc = pc + 4u;
+        *(uint64_t *)(st + 0x108u) = new_pc;
+        ml_sign_thread_state(st, new_pc, (uint64_t)new_cpsr,
+                             *(const uint64_t *)(st + 0xF8u),
+                             *(const uint64_t *)(st + 0x88u),
+                             *(const uint64_t *)(st + 0x90u));
+        return 1;
+    }
+    if ((w & 0xFFE07C10u) == 0xBA000400u) { /* RMIF Xn, #imm6, #mask4 */
+        uint32_t rn = (w >> 5) & 31u;
+        uint32_t shift = (w >> 15) & 63u;
+        uint32_t mask = w & 15u;
+        uint64_t val = (rn < 31u) ? *(const uint64_t *)(st + 0x08u + (uint64_t)rn * 8u) : 0ULL;
+        uint32_t rot = (uint32_t)((shift == 0u) ? val : ((val >> shift) | (val << (64u - shift))));
+        uint32_t nzcv = (cpsr >> 28) & 15u;
+        nzcv = (nzcv & ~mask) | (rot & mask);
+        uint32_t new_cpsr = (cpsr & 0x0FFFFFFFu) | (nzcv << 28);
+        *(uint32_t *)(st + 0x110u) = new_cpsr;
+        uint64_t new_pc = pc + 4u;
+        *(uint64_t *)(st + 0x108u) = new_pc;
+        ml_sign_thread_state(st, new_pc, (uint64_t)new_cpsr,
+                             *(const uint64_t *)(st + 0xF8u),
+                             *(const uint64_t *)(st + 0x88u),
+                             *(const uint64_t *)(st + 0x90u));
+        return 1;
+    }
+    if ((w & 0xFFFFBC1Fu) == 0x3A00080Du) { /* SETF8 / SETF16 Wn */
+        uint32_t rn = (w >> 5) & 31u;
+        int is16 = (int)((w >> 14) & 1u);
+        uint32_t v = (rn < 31u) ? (uint32_t)*(const uint64_t *)(st + 0x08u + (uint64_t)rn * 8u) : 0u;
+        uint32_t bits = is16 ? 16u : 8u;
+        uint32_t lo = v & ((1u << bits) - 1u);
+        uint32_t nn = (lo >> (bits - 1u)) & 1u;
+        uint32_t nz = (lo == 0u) ? 1u : 0u;
+        uint32_t nv = (((v >> bits) ^ nn) & 1u);
+        uint32_t new_cpsr = (cpsr & 0x2FFFFFFFu) | (nn << 31) | (nz << 30) | (nv << 28);
+        *(uint32_t *)(st + 0x110u) = new_cpsr;
+        uint64_t new_pc = pc + 4u;
+        *(uint64_t *)(st + 0x108u) = new_pc;
+        ml_sign_thread_state(st, new_pc, (uint64_t)new_cpsr,
+                             *(const uint64_t *)(st + 0xF8u),
+                             *(const uint64_t *)(st + 0x88u),
+                             *(const uint64_t *)(st + 0x90u));
+        return 1;
+    }
+    if (w == 0xD500405Fu || w == 0xD500403Fu) { /* AXFLAG / XAFLAG */
+        uint32_t z = (cpsr >> 30) & 1u;
+        uint32_t c = (cpsr >> 29) & 1u;
+        uint32_t v = (cpsr >> 28) & 1u;
+        uint32_t new_cpsr;
+        uint64_t new_pc = pc + 4u;
+        if (w == 0xD500405Fu) {
+            new_cpsr = (cpsr & 0x0FFFFFFFu) | ((z | v) << 30) | ((c & (v ^ 1u)) << 29);
+            if (v != 0u) {
+                new_pc = axflag_step_nan_pf(st, new_pc, new_cpsr);
+            }
+        } else {
+            uint32_t nn = (c ^ 1u) & (z ^ 1u);
+            uint32_t nz = z & c;
+            uint32_t nc = c | z;
+            uint32_t nv = (c ^ 1u) & z;
+            new_cpsr = (cpsr & 0x0FFFFFFFu) | (nn << 31) | (nz << 30) | (nc << 29) | (nv << 28);
+        }
+        *(uint32_t *)(st + 0x110u) = new_cpsr;
+        *(uint64_t *)(st + 0x108u) = new_pc;
+        ml_sign_thread_state(st, new_pc, (uint64_t)new_cpsr,
+                             *(const uint64_t *)(st + 0xF8u),
+                             *(const uint64_t *)(st + 0x88u),
+                             *(const uint64_t *)(st + 0x90u));
+        return 1;
+    }
 
     /* 1. FEAT_DotProd: UDOT / SDOT (vector & by-element, 2S & 4S)
      * Hardware-NEON accelerated in-cave loop engine: fetches up to 8 insns

@@ -150,6 +150,26 @@ __asm__(
     "    csel    x0, x11, x10, eq\n"    /* 0x0fffffff_00000002 -> Data root; other 0x0fffffff_* -> System */
     "    b       9f\n"
     "3:\n"
+    "    cmp     x0, x10\n"             /* caller passed root_mp (e.g. PID 1 DyldSharedCache FileIdTuple)? */
+    "    b.ne    30f\n"
+    "    sub     sp, sp, #0x30\n"
+    "    stp     x29, x30, [sp, #0x20]\n"
+    "    stp     x0, x1, [sp, #0x10]\n"
+    "    stp     x2, x3, [sp]\n"
+    "    mov     x0, x11\n"             /* try Data volume first */
+    "    bl      k_apfs_vget_body\n"
+    "    cmp     w0, #2\n"              /* ENOENT on Data -> fall back to System volume (root_mp) */
+    "    b.ne    31f\n"
+    "    ldp     x2, x3, [sp]\n"
+    "    ldp     x0, x1, [sp, #0x10]\n"
+    "    ldp     x29, x30, [sp, #0x20]\n"
+    "    add     sp, sp, #0x30\n"
+    "    b       k_apfs_vget_body\n"
+    "31:\n"
+    "    ldp     x29, x30, [sp, #0x20]\n"
+    "    add     sp, sp, #0x30\n"
+    "    ret\n"
+    "30:\n"
     "    mov     x0, x11\n"             /* otherwise -> Data volume */
     "9:\n"
     "    b       k_apfs_vget_body\n"
