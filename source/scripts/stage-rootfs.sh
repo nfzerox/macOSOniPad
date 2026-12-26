@@ -234,8 +234,14 @@ if [ "$SKIP_BASE" -eq 0 ]; then
         ln -sfn private/tmp "$TARGET/tmp"
     else
         echo "[3/9] Copying macOS ${MV} (${MB}) arm64e rootfs into $TARGET (stripping M2-M6 AGX bloat, keeping Rosetta runtime)..."
+        RSYNC_EXTRA=()
+        if rsync --info=help >/dev/null 2>&1; then
+            RSYNC_EXTRA=(--info=progress2)
+        else
+            RSYNC_EXTRA=(--stats)
+        fi
         RSYNC_RC=0
-        rsync -aH --info=progress2 \
+        rsync -aH "${RSYNC_EXTRA[@]}" \
             --exclude='/.file' \
             --exclude='/System/Library/Extensions/AGXMetalG14*' \
             --exclude='/System/Library/Extensions/AGXMetalG15*' \

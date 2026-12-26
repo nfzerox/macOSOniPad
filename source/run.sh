@@ -38,6 +38,12 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 REPO="$(cd "$(dirname "$0")" && pwd)"
 
 reload_config() {
+    if [ "${1:-}" = "--reset-derived" ]; then
+        unset DEVICE_MODEL IBOOT_TAG IPAD_VERSION IPAD_BUILD BOARD_IPAD_BUILD \
+              MAC_VERSION MAC_BUILD IPAD_IPSW_URL BOARD_IPSW_URL MAC_IPSW_URL \
+              KDK_URL IPAD_IPSW MAC_IPSW BOOTSET_NAME RAMDISK_NAME \
+              IBSS_FALLBACK_RAW IBEC_FALLBACK_RAW PERSONAL_DIR APTICKET FILLER_IM4M
+    fi
     if [ -f "$REPO/config.env" ]; then
         # shellcheck disable=SC1091
         source "$REPO/config.env"
@@ -49,6 +55,49 @@ reload_config() {
     SEND_IBSS="${SEND_IBSS:-$REPO/tools/send_ibss.py}"
     LOG_DIR="$SCRATCH_DIR/logs"
     mkdir -p "$LOG_DIR" "$PERSONAL_DIR"
+}
+
+auto_recover_config() {
+    # Guard against accidental nested clone (e.g. re-pasting `git clone ... && cd macOSOniPad`
+    # while already inside an existing macOSOniPad checkout).
+    local root_dir parent_dir
+    root_dir="$(dirname "$REPO")"
+    parent_dir="$(dirname "$root_dir")"
+    if [ -f "$parent_dir/start.sh" ] && [ -f "$parent_dir/source/run.sh" ] && [ "$parent_dir" != "$root_dir" ]; then
+        warn "Detected nested checkout at '$root_dir' inside existing repo '$parent_dir'!"
+        if [ -f "$parent_dir/source/config.env" ] || [ -d "$parent_dir/source/scratch/ipsw" ]; then
+            if [ ! -f "$REPO/config.env" ] && [ ! -d "$REPO/scratch/ipsw" ]; then
+                warn "Switching automatically to your existing checkout at '$parent_dir' so your IPSWs, KDK, and config are preserved."
+                warn "(You can remove the empty nested folder later with: rm -rf \"$root_dir\")"
+                cd "$parent_dir"
+                exec "$parent_dir/source/run.sh" "$@"
+            fi
+        fi
+        warn "Consider running from '$parent_dir' instead so you don't duplicate ~65 GB of IPSWs/scratch data."
+    fi
+
+    # Auto-recover from an invalid relative SCRATCH_DIR (e.g. accidental "n" reply saved to config.env)
+    if [ -f "$REPO/config.env" ] && [ -n "${SCRATCH_DIR:-}" ] && [[ "$SCRATCH_DIR" != /* ]]; then
+        local bad_scratch="$SCRATCH_DIR"
+        local recover_to="$REPO/scratch"
+        case "$bad_scratch" in
+            [Yy]|[Nn]|[Yy][Ee][Ss]|[Nn][Oo])
+                warn "Auto-recovering invalid SCRATCH_DIR ('$bad_scratch') -> '$recover_to'"
+                set_config_var "SCRATCH_DIR" "$recover_to"
+                reload_config --reset-derived
+                if [ -d "$PWD/$bad_scratch" ] || [ -d "$root_dir/$bad_scratch" ]; then
+                    warn "You can safely delete the stray folder created by the typo: rm -rf \"$bad_scratch\""
+                fi
+                ;;
+            *)
+                if [ ! -d "$bad_scratch/ipsw" ] && [ -d "$recover_to/ipsw" ]; then
+                    warn "Auto-recovering relative SCRATCH_DIR ('$bad_scratch', missing ipsw/) -> '$recover_to'"
+                    set_config_var "SCRATCH_DIR" "$recover_to"
+                    reload_config --reset-derived
+                fi
+                ;;
+        esac
+    fi
 }
 
 EXPECTED_J417_IBSS_SHA256="c5929850344b8bee222894572223837dad95201c47343168a8844f515467a1f2"
@@ -1630,7 +1679,7 @@ wizard_configure_env() {
         if [ "$det_board" != "$BOARD" ]; then
             if ask_yes_no "Switch target BOARD from '$BOARD' to detected '$det_board'?" "Y"; then
                 set_config_var "BOARD" "$det_board"
-                reload_config
+                reload_config --reset-derived
                 info "Updated BOARD -> $BOARD"
             fi
         fi
@@ -1645,7 +1694,7 @@ wizard_configure_env() {
                 PYTHONPATH="$REPO" "$PYTHON" -c 'import sys; from patcher.boards import get_board; get_board(sys.argv[1])' "$new_board" \
                     || die "Unknown board '$new_board' (run: PYTHONPATH=source python3 -m patcher.boards --list)"
                 set_config_var "BOARD" "$new_board"
-                reload_config
+                reload_config --reset-derived
                 info "Updated BOARD -> $BOARD"
             fi
         fi
@@ -1658,19 +1707,40 @@ wizard_configure_env() {
     printf 'Scratch directory (stores downloaded IPSWs, firmware, and staged rootfs — needs ~65 GB):\n'
     printf '  Current: %s (%s GB free)\n' "$SCRATCH_DIR" "${avail_gb:-?}"
 
-    if [ "${avail_gb:-0}" -lt 65 ] || ask_yes_no "Change scratch directory (e.g. to an external SSD)?" "N"; then
+    local scratch_change_default="N"
+    if [[ "$SCRATCH_DIR" != /* ]]; then
+        warn "Current SCRATCH_DIR ('$SCRATCH_DIR') is a relative path — recommend switching to an absolute path (e.g. $REPO/scratch)."
+        scratch_change_default="Y"
+    elif [ "${avail_gb:-0}" -lt 65 ]; then
+        warn "Current scratch volume has ${avail_gb:-?} GB free (~65 GB recommended for IPSWs, firmware, and staged rootfs)."
+        scratch_change_default="Y"
+    fi
+
+    if ask_yes_no "Change scratch directory (e.g. to an external SSD)?" "$scratch_change_default"; then
         printf '\nMounted volumes:\n'
         df -h / /Volumes/* 2>/dev/null | awk 'NR==1 || /^\/dev\//' || true
-        printf '\nEnter scratch directory path [%s]: ' "$SCRATCH_DIR"
-        local new_scratch
-        read -r new_scratch
-        if [ -n "$new_scratch" ]; then
+        while true; do
+            printf '\nEnter absolute scratch directory path (or press Return to keep current) [%s]: ' "$SCRATCH_DIR"
+            local new_scratch
+            read -r new_scratch
+            [ -z "$new_scratch" ] && break
+            case "$new_scratch" in
+                [Yy]|[Nn]|[Yy][Ee][Ss]|[Nn][Oo])
+                    warn "Ignoring '$new_scratch' — enter an absolute path (e.g. $REPO/scratch), or press Return to keep current."
+                    continue
+                    ;;
+            esac
             new_scratch="${new_scratch/#\~/$HOME}"
+            if [[ "$new_scratch" != /* ]]; then
+                warn "Please enter an absolute path starting with '/' (got '$new_scratch'), or press Return to keep current."
+                continue
+            fi
             mkdir -p "$new_scratch"
             set_config_var "SCRATCH_DIR" "$new_scratch"
-            reload_config
+            reload_config --reset-derived
             info "Updated SCRATCH_DIR -> $SCRATCH_DIR"
-        fi
+            break
+        done
     fi
 
     # KDK check (auto-downloaded in Step 2 from Dortania mirror if not already installed)
@@ -1977,6 +2047,8 @@ cmd_wizard() {
         *) die "Unknown choice: $choice" ;;
     esac
 }
+
+auto_recover_config "$@"
 
 if [ $# -eq 0 ]; then
     if [ -t 0 ] && [ -t 1 ]; then
