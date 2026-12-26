@@ -989,6 +989,15 @@ if [ -d "$IPAD_WLAN_DEXT" ]; then
         -o "$TRANSPLANTED_DIR/com.apple.DriverKit-AppleBCMWLAN"
     install -m 755 "$TRANSPLANTED_DIR/com.apple.DriverKit-AppleBCMWLAN" "$MAC_WLAN_DEXT/com.apple.DriverKit-AppleBCMWLAN"
 fi
+
+# Patch XprotectService to keep New Gatekeeper enabled while SIP is disabled (0xfef),
+# avoiding legacy XPDylibEvaluation rejecting official Apple Xcode.app.
+MAC_XPROTECT_SVC="$TARGET/System/Library/PrivateFrameworks/XprotectFramework.framework/Versions/A/XPCServices/XprotectService.xpc/Contents/MacOS/XprotectService"
+if [ -f "$MAC_XPROTECT_SVC" ]; then
+    "$PYTHON" "$REPO/tools/patch_xprotect_service.py" "$MAC_XPROTECT_SVC" \
+        -o "$TRANSPLANTED_DIR/XprotectService"
+    install -m 755 "$TRANSPLANTED_DIR/XprotectService" "$MAC_XPROTECT_SVC"
+fi
 for rev in C-4378__s-B0 C-4378__s-B1; do
     if [ -d "$IPAD_WLAN_DEXT/Firmware/$rev" ]; then
         rsync -aH "$IPAD_WLAN_DEXT/Firmware/$rev/" "$TARGET/usr/share/firmware/wifi/$rev/"

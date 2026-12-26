@@ -264,6 +264,152 @@ def patch_amfi_map_jit(fk: FilesetKernel) -> None:
     raise LookupError(f"Could not find MAP_JIT tbnz prologue before {xrefs[0]:#x}")
 
 
+def patch_amfi_macos_task_policy(fk: FilesetKernel) -> None:
+    """Allow macOS `task_for_pid` / `debugserver` in AMFI `macos_task_policy`.
+
+    iPadOS AMFI's `macos_task_policy` (`mpo_proc_check_get_task`) is compiled
+    for iOS: it checks only the iOS `"get-task-allow"` entitlement (not macOS
+    `"com.apple.security.get-task-allow"`) and omits macOS's
+    `csr_check(CSR_ALLOW_TASK_FOR_PID)` bypass, rejecting both `root` and
+    Xcode's stock `debugserver` (`com.apple.debugserver`) with `KERN_FAILURE`
+    before `taskgated` is ever consulted.
+
+    Changing `cmp wN, #3; b.eq allow` (the `TASK_FLAVOR_NAME` fast-allow right
+    after `proc_find_ident`) to an unconditional `b allow` matches macOS AMFI
+    with `CSR_ALLOW_TASK_FOR_PID` enabled (`csr_active_config = 0xfef`) while
+    preserving `proc_find_ident`/`proc_rele`, `_task_for_pid_posix_check`,
+    Sandbox `mpo_proc_check_get_task`, and `taskgated` (`TASK_ACCESS_PORT`).
+    """
+    amfi = "com.apple.driver.AppleMobileFileIntegrity"
+    sva = fk.find_cstring(b"get-task-allow", amfi)
+    xrefs = fk.find_adrp_add_xrefs(sva, amfi)
+    matches: list[tuple[int, int, int]] = []
+    for xva in xrefs:
+        for back in range(4, 0x28, 4):
+            va = xva - back
+            w0 = fk.read_u32(va)
+            w1 = fk.read_u32(va + 4)
+            # cmp wN, #3 -> 0x71000C1F (Rn in bits 9:5)
+            if (w0 & 0xFFFFFC1F) != 0x71000C1F:
+                continue
+            # b.eq target -> 0x54xxxxxx with cond=0 (bits 3:0 == 0)
+            if (w1 & 0xFF00001F) != 0x54000000:
+                continue
+            imm19 = (w1 >> 5) & 0x7FFFF
+            if imm19 & 0x40000:
+                imm19 -= 0x80000
+            target = va + 4 + imm19 * 4
+            # Verify allow block returns 0 (mov w0, #0 within 16 bytes of target)
+            if any(fk.read_u32(target + d) == MOV_W0_0 for d in range(0, 16, 4)):
+                matches.append((va + 4, w1, target))
+                break
+    if len(matches) != 1:
+        raise LookupError(f"Expected 1 AMFI macos_task_policy b.eq site, found {len(matches)}")
+    beq_va, w1, target = matches[0]
+    b_insn = 0x14000000 | (((target - beq_va) >> 2) & 0x03FFFFFF)
+    fk.patch_u32(
+        "amfi.macos_task_policy_allow",
+        beq_va,
+        b_insn,
+        expected_insn=w1,
+        note=f"Allow macOS task_for_pid / Xcode debugserver in AMFI macos_task_policy (CSR_ALLOW_TASK_FOR_PID parity) -> b {target:#x}",
+    )
+
+
+def patch_bsd_allow_dyld_sim(fk: FilesetKernel) -> None:
+    """Allow `fcntl(F_ADDFILESIGS_FOR_DYLD_SIM)` for Apple-signed Simulator `dyld_sim`.
+
+    On macOS, `dyld_sim` inside downloaded iOS Simulator runtime DMGs is signed
+    by `macOS Software Signing` (outside `StaticTrustCache.img4`) and macOS AMFI
+    marks it `CS_PLATFORM_BINARY`. iPadOS AMFI does not mark macOS-signed
+    binaries outside the static trustcache as `CS_PLATFORM_BINARY`, so
+    `_ubc_cs_blob_add` rejects `F_ADDFILESIGS_FOR_DYLD_SIM` (`flags & 1`) with
+    `EPERM`, causing `dyld4::prepareSim` in `launchd_sim` to abort and iOS
+    Simulator boot to fail with `"Interrupted system call"`.
+
+    NOP the `tbnz wFlag, #0, EPERM` check in `_ubc_cs_blob_add`'s non-platform
+    branch (right before the `bfxil wR, wS, #0x1a, #2` platform-bits store).
+    """
+    kentry = fk.entries["com.apple.kernel"]
+    seg = kentry.segments["__TEXT_EXEC"]
+    matches: list[tuple[int, int]] = []
+    for off in range(0, seg.filesize - 0x20, 4):
+        va = seg.vmaddr + off
+        w0 = fk.read_u32(va)
+        # tbnz wR, #0x1a, +0x14 -> 0x37D000A0 (rt in 4:0)
+        if (w0 & 0xFFFFFFE0) != 0x37D000A0:
+            continue
+        w1 = fk.read_u32(va + 4)
+        w2 = fk.read_u32(va + 8)
+        w3 = fk.read_u32(va + 12)
+        w4 = fk.read_u32(va + 16)
+        w5 = fk.read_u32(va + 20)
+        # and wD, wN, #0xfc (0x121e1400 mask 0xfffffc00)
+        # strb wD, [sp, #imm] (0x390003e0 mask 0xffc003e0)
+        # tbnz wF, #0, target (0x37000000 mask 0xfff80000)
+        # b +0x10 (0x14000004)
+        # bfxil wN, wR, #0x1a, #2 (0x331a6c00 mask 0xfffffc00)
+        if (
+            (w1 & 0xFFFFFC00) == 0x121E1400
+            and (w2 & 0xFFC003E0) == 0x390003E0
+            and (w3 & 0xFFF80000) == 0x37000000
+            and w4 == 0x14000004
+            and (w5 & 0xFFFFFC00) == 0x331A6C00
+        ):
+            matches.append((va + 12, w3))
+    if len(matches) != 1:
+        raise LookupError(f"Expected 1 _ubc_cs_blob_add dyld_sim platform check, found {len(matches)}")
+    patch_va, w3 = matches[0]
+    fk.patch_u32(
+        "bsd.ubc_cs_blob_add_allow_dyld_sim",
+        patch_va,
+        NOP,
+        expected_insn=w3,
+        note="Allow F_ADDFILESIGS_FOR_DYLD_SIM for macOS-signed iOS Simulator dyld_sim outside StaticTrustCache",
+    )
+
+
+def patch_image4_macos_cryptex_class(fk: FilesetKernel) -> None:
+    """Switch Image4.kext's default Cryptex1 hardware class from iPadOS (0xf2) to macOS (0xf1).
+
+    On iPadOS XNU, `com.apple.security.Image4` already defaults Cryptex1 `fchp` to `0xff10`
+    (matching macOS Apple Silicon), but defaults `clas` to `0xf2` (iOS/iPadOS) instead of
+    `0xf1` (macOS). Every personalized macOS Cryptex1 mount (iOS Simulator Runtime, DDI,
+    MetalToolchain, Safari Cryptex) therefore fails APFS `validate_payload_and_manifest` ->
+    `image4v2_trust_evaluate` with `'clas' property mismatch: 5007` -> `fmount: EAUTH (80)`.
+    For CoreSimulator, this makes `cryptexd` fail and leaves `simdiskimaged` unmounting and
+    re-registering the Simulator runtime DMG out from under running Simulators.
+    """
+    if "com.apple.security.Image4" not in fk.entries:
+        return
+    ke = fk.entries["com.apple.security.Image4"]
+    tseg = ke.segments["__TEXT_EXEC"]
+    tdata = fk.buf[tseg.fileoff : tseg.fileoff + tseg.filesize]
+    matches: list[int] = []
+    for off in range(0, len(tdata) - 0x80, 4):
+        w0 = struct.unpack_from("<I", tdata, off)[0]
+        w1 = struct.unpack_from("<I", tdata, off + 4)[0]
+        # mov w8, #0xff10 (0x529FE208) ; str w8, [x19] (0xB9000268)
+        if w0 == 0x529FE208 and w1 == 0xB9000268:
+            for d in range(0x20, 0x80, 4):
+                wc0 = struct.unpack_from("<I", tdata, off + d)[0]
+                wc1 = struct.unpack_from("<I", tdata, off + d + 4)[0]
+                # mov w8, #0xf2 (0x52801E48) ; str w8, [x19] (0xB9000268)
+                if wc0 == 0x52801E48 and wc1 == 0xB9000268:
+                    matches.append(tseg.vmaddr + off + d)
+                    break
+    if len(matches) != 1:
+        raise LookupError(f"Expected 1 Image4 default Cryptex1 clas=0xf2 site, found {len(matches)}")
+    patch_va = matches[0]
+    fk.patch_u32(
+        "image4.macos_cryptex_clas",
+        patch_va,
+        0x52801E28,  # mov w8, #0xf1 (macOS Cryptex1 class)
+        expected_insn=0x52801E48,
+        note=f"Switch Image4 default Cryptex1 clas 0xf2 (iPadOS) -> 0xf1 (macOS) at {patch_va:#x} so cryptexd mounts Simulator/DDI/MetalToolchain cryptexes",
+    )
+
+
 def patch_ppl_allow_map_jit(fk: FilesetKernel) -> None:
     """Permit macOS MAP_JIT in PPL pmap_cs_associate_internal_options and pmap_set_jit_entitled_internal.
 
@@ -2728,6 +2874,20 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
     if len(ipc_val_hits) != 1:
         raise LookupError(f"Expected 1 _ipc_validate_kmsg_header_from_user policy unpack site, got {len(ipc_val_hits)}")
     ipc_val_lsr_va = ipc_val_hits[0]
+    ipc_val_tbz_va = None
+    for back in range(4, 0x80, 4):
+        cand_va = ipc_val_lsr_va - back
+        w_tbz = fk.read_u32(cand_va)
+        # tbz x2, #63, <ipc_val_lsr_va> -> op=0xB6, b5=1, b40=0x1f (0xB6F80000), rt=2
+        if (w_tbz & 0xFFF8001F) == 0xB6F80002:
+            imm14 = (w_tbz >> 5) & 0x3FFF
+            if imm14 & 0x2000:
+                imm14 -= 0x4000
+            if cand_va + imm14 * 4 == ipc_val_lsr_va:
+                ipc_val_tbz_va = cand_va
+                break
+    if ipc_val_tbz_va is None:
+        raise LookupError(f"Could not locate `tbz x2, #63, {ipc_val_lsr_va:#x}` before {ipc_val_lsr_va:#x}")
 
     # 2i. Locate _vm_map_entry_cs_associate (PPL code-signing monitor association):
     #     On iPadOS, PPL rejects 4 KiB x86_64 code signatures and strips VM_PROT_ALLEXEC
@@ -3089,6 +3249,7 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "load_segment_align_resume": ls_align_cmp_va + 4,
             "map_segment_resume": map_seg_va + 4,
             "ipc_validate_kmsg_resume": ipc_val_lsr_va + 4,
+            "ipc_validate_kmsg_dest_check": ipc_val_tbz_va + 4,
             "vm_map_entry_cs_associate_resume": cs_assoc_va + 4,
             "parse_machfile_hdr_size_resume": pm_hdr_and_va + 4,
             "fatfile_getarch_match_resume": fat_match_va + 4,
@@ -3823,6 +3984,13 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         fk.encode_b(ipc_val_lsr_va, ro_syms["cave_ipc_validate_kmsg_policy"]),
         expected_insn=0xD368FE97,  # lsr x23, x20, #0x28
         note="Match macOS IPC_POLICY_TRANSLATED (0x40) in _ipc_validate_kmsg_header_from_user (prevents KOBJECT_REPLY_PORT_SEMANTICS EXC_GUARD in Rosetta)",
+    )
+    fk.patch_u32(
+        "ipc.validate_kmsg_allow_send_any",
+        ipc_val_tbz_va,
+        fk.encode_b(ipc_val_tbz_va, ro_syms["cave_ipc_validate_kmsg_send_any"]),
+        expected_insn=fk.read_u32(ipc_val_tbz_va),
+        note="Skip dest CFI in _ipc_validate_kmsg_header_from_user when MACH64_SEND_ANY (bit 35) is set (macOS parity; fixes EXC_GUARD INVALID_OPTIONS in Xcode debugged apps)",
     )
 
     # 4f. Allow F_ADDFILESIGS_RETURN on Apple Rosetta aot_shared_cache.0..6 which carries
@@ -6472,6 +6640,25 @@ def patch_amfi_allow_adhoc(fk: FilesetKernel) -> None:
         note=f"Allow ad-hoc signed binaries (CT policy 0) in AMFI -> {target:#x}",
     )
 
+    # Locate the stack slot holding CoreTrust `ct_policy_flags` from the `ldr xR, [sp, #imm];
+    # tst xR, xM` sequence right before `unsuitable CT policy` so we can promote genuine
+    # Apple-signed macOS platform binaries (`CORETRUST_POLICY_MAC_PLATFORM`, bit 3 = 0x8,
+    # OID 1.2.840.113635.100.6.22 — e.g. iOS Simulator Runtime `launchd_sim`, `runningboardd`,
+    # `SpringBoard`, `backboardd`, and macOS Cryptex binaries) to `CS_PLATFORM_BINARY`
+    # (0x04000000) in-kernel, matching macOS AMFI's `ct-platform` fast path.
+    ct_policy_sp_off = None
+    for scan_va in range(xr - 0x30, xr - 0x10, 4):
+        w_ldr = fk.read_u32(scan_va)
+        w_tst = fk.read_u32(scan_va + 4)
+        # ldr xR, [sp, #imm] (0xF94003E0) followed by tst xR, xM (0xEA00001F)
+        if (w_ldr & 0xFFC003E0) == 0xF94003E0 and (w_tst & 0xFF20FC1F) == 0xEA00001F:
+            rt = w_ldr & 0x1F
+            rn = (w_tst >> 5) & 0x1F
+            rm = (w_tst >> 16) & 0x1F
+            if rt in (rn, rm):
+                ct_policy_sp_off = ((w_ldr >> 10) & 0xFFF) * 8
+                break
+
     # Also skip the amfid Mach IPC (`verify_code_directory`) for ad-hoc signed binaries so
     # they are accepted immediately in-kernel via amfi.vnode_check_sig_accept without stalling
     # if amfid is busy or not yet checked in.
@@ -6490,8 +6677,9 @@ def patch_amfi_allow_adhoc(fk: FilesetKernel) -> None:
                 imm14 -= 1 << 14
             if va + imm14 * 4 == bail_block:
                 # In bail_block (`IOLog(...); mov w23, #0; mov w19, #0; b exit`), set w19 = 1
-                # and branch directly to `mov w23, #0` (skipping the misleading "bailing out" IOLog)
-                # so AMFI takes the normal valid-signature completion path quietly.
+                # and replace the 5 dead IOLog instructions at bail_block..bail_block+0x10 with
+                # an inline `ct-platform` check (`if (ct_policy_flags & 0x8) *cs_flags |= CS_PLATFORM_BINARY`)
+                # before falling through to `mov w23, #0; mov w19, #1; b exit`.
                 w19_va = None
                 for bva in range(bail_block, bail_block + 0x30, 4):
                     if fk.read_u32(bva) == 0x52800013:  # mov w19, #0
@@ -6499,13 +6687,60 @@ def patch_amfi_allow_adhoc(fk: FilesetKernel) -> None:
                         break
                 if w19_va is not None:
                     target_va = (w19_va - 4) if fk.read_u32(w19_va - 4) == 0x52800017 else bail_block
-                    fk.patch_u32(
-                        "amfi.adhoc_skip_amfid",
-                        va,
-                        fk.encode_b(va, target_va),
-                        expected_insn=w_tbz,
-                        note=f"Skip amfid IPC & misleading bail log for ad-hoc signed binaries -> {target_va:#x}",
-                    )
+                    # Extract cs_flags pointer register from preceding `str w8, [xR]` (va - 8)
+                    w_str = fk.read_u32(va - 8)
+                    csflags_reg = ((w_str >> 5) & 0x1F) if (w_str & 0xFFFFFC1F) == 0xB9000008 else None
+                    if ct_policy_sp_off is not None and csflags_reg is not None and target_va - bail_block == 0x14:
+                        fk.patch_u32(
+                            "amfi.adhoc_skip_amfid",
+                            va,
+                            fk.encode_b(va, bail_block),
+                            expected_insn=w_tbz,
+                            note=f"Skip amfid IPC -> inline ct-platform check @ {bail_block:#x}",
+                        )
+                        fk.patch_u32(
+                            "amfi.ct_platform_ldr_policy",
+                            bail_block + 0x00,
+                            0xF94003E9 | ((ct_policy_sp_off // 8) << 10),  # ldr x9, [sp, #ct_off]
+                            expected_insn=fk.read_u32(bail_block + 0x00),
+                            note=f"Load CoreTrust policy flags from [sp, #{ct_policy_sp_off:#x}]",
+                        )
+                        fk.patch_u32(
+                            "amfi.ct_platform_tbz",
+                            bail_block + 0x04,
+                            0x36180089,  # tbz w9, #3, +0x10 (-> target_va)
+                            expected_insn=fk.read_u32(bail_block + 0x04),
+                            note="Skip CS_PLATFORM_BINARY unless CORETRUST_POLICY_MAC_PLATFORM (bit 3) is set",
+                        )
+                        fk.patch_u32(
+                            "amfi.ct_platform_ldr_csflags",
+                            bail_block + 0x08,
+                            0xB9400008 | (csflags_reg << 5),  # ldr w8, [x<csflags_reg>]
+                            expected_insn=fk.read_u32(bail_block + 0x08),
+                            note=f"Load *cs_flags from [x{csflags_reg}]",
+                        )
+                        fk.patch_u32(
+                            "amfi.ct_platform_orr",
+                            bail_block + 0x0C,
+                            0x32060108,  # orr w8, w8, #0x4000000 (CS_PLATFORM_BINARY)
+                            expected_insn=fk.read_u32(bail_block + 0x0C),
+                            note="Set CS_PLATFORM_BINARY (0x04000000) for Apple macOS Software Signing binaries",
+                        )
+                        fk.patch_u32(
+                            "amfi.ct_platform_str_csflags",
+                            bail_block + 0x10,
+                            0xB9000008 | (csflags_reg << 5),  # str w8, [x<csflags_reg>]
+                            expected_insn=fk.read_u32(bail_block + 0x10),
+                            note=f"Store updated *cs_flags to [x{csflags_reg}]",
+                        )
+                    else:
+                        fk.patch_u32(
+                            "amfi.adhoc_skip_amfid",
+                            va,
+                            fk.encode_b(va, target_va),
+                            expected_insn=w_tbz,
+                            note=f"Skip amfid IPC & misleading bail log for ad-hoc signed binaries -> {target_va:#x}",
+                        )
                     fk.patch_u32(
                         "amfi.adhoc_accept_w19",
                         w19_va,
@@ -10255,6 +10490,95 @@ def patch_memorystatus_desktop_swap(fk: FilesetKernel) -> None:
         ),
     )
 
+    # 5b. Skip _memstat_get_system_status / proc_list_lock walk on every VM_memorystatus_1
+    #     wakeup and zero `memorystatus_jetsam_threads_active` so _vm_pageout_scan /
+    #     _vm_compressor_put / _vm_consider_waking_compactor_swapper do not wake priority-95
+    #     VM_memorystatus_1 thousands of times/sec only for vm.memorystatus_thread_no_spin to
+    #     immediately go back to sleep (was burning ~83% of a core + stalling proc_list_lock).
+    mt_entry_va = None
+    for va in range(no_spin_beq_va - 0x400, no_spin_beq_va, 4):
+        if fk.read_u32(va) == 0xD503237F:  # pacibsp
+            mt_entry_va = va
+            break
+    if mt_entry_va is None:
+        raise LookupError(f"Could not find _memorystatus_thread prologue before {no_spin_beq_va:#x}")
+
+    sched_wait_va = None
+    init_tbnz_va = None
+    for va in range(mt_entry_va, mt_entry_va + 0x140, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        # Early sleep block before init check: `adrp x16, ... ; add x16, x16, ... ; mov x17, #0xd507`
+        if (
+            sched_wait_va is None
+            and (w0 & 0x9F00001F) == 0x90000010  # adrp x16, ...
+            and (w1 & 0xFF8003FF) == 0x91000210  # add x16, x16, #imm
+            and fk.read_u32(va + 8) == 0xD29AA0F1  # mov x17, #0xd507
+        ):
+            sched_wait_va = va
+        # `ldrb w8, [x19]` (0x39400268) ; `tbnz w8, #0, <loop_body>` (0x3700....)
+        if (
+            init_tbnz_va is None
+            and w0 == 0x39400268
+            and (w1 & 0xFFF8001F) == 0x37000008
+        ):
+            init_tbnz_va = va + 4
+    if sched_wait_va is None or init_tbnz_va is None:
+        raise LookupError(
+            f"Could not locate _memorystatus_thread early sleep target ({sched_wait_va}) / "
+            f"init tbnz ({init_tbnz_va}) in {mt_entry_va:#x}"
+        )
+    delta_insns = (sched_wait_va - init_tbnz_va) // 4
+    if not (-0x2000 <= delta_insns < 0x2000):
+        raise LookupError(f"tbnz range overflow: {init_tbnz_va:#x} -> {sched_wait_va:#x}")
+    tbnz_sleep_insn = 0x37000008 | ((delta_insns & 0x3FFF) << 5)
+    fk.patch_u32(
+        "vm.memorystatus_thread_early_sleep",
+        init_tbnz_va,
+        tbnz_sleep_insn,
+        expected_insn=fk.read_u32(init_tbnz_va),
+        note=(
+            f"Skip _memstat_get_system_status/proc_list_lock scan on VM_memorystatus_1 wakeups "
+            f"({init_tbnz_va:#x} -> {sched_wait_va:#x})"
+        ),
+    )
+
+    mjt_str_va = fk.find_cstring(b"max_jetsam_threads\x00", "com.apple.kernel")
+    mjt_xrefs = fk.find_adrp_add_xrefs(mjt_str_va, "com.apple.kernel")
+    if len(mjt_xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to 'max_jetsam_threads', got {len(mjt_xrefs)}")
+    max_jt_va = None
+    for va in range(mjt_xrefs[0], mjt_xrefs[0] + 0x24, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        if (w0 & 0x9F000000) == 0x90000000 and (w1 & 0xFF800000) == 0x91000000 and (w0 & 31) == ((w1 >> 5) & 31):
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            cand = ((va & ~0xFFF) + (imm << 12)) + ((w1 >> 10) & 0xFFF)
+            if cand != mjt_str_va:
+                max_jt_va = cand
+                break
+    if max_jt_va is None:
+        raise LookupError(f"Could not resolve max_jetsam_threads variable near {mjt_xrefs[0]:#x}")
+    active_jt_va = max_jt_va - 4
+    active_xrefs = fk.find_adrp_add_xrefs(active_jt_va, "com.apple.kernel")
+    if len(active_xrefs) < 10 or fk.read_u32(active_jt_va) != 1:
+        raise LookupError(
+            f"Unexpected memorystatus_jetsam_threads_active @ {active_jt_va:#x}: "
+            f"val={fk.read_u32(active_jt_va)}, xrefs={len(active_xrefs)}"
+        )
+    fk.patch_bytes(
+        "vm.memorystatus_no_wake",
+        active_jt_va,
+        struct.pack("<I", 0),
+        expected=struct.pack("<I", 1),
+        note=(
+            f"Set memorystatus_jetsam_threads_active 1 -> 0 ({active_jt_va:#x}) so VM pageout/"
+            f"compressor paths never wake priority-95 VM_memorystatus_1 (matches !CONFIG_JETSAM macOS)"
+        ),
+    )
+
     ps_tbz_va = None
     ps_skip_va = None
     th_tbnz_va = None
@@ -12451,6 +12775,7 @@ def patch_bsd_desktop_limits(fk: FilesetKernel) -> None:
         ("com.apple.kernel", b"swapfile_size_max", 1073741824, "min", "vm.desktop_swapfile_size_max"),
         ("com.apple.kernel", b"swapfile_size_min", 268435456, "min", "vm.desktop_swapfile_size_min"),
     ]
+    swapfile_size_min_va = None
     for width, spec_list in ((4, specs), (8, quad_specs)):
         for kext_id, name_bytes, target_val, mode, patch_name in spec_list:
             if kext_id not in fk.entries:
@@ -12484,6 +12809,8 @@ def patch_bsd_desktop_limits(fk: FilesetKernel) -> None:
                     f"Expected 1 sysctl_oid backing slot for {name_bytes.decode()} in {kext_id}, got {len(arg1_vas)}"
                 )
             slot_va = arg1_vas[0]
+            if name_bytes == b"swapfile_size_min":
+                swapfile_size_min_va = slot_va
             cur = fk.read_u64(slot_va) if width == 8 else fk.read_u32(slot_va)
             should_patch = (cur < target_val) if mode == "min" else (cur != target_val)
             if should_patch:
@@ -12495,6 +12822,58 @@ def patch_bsd_desktop_limits(fk: FilesetKernel) -> None:
                     expected=struct.pack(fmt_ch, cur),
                     note=f"{name_bytes.decode()}: {cur} -> {target_val} (macOS desktop parity)",
                 )
+
+    # Also scale `_vm_compressor_swap_init`'s hardcoded `MAX_SWAP_FILE_SIZE` (128 MiB -> 1 GiB)
+    # used to compute `reclaim_threshold_bytes` (1.7x) and `reclaim_min_bytes` (1.3x).
+    # Without this, raising `swapfile_size_max` to 1 GiB leaves `reclaim_threshold_bytes` at
+    # 217.5 MiB (< 1 GiB!), causing `_vm_swap_reclaim` to immediately thrash/reclaim/truncate
+    # every newly created 1 GiB swapfile in a tight NVMe I/O loop.
+    if swapfile_size_min_va is not None:
+        ke = fk.entries["com.apple.kernel"]
+        tseg = ke.segments["__TEXT_EXEC"]
+        tdata = fk.buf[tseg.fileoff : tseg.fileoff + tseg.filesize]
+        target_page = swapfile_size_min_va & ~0xFFF
+        target_off_q = (swapfile_size_min_va & 0xFFF) >> 3
+        reclaim_mov_va = None
+        for off in range(0, len(tdata) - 0x30, 4):
+            w0 = struct.unpack_from("<I", tdata, off)[0]
+            if (w0 & 0x9F000000) != 0x90000000:
+                continue
+            va = tseg.vmaddr + off
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            if ((va & ~0xFFF) + (imm << 12)) != target_page:
+                continue
+            w1 = struct.unpack_from("<I", tdata, off + 4)[0]
+            # ldr xRt, [xRn, #swapfile_size_min_off]
+            if (w1 & 0xFFC00000) != 0xF9400000 or ((w1 >> 5) & 31) != (w0 & 31) or ((w1 >> 10) & 0xFFF) != target_off_q:
+                continue
+            # Within +0x24 bytes, look for `mov wR, #0x8000000` (0x52A10000 | rd) followed by udiv + `mov w_, #0xcccd`
+            for d in range(8, 0x24, 4):
+                wm = struct.unpack_from("<I", tdata, off + d)[0]
+                if (wm & 0xFFFFFFE0) == 0x52A10000:  # movz wR, #0x800, lsl #16 (128 MiB)
+                    w_div = struct.unpack_from("<I", tdata, off + d + 4)[0]
+                    w_cc = struct.unpack_from("<I", tdata, off + d + 12)[0]
+                    if (w_div & 0xFFE0FC00) == 0x1AC00800 and (w_cc & 0xFFFFFFE0) == 0x529999A0:
+                        reclaim_mov_va = va + d
+                        break
+            if reclaim_mov_va is not None:
+                break
+        if reclaim_mov_va is None:
+            raise LookupError("Could not locate hardcoded 128 MiB MAX_SWAP_FILE_SIZE in _vm_compressor_swap_init")
+        orig_mov = fk.read_u32(reclaim_mov_va)
+        new_mov = 0x52A80000 | (orig_mov & 31)  # movz wR, #0x4000, lsl #16 (1 GiB -> 1.70 GiB / 1.30 GiB reclaim)
+        fk.patch_u32(
+            "vm.desktop_swap_reclaim_thresholds",
+            reclaim_mov_va,
+            new_mov,
+            expected_insn=orig_mov,
+            note=(
+                f"Scale _vm_compressor_swap_init MAX_SWAP_FILE_SIZE 128 MiB -> 1 GiB ({reclaim_mov_va:#x}) "
+                f"so reclaim_threshold=1.70 GiB / reclaim_min=1.30 GiB match 1 GiB swapfiles and real macOS"
+            ),
+        )
 
     # Also raise POSIX AIO, TCP/UDP buffer, and process table ceilings whose sysctl_oids
     # either use custom handlers (arg1=0) or share a leaf name across multiple protocols
@@ -13473,6 +13852,9 @@ def _apply_all_kernel_patches_inner(
     patch_amfi_research_mode(fk)
     patch_amfi_dyld_policy(fk)
     patch_amfi_map_jit(fk)
+    patch_amfi_macos_task_policy(fk)
+    patch_bsd_allow_dyld_sim(fk)
+    patch_image4_macos_cryptex_class(fk)
     patch_ppl_allow_map_jit(fk)
     patch_vm_map_macos_jit(fk)
     patch_ipc_control_port_options_macos(fk)

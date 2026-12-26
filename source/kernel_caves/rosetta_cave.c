@@ -184,6 +184,7 @@ extern void     sr_enter_x86_64_reject(void);
 extern void     load_segment_align_resume(void);
 extern void     map_segment_resume(void);
 extern void     ipc_validate_kmsg_resume(void);
+extern void     ipc_validate_kmsg_dest_check(void);
 extern void     parse_machfile_hdr_size_resume(void);
 extern void     fatfile_getarch_match_resume(void);
 extern void     vm_map_protect_resume(void);
@@ -2332,6 +2333,20 @@ __attribute__((naked)) void cave_ipc_validate_kmsg_policy(void) {
         "lsr x23, x20, #0x28\n"
         "ldp x29, x30, [sp], #16\n"
         "b   ipc_validate_kmsg_resume\n"
+    );
+}
+
+/* Match macOS XNU_TARGET_OS_OSX MACH64_SEND_ANY (bit 35 = 0x8_0000_0000) in
+ * _ipc_validate_kmsg_header_from_user: macOS skips destination CFI validation
+ * whenever `(option64 & (MACH64_MACH_MSG2 | MACH64_SEND_ANY)) != MACH64_MACH_MSG2`.
+ * iPadOS checks only bit 63 (MACH64_MACH_MSG2), raising fatal EXC_GUARD
+ * kGUARD_EXC_INVALID_OPTIONS (3) on macOS callers using MACH64_SEND_ANY
+ * (e.g. Xcode debugged apps with libLogRedirect/libViewDebuggerSupport). */
+__attribute__((naked)) void cave_ipc_validate_kmsg_send_any(void) {
+    __asm__ volatile(
+        "tbz  x2, #63, cave_ipc_validate_kmsg_policy\n"
+        "tbnz x2, #35, cave_ipc_validate_kmsg_policy\n"
+        "b    ipc_validate_kmsg_dest_check\n"
     );
 }
 
