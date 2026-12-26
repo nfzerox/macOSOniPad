@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>TouchRotateServiceFilter</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.apple.hid.TouchRotateServiceFilter</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>TouchRotateServiceFilter</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>Matching</key>
+	<dict>
+		<key>DeviceUsagePairs</key>
+		<array>
+			<dict>
+				<key>DeviceUsage</key>
+				<integer>4</integer>
+				<key>DeviceUsagePage</key>
+				<integer>13</integer>
+			</dict>
+		</array>
+	</dict>
+	<key>NSPrincipalClass</key>
+	<string>TouchRotateServiceFilter</string>
+</dict>
+</plist>

@@ -62,6 +62,9 @@ extern void *k_kernel_task_ptr[];
 extern void *k_proc_find(int pid);
 extern int k_proc_rele(void *proc);
 extern int k_proc_pidversion(void *proc);
+extern void *k_kalloc_data(uint64_t size, int flags);
+extern void k_kfree_data(void *ptr, uint64_t size);
+extern void cave_auditsdev_notify(uint32_t event, const void *aia, void *proc);
 extern int ioacc_configure_power_orig(void *mgr, uint32_t mode);
 extern int ioacc_configure_power_post(void *mgr, uint32_t enabled);
 extern int diag_corpse_pid_orig(void *proc);
@@ -90,8 +93,12 @@ extern void pspa_apply_err(void);
 
 #define DEFAULT_AUID      0xffffffffu /* AU_DEFAUDITID */
 #define INITIAL_ASID      100000u     /* macOS audit session IDs start at 100000 */
-#define MAX_ASID_SESSIONS 56
-#define AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS 0x10u
+#define MAX_ASID_SESSIONS 1024
+#define AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS 0x0010u
+#define AU_SESSION_FLAG_IS_REMOTE          0x1000u
+#define AU_SESSION_FLAG_HAS_CONSOLE_ACCESS 0x2000u
+#define AUE_SESSION_START                  44901u
+#define AUE_SESSION_UPDATE                 44902u
 #define IKOT_AUDIT_SYNTH  0x30u       /* unused kobject slot, no NSREQUEST */
 
 #define A_OLDGETCOND    20
@@ -149,7 +156,8 @@ struct auditpinfo_k {
 static volatile uint32_t g_audit_lock;
 static uint32_t g_next_asid;
 static uint32_t g_asid_sess_evict;
-static struct asid_session g_asid_sessions[MAX_ASID_SESSIONS];
+static struct asid_session  g_asid_root;  /* slot 0 (INITIAL_ASID), always valid */
+static struct asid_session *g_asid_table; /* 1024-entry heap table via kalloc_data */
 
 static inline void *sign_ia_addr(void *fn, void *slot_addr) {
     void *signed_fn = fn;
@@ -232,11 +240,32 @@ static inline void *proc_get_ipc_space(void *p) {
     return space;
 }
 
+/* Allocate the 1024-entry audit session table lazily outside spinlocks.
+ * Once allocated, pointers to &tbl[i].aia live forever (stored in ucred+0x80). */
+__attribute__((noinline))
+static void audit_ensure_table(void) {
+    if (__atomic_load_n(&g_asid_table, __ATOMIC_ACQUIRE)) return;
+    struct asid_session *tbl = (struct asid_session *)k_kalloc_data(
+        (uint64_t)MAX_ASID_SESSIONS * sizeof(struct asid_session), 4 /* Z_WAITOK_ZERO */);
+    if (!tbl) return;
+    struct asid_session *expected = (struct asid_session *)0;
+    if (!__atomic_compare_exchange_n(&g_asid_table, &expected, tbl, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        k_kfree_data(tbl, (uint64_t)MAX_ASID_SESSIONS * sizeof(struct asid_session));
+    }
+}
+
 __attribute__((noinline))
 static struct asid_session *audit_find_session_locked(uint32_t asid) {
-    for (int i = 0; i < MAX_ASID_SESSIONS; i++) {
-        if (g_asid_sessions[i].aia.ai_asid == asid && asid != 0u) {
-            return &g_asid_sessions[i];
+    if (!asid) return (struct asid_session *)0;
+    if (asid == INITIAL_ASID) {
+        if (g_asid_root.aia.ai_asid == INITIAL_ASID) return &g_asid_root;
+        return (struct asid_session *)0;
+    }
+    struct asid_session *tbl = __atomic_load_n(&g_asid_table, __ATOMIC_RELAXED);
+    if (!tbl) return (struct asid_session *)0;
+    for (int i = 1; i < MAX_ASID_SESSIONS; i++) {
+        if (tbl[i].aia.ai_asid == asid) {
+            return &tbl[i];
         }
     }
     return (struct asid_session *)0;
@@ -247,35 +276,47 @@ static struct asid_session *audit_get_or_alloc_session_locked(uint32_t asid, voi
     if (evicted_port_out) *evicted_port_out = (void *)0;
     if (!asid || asid == 0xffffffffu) asid = INITIAL_ASID;
     if (asid == INITIAL_ASID) {
-        if (g_asid_sessions[0].aia.ai_asid != INITIAL_ASID) {
-            g_asid_sessions[0].port = (void *)0;
-            audit_fill_aia(&g_asid_sessions[0].aia, INITIAL_ASID, DEFAULT_AUID, 1ull);
+        if (g_asid_root.aia.ai_asid != INITIAL_ASID) {
+            g_asid_root.port = (void *)0;
+            audit_fill_aia(&g_asid_root.aia, INITIAL_ASID, DEFAULT_AUID, 1ull);
         }
-        return &g_asid_sessions[0];
+        return &g_asid_root;
+    }
+    struct asid_session *tbl = __atomic_load_n(&g_asid_table, __ATOMIC_RELAXED);
+    if (!tbl) {
+        if (g_asid_root.aia.ai_asid != INITIAL_ASID) {
+            g_asid_root.port = (void *)0;
+            audit_fill_aia(&g_asid_root.aia, INITIAL_ASID, DEFAULT_AUID, 1ull);
+        }
+        return &g_asid_root;
     }
     struct asid_session *free_s = (struct asid_session *)0;
     for (int i = 1; i < MAX_ASID_SESSIONS; i++) {
-        if (g_asid_sessions[i].aia.ai_asid == asid) return &g_asid_sessions[i];
-        if (!free_s && g_asid_sessions[i].aia.ai_asid == 0u) free_s = &g_asid_sessions[i];
+        if (tbl[i].aia.ai_asid == asid) return &tbl[i];
+        if (!free_s && tbl[i].aia.ai_asid == 0u) free_s = &tbl[i];
     }
     if (!free_s) {
-        /* Slot 0 (root INITIAL_ASID) is permanently pinned; prefer evicting
-         * transient sessions (auid == DEFAULT_AUID) so Aqua login sessions
-         * never lose their session record or Mach port under long uptimes.
-         * The login window's session has no auid yet, but without its flag
-         * launchd refuses the login ("does not have graphical access") and
-         * the password is asked for again. */
+        /* Never evict slot 0 (INITIAL_ASID), early boot/system/user sessions
+         * (asid < INITIAL_ASID + 64), or any GUI/console session.
+         * Pass 1: transient DEFAULT_AUID sessions; Pass 2: remote (sshd) sessions;
+         * Pass 3: any non-GUI/non-console session >= INITIAL_ASID + 64. */
+        const uint64_t protect_mask = AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS | AU_SESSION_FLAG_HAS_CONSOLE_ACCESS;
         int start = 1 + (int)(g_asid_sess_evict++ % (MAX_ASID_SESSIONS - 1));
-        int idx = start;
-        for (int k = 0; k < MAX_ASID_SESSIONS - 1; k++) {
-            int cand = 1 + ((start - 1 + k) % (MAX_ASID_SESSIONS - 1));
-            if (g_asid_sessions[cand].aia.ai_auid == DEFAULT_AUID &&
-                !(g_asid_sessions[cand].aia.ai_flags & AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS)) {
+        int idx = -1;
+        for (int pass = 0; pass < 3 && idx < 0; pass++) {
+            for (int k = 0; k < MAX_ASID_SESSIONS - 1; k++) {
+                int cand = 1 + ((start - 1 + k) % (MAX_ASID_SESSIONS - 1));
+                const struct auditinfo_addr_k *ca = &tbl[cand].aia;
+                if (ca->ai_asid < INITIAL_ASID + 64u) continue;
+                if (ca->ai_flags & protect_mask) continue;
+                if (pass == 0 && ca->ai_auid != DEFAULT_AUID) continue;
+                if (pass == 1 && !(ca->ai_flags & AU_SESSION_FLAG_IS_REMOTE)) continue;
                 idx = cand;
                 break;
             }
         }
-        free_s = &g_asid_sessions[idx];
+        if (idx < 0) idx = start;
+        free_s = &tbl[idx];
         if (evicted_port_out && free_s->port) {
             *evicted_port_out = free_s->port;
         }
@@ -287,6 +328,7 @@ static struct asid_session *audit_get_or_alloc_session_locked(uint32_t asid, voi
 
 static void *audit_get_or_create_port(uint32_t asid) {
     if (!asid || asid == 0xffffffffu) asid = INITIAL_ASID;
+    audit_ensure_table();
     void *port = (void *)0;
     uint64_t daif = audit_lock_acquire();
     struct asid_session *s = audit_find_session_locked(asid);
@@ -319,10 +361,17 @@ static uint32_t audit_lookup_asid_by_port(void *port) {
     uint32_t found = 0;
     if (!port) return 0;
     uint64_t daif = audit_lock_acquire();
-    for (int i = 0; i < MAX_ASID_SESSIONS; i++) {
-        if (g_asid_sessions[i].port == port && g_asid_sessions[i].aia.ai_asid) {
-            found = g_asid_sessions[i].aia.ai_asid;
-            break;
+    if (g_asid_root.port == port && g_asid_root.aia.ai_asid) {
+        found = g_asid_root.aia.ai_asid;
+    } else {
+        struct asid_session *tbl = __atomic_load_n(&g_asid_table, __ATOMIC_RELAXED);
+        if (tbl) {
+            for (int i = 1; i < MAX_ASID_SESSIONS; i++) {
+                if (tbl[i].port == port && tbl[i].aia.ai_asid) {
+                    found = tbl[i].aia.ai_asid;
+                    break;
+                }
+            }
         }
     }
     audit_lock_release(daif);
@@ -394,6 +443,7 @@ static int audit_cred_set_aia_cb(struct audit_cred_update_block *blk, void *old_
 
 __attribute__((noinline))
 static void *audit_get_session_aia(uint32_t asid) {
+    audit_ensure_table();
     void *evicted = (void *)0;
     uint64_t daif = audit_lock_acquire();
     struct asid_session *s = audit_get_or_alloc_session_locked(asid, &evicted);
@@ -479,14 +529,18 @@ int cave_auditon(void *p, void *uap, int32_t *retval) {
         uint64_t flags = 0;
         int err = copyin(u_ptr, &flags, sizeof(flags));
         if (err) return err;
+        audit_ensure_table();
         void *evicted = (void *)0;
         uint32_t asid = audit_read_proc_cred_asid(p);
         uint64_t daif = audit_lock_acquire();
         struct asid_session *s = audit_get_or_alloc_session_locked(asid, &evicted);
         s->aia.ai_flags = flags;
+        struct auditinfo_addr_k snap;
+        audit_fill_aia(&snap, s->aia.ai_asid, s->aia.ai_auid, s->aia.ai_flags);
         audit_lock_release(daif);
         if (evicted) ipc_port_release_send(evicted);
         audit_sync_proc_cred(p, asid, 0u);
+        cave_auditsdev_notify(AUE_SESSION_UPDATE, &snap, p);
         retval[0] = 0;
         return 0;
     }
@@ -567,14 +621,18 @@ int cave_setauid(void *p, void *uap, int32_t *retval) {
     if (!u_ptr) return EFAULT;
     int err = copyin(u_ptr, &auid, sizeof(auid));
     if (err) return err;
+    audit_ensure_table();
     void *evicted = (void *)0;
     uint32_t asid = audit_read_proc_cred_asid(p);
     uint64_t daif = audit_lock_acquire();
     struct asid_session *s = audit_get_or_alloc_session_locked(asid, &evicted);
     s->aia.ai_auid = auid;
+    struct auditinfo_addr_k snap;
+    audit_fill_aia(&snap, s->aia.ai_asid, s->aia.ai_auid, s->aia.ai_flags);
     audit_lock_release(daif);
     if (evicted) ipc_port_release_send(evicted);
     audit_sync_proc_cred(p, asid, 2u);
+    cave_auditsdev_notify(AUE_SESSION_UPDATE, &snap, p);
     retval[0] = 0;
     return 0;
 }
@@ -611,18 +669,25 @@ int cave_setaudit_addr(void *p, void *uap, int32_t *retval) {
     struct auditinfo_addr_k info;
     int err = copyin(u_ptr, &info, sizeof(info));
     if (err) return err;
+    audit_ensure_table();
     uint64_t daif = audit_lock_acquire();
     uint32_t assigned_asid = info.ai_asid;
+    int is_new = 0;
     if (assigned_asid == 0xffffffffu || assigned_asid == 0u) {
         /* AU_ASSIGN_ASID (-1) or 0 MUST allocate a fresh unique session ID and
          * write it back to userspace so launchd & SessionCreate record the real ASID! */
         assigned_asid = audit_alloc_asid_locked();
         info.ai_asid = assigned_asid;
+        is_new = 1;
+    } else if (!audit_find_session_locked(assigned_asid)) {
+        is_new = 1;
     }
     void *evicted = (void *)0;
     struct asid_session *sess = audit_get_or_alloc_session_locked(assigned_asid, &evicted);
     sess->aia.ai_auid = info.ai_auid;
     sess->aia.ai_flags = info.ai_flags;
+    struct auditinfo_addr_k snap;
+    audit_fill_aia(&snap, sess->aia.ai_asid, sess->aia.ai_auid, sess->aia.ai_flags);
     audit_lock_release(daif);
     if (evicted) ipc_port_release_send(evicted);
 
@@ -631,6 +696,7 @@ int cave_setaudit_addr(void *p, void *uap, int32_t *retval) {
     if (err) return err;
 
     audit_sync_proc_cred(p, assigned_asid, 2u);
+    cave_auditsdev_notify(is_new ? AUE_SESSION_START : AUE_SESSION_UPDATE, &snap, p);
     retval[0] = 0;
     return 0;
 }

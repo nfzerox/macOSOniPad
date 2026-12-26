@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 extern int copyin(uint64_t uaddr, void *kaddr, uint64_t len);
+extern int copyout(const void *kaddr, uint64_t uaddr, uint64_t len);
 extern void ml_sign_thread_state(void *st, uint64_t pc, uint64_t cpsr,
                                  uint64_t lr, uint64_t x16, uint64_t x17);
 extern void sleh_undef_prev_trampoline(void);
@@ -616,6 +617,22 @@ static inline void neon_dot_step(void *vd, const void *vn, const void *vm_or_ele
     }
 }
 
+static inline uint32_t set_nzcv_add32(uint32_t cpsr, uint32_t a, uint32_t b, uint32_t r) {
+    uint32_t n = r >> 31;
+    uint32_t z = (r == 0u) ? 1u : 0u;
+    uint32_t c = (r < a) ? 1u : 0u;
+    uint32_t v = ((~(a ^ b) & (a ^ r)) >> 31) & 1u;
+    return (cpsr & 0x0FFFFFFFu) | (n << 31) | (z << 30) | (c << 29) | (v << 28);
+}
+
+static inline uint32_t set_nzcv_sub32(uint32_t cpsr, uint32_t a, uint32_t b, uint32_t r) {
+    uint32_t n = r >> 31;
+    uint32_t z = (r == 0u) ? 1u : 0u;
+    uint32_t c = (a >= b) ? 1u : 0u;
+    uint32_t v = (((a ^ b) & (a ^ r)) >> 31) & 1u;
+    return (cpsr & 0x0FFFFFFFu) | (n << 31) | (z << 30) | (c << 29) | (v << 28);
+}
+
 static inline uint32_t set_nzcv_add64(uint32_t cpsr, uint64_t a, uint64_t b, uint64_t r) {
     uint32_t n = (uint32_t)(r >> 63);
     uint32_t z = (r == 0ULL) ? 1u : 0u;
@@ -738,21 +755,68 @@ int emulate_arm64_fhm_el0(void *state_ptr) {
         return 1;
     }
 
+    /* 0b. Fast-path FEAT_LRCPC2 (STLUR* / LDAPUR*) at the front of the EC=0x00 chain
+     *     (eliminates 2 trampoline hops + 2 redundant copyin calls on every atomic
+     *     load/store-release trap in Geekbench 7 / libc++ / libdispatch).
+     *     Falls through to macos_compat_cave on MAP_JIT copyout failure. */
+    if ((w & 0x3F200C00u) == 0x19000000u) {
+        uint32_t size = (w >> 30) & 3u;
+        uint32_t opc = (w >> 22) & 3u;
+        if (!(size == 3u && opc >= 2u) && !(size == 2u && opc == 3u)) {
+            int64_t imm9 = (int64_t)(int32_t)(((w >> 12) & 0x1FFu) << 23) >> 23;
+            uint32_t rn = (w >> 5) & 31u;
+            uint32_t rt = w & 31u;
+            uint64_t *xregs = (uint64_t *)(st + 0x08u);
+            uint64_t base = (rn == 31u) ? *(const uint64_t *)(st + 0x100u) : xregs[rn];
+            uint64_t addr = base + (uint64_t)imm9;
+            uint64_t nbytes = 1ULL << size;
+            int ok = 1;
+            if (opc == 0u) {
+                uint64_t v = (rt < 31u) ? xregs[rt] : 0ULL;
+                __asm__ volatile("dmb ish\n" ::: "memory");
+                if (copyout(&v, addr, nbytes) != 0) ok = 0; /* let macos_compat handle MAP_JIT */
+            } else {
+                uint64_t v = 0ULL;
+                if (copyin(addr, &v, nbytes) != 0) ok = 0;
+                else {
+                    __asm__ volatile("dmb ish\n" ::: "memory");
+                    if (opc == 2u) {
+                        uint32_t sh = 64u - (8u << size);
+                        v = (uint64_t)((int64_t)(v << sh) >> sh);
+                    } else if (opc == 3u) {
+                        uint32_t sh = 32u - (8u << size);
+                        v = (uint64_t)(uint32_t)((int32_t)((uint32_t)v << sh) >> sh);
+                    }
+                    if (rt < 31u) xregs[rt] = v;
+                }
+            }
+            if (ok) {
+                uint64_t new_pc = pc + 4u;
+                *(uint64_t *)(st + 0x108u) = new_pc;
+                ml_sign_thread_state(st, new_pc, (uint64_t)cpsr,
+                                     *(const uint64_t *)(st + 0xF8u),
+                                     *(const uint64_t *)(st + 0x88u),
+                                     *(const uint64_t *)(st + 0x90u));
+                return 1;
+            }
+            return 0;
+        }
+    }
+
     /* 1. FEAT_DotProd: UDOT / SDOT (vector & by-element, 2S & 4S)
-     * Hardware-NEON accelerated in-cave loop engine: fetches up to 8 insns
-     * before pc (to capture loop headers like LDP Q right before the first
-     * SDOT) and up to 120 insns total on the same 16 KiB page, then executes
-     * entire inner GEMM / SAD / convolution loops (including in-buffer
-     * branches up to 2048 steps per trap) using hardware SMULL/UMULL/SADDLP/
-     * UADDLP/ADDP/ADD inside IRQ-masked NEON bursts.
+     * Hardware-NEON accelerated in-cave loop engine: fetches up to 24 insns
+     * before pc (to capture loop headers like LDP/LDUR Q right before the first
+     * SDOT) and up to 160 insns total on the same 16 KiB page, then executes
+     * entire inner GEMM / SAD / convolution / GGML loops (including in-buffer
+     * branches up to 4096 steps per trap) using hardware NEON inside IRQ-masked bursts.
      */
     if (((w & 0x9FE0FC00u) == 0x0E809400u) || ((w & 0x9FC0F400u) == 0x0F80E000u)) {
-        uint32_t insns[120];
+        uint32_t insns[160];
         uint32_t page_off_insns = (uint32_t)((pc & 0x3FFFu) >> 2);
-        uint32_t back = (page_off_insns > 8u) ? 8u : page_off_insns;
+        uint32_t back = (page_off_insns > 24u) ? 24u : page_off_insns;
         uint64_t buf_base = pc - (uint64_t)back * 4u;
         uint32_t max_in = (uint32_t)((0x4000u - (uint32_t)(buf_base & 0x3FFFu)) >> 2);
-        if (max_in > 120u) max_in = 120u;
+        if (max_in > 160u) max_in = 160u;
         uint32_t fetched;
         uint32_t idx;
         if (max_in > 1u && copyin(buf_base, insns, (uint64_t)max_in * 4u) == 0) {
@@ -771,7 +835,7 @@ int emulate_arm64_fhm_el0(void *state_ptr) {
         int neon_active = 0;
 
         uint32_t steps = 0u;
-        while (idx < fetched && steps < 2048u) {
+        while (idx < fetched && steps < 4096u) {
             uint32_t cw = insns[idx];
             int is_vec = ((cw & 0x9FE0FC00u) == 0x0E809400u);
             int is_elm = ((cw & 0x9FC0F400u) == 0x0F80E000u);
@@ -873,6 +937,55 @@ int emulate_arm64_fhm_el0(void *state_ptr) {
                 pc += 4u; idx++; steps++;
                 continue;
             }
+            /* Interleaved LDUR Qt, [Xn|SP, #simm9] */
+            if ((cw & 0xFFE00C00u) == 0x3CC00000u) {
+                if (neon_active) { neon_exit(saved_daif, qsave); neon_active = 0; }
+                uint32_t rt = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                int32_t simm9 = ((int32_t)((cw >> 12) & 0x1FFu) << 23) >> 23;
+                uint64_t base = (rn == 31u) ? *(const uint64_t *)(st + 0x100u) : xregs[rn];
+                uint64_t tmp[2];
+                if (copyin(base + (uint64_t)(int64_t)simm9, tmp, 16u) != 0) break;
+                uint64_t *q1 = (uint64_t *)(st + 0x140u + (uint64_t)rt * 16u);
+                q1[0] = tmp[0]; q1[1] = tmp[1];
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved LDUR Ht, [Xn|SP, #simm9] / LDR Ht, [Xn|SP, #uimm] (scale 2) */
+            if ((cw & 0xFFE00C00u) == 0x7C400000u || (cw & 0xFFC00000u) == 0x7D400000u) {
+                if (neon_active) { neon_exit(saved_daif, qsave); neon_active = 0; }
+                uint32_t rt = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                uint64_t base = (rn == 31u) ? *(const uint64_t *)(st + 0x100u) : xregs[rn];
+                uint64_t addr;
+                if ((cw & 0xFFC00000u) == 0x7D400000u) {
+                    addr = base + (uint64_t)((cw >> 10) & 0xFFFu) * 2u;
+                } else {
+                    int32_t simm9 = ((int32_t)((cw >> 12) & 0x1FFu) << 23) >> 23;
+                    addr = base + (uint64_t)(int64_t)simm9;
+                }
+                uint16_t htmp = 0u;
+                if (copyin(addr, &htmp, 2u) != 0) break;
+                uint64_t *q1 = (uint64_t *)(st + 0x140u + (uint64_t)rt * 16u);
+                q1[0] = (uint64_t)htmp; q1[1] = 0ULL;
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved ADD/SUB/ADDS/SUBS Wd, Wn, #uimm{, LSL #12} (32-bit, non-SP) */
+            if ((cw & 0x9F800000u) == 0x11000000u) {
+                uint32_t op = (cw >> 30) & 1u;
+                uint32_t sf = (cw >> 29) & 1u;
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                if (rn == 31u || (!sf && rd == 31u)) break;
+                uint32_t imm = ((cw >> 10) & 0xFFFu) << (((cw >> 22) & 1u) ? 12u : 0u);
+                uint32_t a = (uint32_t)xregs[rn];
+                uint32_t r = op ? (a - imm) : (a + imm);
+                if (sf) cpsr = op ? set_nzcv_sub32(cpsr, a, imm, r) : set_nzcv_add32(cpsr, a, imm, r);
+                if (rd != 31u) xregs[rd] = (uint64_t)r;
+                pc += 4u; idx++; steps++;
+                continue;
+            }
             /* Interleaved ADD/SUB/ADDS/SUBS Xd, Xn, #uimm{, LSL #12} (non-SP) */
             if ((cw & 0x9F800000u) == 0x91000000u) {
                 uint32_t op = (cw >> 30) & 1u;
@@ -939,6 +1052,37 @@ int emulate_arm64_fhm_el0(void *state_ptr) {
                 }
                 break;
             }
+            /* Interleaved CBZ / CBNZ Wt/Xt (stay in-cave if not taken OR target is in insns[]) */
+            if ((cw & 0x7E000000u) == 0x34000000u) {
+                uint32_t sf = (cw >> 31) & 1u;
+                uint32_t nz = (cw >> 24) & 1u;
+                uint32_t rt = cw & 31u;
+                uint64_t v = (rt == 31u) ? 0ULL : (sf ? xregs[rt] : (uint64_t)(uint32_t)xregs[rt]);
+                int taken = nz ? (v != 0ULL) : (v == 0ULL);
+                if (!taken) {
+                    pc += 4u; idx++; steps++;
+                    continue;
+                }
+                int32_t simm19 = ((int32_t)((cw >> 5) & 0x7FFFFu) << 13) >> 13;
+                uint64_t target = pc + (uint64_t)((int64_t)simm19 * 4);
+                pc = target;
+                steps++;
+                if (target >= buf_base && target < buf_end) {
+                    idx = (uint32_t)((target - buf_base) >> 2);
+                    continue;
+                }
+                break;
+            }
+            /* Interleaved FMOV Wd, Sn */
+            if ((cw & 0xFFFFFC00u) == 0x1E260000u) {
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                if (rd != 31u) {
+                    xregs[rd] = (uint64_t)*(const uint32_t *)(st + 0x140u + (uint64_t)rn * 16u);
+                }
+                pc += 4u; idx++; steps++;
+                continue;
+            }
             /* Interleaved UABD.16B / UABD.8B (video SAD/variance loops) */
             if ((cw & 0xBFE0FC00u) == 0x2E207400u) {
                 if (!neon_active) { neon_enter(&saved_daif, qsave); neon_active = 1; }
@@ -999,8 +1143,8 @@ int emulate_arm64_fhm_el0(void *state_ptr) {
                 pc += 4u; idx++; steps++;
                 continue;
             }
-            /* Interleaved UADDLP / SADDLP Vd.2D, Vn.4S or Vd.4S, Vn.8H (GB7 top SDOT companion: 772 sites) */
-            if ((cw & 0x9FBFCC00u) == 0x0E202800u && ((cw >> 22) & 3u) <= 2u) {
+            /* Interleaved UADDLP / SADDLP Vd.2D, Vn.4S or Vd.4S, Vn.8H or Vd.8H, Vn.16B (GB7 695+ sites) */
+            if ((cw & 0x9F3FFC00u) == 0x0E202800u && ((cw >> 22) & 3u) <= 2u) {
                 if (!neon_active) { neon_enter(&saved_daif, qsave); neon_active = 1; }
                 uint32_t q  = (cw >> 30) & 1u;
                 uint32_t u  = (cw >> 29) & 1u;
@@ -1111,12 +1255,125 @@ int emulate_arm64_fhm_el0(void *state_ptr) {
                 pc += 4u; idx++; steps++;
                 continue;
             }
-            /* Interleaved MOVI Vd.2D, #0 (0x6F00E400) / MOVI Vd.16B/8B, #imm8 */
-            if ((cw & 0xDFFFFFE0u) == 0x4F00E400u) {
+            /* Interleaved MOVI Vd.2D, #0 (0x6F00E400) / MOVI Vd.4S, #0 (0x4F000400) / MOVI Vd.16B/8B, #imm8 */
+            if ((cw & 0xDFFFFFE0u) == 0x4F00E400u || (cw & 0xBFFFFFE0u) == 0x0F000400u) {
                 uint32_t rd = cw & 31u;
                 uint64_t *vd = (uint64_t *)(st + 0x140u + (uint64_t)rd * 16u);
                 vd[0] = 0ULL;
                 vd[1] = 0ULL;
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved USHR Vd.16B, Vn.16B, #shift (immh=1, shift = 16 - immb, e.g. ushr.16b #4) */
+            if ((cw & 0xFFF8FC00u) == 0x6F080400u) {
+                uint32_t immb = (cw >> 16) & 7u;
+                uint32_t sh = 8u - immb;
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                uint8_t *vd = (uint8_t *)(st + 0x140u + (uint64_t)rd * 16u);
+                const uint8_t *vn = (const uint8_t *)(st + 0x140u + (uint64_t)rn * 16u);
+                for (uint32_t i = 0; i < 16u; i++) vd[i] = (uint8_t)(vn[i] >> sh);
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved ADD/SUB Vd.16B, Vn.16B, Vm.16B */
+            if ((cw & 0xDFE0FC00u) == 0x4E208400u) {
+                uint32_t is_sub = (cw >> 29) & 1u;
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                uint32_t rm = (cw >> 16) & 31u;
+                uint8_t *vd = (uint8_t *)(st + 0x140u + (uint64_t)rd * 16u);
+                const uint8_t *vn = (const uint8_t *)(st + 0x140u + (uint64_t)rn * 16u);
+                const uint8_t *vm = (const uint8_t *)(st + 0x140u + (uint64_t)rm * 16u);
+                for (uint32_t i = 0; i < 16u; i++) vd[i] = (uint8_t)(is_sub ? (vn[i] - vm[i]) : (vn[i] + vm[i]));
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved SCVTF Vd.4S, Vn.4S (int32 -> float32) */
+            if ((cw & 0xFFFFFC00u) == 0x4E21D800u) {
+                if (!neon_active) { neon_enter(&saved_daif, qsave); neon_active = 1; }
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                void *vd = st + 0x140u + (uint64_t)rd * 16u;
+                const void *vn = st + 0x140u + (uint64_t)rn * 16u;
+                __asm__ volatile(".arch_extension fp\n.arch_extension simd\nldr q1, [%1]\nscvtf v0.4s, v1.4s\nstr q0, [%0]\n" :: "r"(vd), "r"(vn) : "memory");
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved SCVTF Vd.4S, Vn.4S, #fbits (fixed-point, immh in 4..7 -> fbits = 64 - immh:immb) */
+            if ((cw & 0xFFC0FC00u) == 0x4F00E400u && ((cw >> 19) & 0xFu) >= 4u && ((cw >> 19) & 0xFu) <= 7u) {
+                if (!neon_active) { neon_enter(&saved_daif, qsave); neon_active = 1; }
+                uint32_t fbits = 64u - ((cw >> 16) & 0x3Fu);
+                uint32_t scale_bits = (127u - fbits) << 23;
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                void *vd = st + 0x140u + (uint64_t)rd * 16u;
+                const void *vn = st + 0x140u + (uint64_t)rn * 16u;
+                __asm__ volatile(
+                    ".arch_extension fp\n.arch_extension simd\n"
+                    "ldr q1, [%1]\n"
+                    "dup v2.4s, %w2\n"
+                    "scvtf v0.4s, v1.4s\n"
+                    "fmul v0.4s, v0.4s, v2.4s\n"
+                    "str q0, [%0]\n"
+                    :: "r"(vd), "r"(vn), "r"(scale_bits) : "memory"
+                );
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved FCVT Sd, Hn (scalar fp16 -> fp32) */
+            if ((cw & 0xFFFFFC00u) == 0x1EE24000u) {
+                if (!neon_active) { neon_enter(&saved_daif, qsave); neon_active = 1; }
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                void *vd = st + 0x140u + (uint64_t)rd * 16u;
+                const void *vn = st + 0x140u + (uint64_t)rn * 16u;
+                __asm__ volatile(".arch_extension fp\n.arch_extension simd\nldr h1, [%1]\nfcvt s0, h1\nstr q0, [%0]\n" :: "r"(vd), "r"(vn) : "memory");
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved FMUL Sd, Sn, Sm */
+            if ((cw & 0xFFE0FC00u) == 0x1E200800u) {
+                if (!neon_active) { neon_enter(&saved_daif, qsave); neon_active = 1; }
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                uint32_t rm = (cw >> 16) & 31u;
+                void *vd = st + 0x140u + (uint64_t)rd * 16u;
+                const void *vn = st + 0x140u + (uint64_t)rn * 16u;
+                const void *vm = st + 0x140u + (uint64_t)rm * 16u;
+                __asm__ volatile(".arch_extension fp\n.arch_extension simd\nldr s1, [%1]\nldr s2, [%2]\nfmul s0, s1, s2\nstr q0, [%0]\n" :: "r"(vd), "r"(vn), "r"(vm) : "memory");
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved FMLA Vd.4S, Vn.4S, Vm.4S */
+            if ((cw & 0xFFE0FC00u) == 0x4E20CC00u) {
+                if (!neon_active) { neon_enter(&saved_daif, qsave); neon_active = 1; }
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                uint32_t rm = (cw >> 16) & 31u;
+                void *vd = st + 0x140u + (uint64_t)rd * 16u;
+                const void *vn = st + 0x140u + (uint64_t)rn * 16u;
+                const void *vm = st + 0x140u + (uint64_t)rm * 16u;
+                __asm__ volatile(".arch_extension fp\n.arch_extension simd\nldr q0, [%0]\nldr q1, [%1]\nldr q2, [%2]\nfmla v0.4s, v1.4s, v2.4s\nstr q0, [%0]\n" :: "r"(vd), "r"(vn), "r"(vm) : "memory");
+                pc += 4u; idx++; steps++;
+                continue;
+            }
+            /* Interleaved FMUL / FMLA Vd.4S, Vn.4S, Vm.S[idx] */
+            if ((cw & 0xFFD0F400u) == 0x4F809000u || (cw & 0xFFD0F400u) == 0x4F801000u) {
+                if (!neon_active) { neon_enter(&saved_daif, qsave); neon_active = 1; }
+                int is_fmla = ((cw & 0x00008000u) == 0u);
+                uint32_t rd = cw & 31u;
+                uint32_t rn = (cw >> 5) & 31u;
+                uint32_t rm = (cw >> 16) & 15u;
+                uint32_t eidx = (((cw >> 11) & 1u) << 1) | ((cw >> 21) & 1u);
+                void *vd = st + 0x140u + (uint64_t)rd * 16u;
+                const void *vn = st + 0x140u + (uint64_t)rn * 16u;
+                uint32_t elem = ((const uint32_t *)(st + 0x140u + (uint64_t)rm * 16u))[eidx];
+                if (is_fmla) {
+                    __asm__ volatile(".arch_extension fp\n.arch_extension simd\nldr q0, [%0]\nldr q1, [%1]\ndup v2.4s, %w2\nfmla v0.4s, v1.4s, v2.4s\nstr q0, [%0]\n" :: "r"(vd), "r"(vn), "r"(elem) : "memory");
+                } else {
+                    __asm__ volatile(".arch_extension fp\n.arch_extension simd\nldr q1, [%1]\ndup v2.4s, %w2\nfmul v0.4s, v1.4s, v2.4s\nstr q0, [%0]\n" :: "r"(vd), "r"(vn), "r"(elem) : "memory");
+                }
                 pc += 4u; idx++; steps++;
                 continue;
             }

@@ -3033,6 +3033,7 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "vm_map_switch_back": syms["_vm_map_switch_back"],
             "cdevsw_add": syms["_cdevsw_add"],
             "devfs_make_node": syms["_devfs_make_node"],
+            "cave_auditsdev_init": getattr(fk, "_auditsdev_init_va", syms["_nulldev"]),
             "dev_add_entry": syms["_dev_add_entry"],
             "devfs_propogate": syms["_devfs_propogate"],
             "current_thread": syms["_current_thread"],
@@ -5637,7 +5638,7 @@ def patch_audit_and_csrctl_cave(
     corpse_site = _find_corpse_allowed_pid_bl(fk)
 
     code_budget = 0x2FC0
-    data_budget = 0x1C00
+    data_budget = 0x1000
     code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=sc_map[428])
     k_exec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
     if not (k_exec.vmaddr <= code_va and code_va + code_budget <= k_exec.vmaddr + k_exec.vmsize):
@@ -5777,9 +5778,86 @@ def patch_audit_and_csrctl_cave(
     if ml_phys_write_data_va is None:
         raise LookupError(f"Could not find pacibsp of ml_phys_write_data before {mpw_xrefs[0]:#x}")
 
+    # Compile auditsessions_cave.c (real in-kernel /dev/auditsessions BSM event device)
+    # and resolve kalloc_data/kfree_data for the 1024-entry dynamic audit session table.
+    import json
+    from .config import resolve_symmap_path
+    sdev_sym_p = resolve_symmap_path(fk.source_path)
+    if not sdev_sym_p.is_file():
+        from .symmap import build_symbol_map
+        sm_tmp = build_symbol_map(fk.source_path, verbose=False)
+        sdev_sym_p.parent.mkdir(parents=True, exist_ok=True)
+        sdev_sym_p.write_text(json.dumps(sm_tmp))
+    sdev_k_syms = json.loads(sdev_sym_p.read_text())
+    sdev_k_syms = sdev_k_syms.get("symbols", sdev_k_syms)
+
+    sdev_src = cave_src.parent / "auditsessions_cave.c"
+    sdev_code_budget = 0x1000
+    sdev_data_budget = 0x120
+    try:
+        sdev_va = fk.allocate_exec_cave(sdev_code_budget, align=16, near_va=code_va)
+        sdev_expected_zero = True
+    except RuntimeError:
+        bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+        if bb is None or "__TEXT_EXEC" not in bb.segments:
+            raise
+        bb_seg = bb.segments["__TEXT_EXEC"]
+        sdev_va = None
+        for off in range(0x100, bb_seg.vmsize - sdev_code_budget, 0x100):
+            cand = (bb_seg.vmaddr + off + 15) & ~15
+            if not any(lo < cand + sdev_code_budget and cand < hi for lo, hi in fk._allocated_caves):
+                sdev_va = cand
+                break
+        if sdev_va is None:
+            raise RuntimeError(f"No free {sdev_code_budget:#x}-byte slot in AppleConvergedIPCBBControl for auditsessions_cave")
+        fk._allocated_caves.append((sdev_va, sdev_va + sdev_code_budget))
+        sdev_expected_zero = False
+    sdev_data_va = fk.allocate_data_cave(sdev_data_budget, align=16)
+    sdev_code, sdev_syms, sdev_bss = compile_cave(
+        sdev_src,
+        code_va=sdev_va,
+        data_va=sdev_data_va,
+        externals={
+            "cdevsw_add": sdev_k_syms["_cdevsw_add"],
+            "devfs_make_node": sdev_k_syms["_devfs_make_node"],
+            "k_kalloc_data": sdev_k_syms["_kalloc_data"],
+            "k_kfree_data": sdev_k_syms["_kfree_data"],
+            "k_uiomove": sdev_k_syms["_uiomove"],
+            "k_uio_resid": sdev_k_syms["_uio_resid"],
+            "k_current_proc": sdev_k_syms["_current_proc"],
+            "k_proc_pid": sdev_k_syms["_proc_pid"],
+            "k_proc_ucred": sdev_k_syms["_proc_ucred"],
+            "k_kauth_cred_getuid": sdev_k_syms["_kauth_cred_getuid"],
+            "k_proc_find": proc_find_va,
+            "k_proc_rele": proc_rele_va,
+            "k_clock_get_calendar_microtime": sdev_k_syms["_clock_get_calendar_microtime"],
+            "bsd_tsleep": io_syms["tsleep_va"],
+            "bsd_wakeup": io_syms["wakeup_va"],
+            "k_selrecord": sdev_k_syms["_selrecord"],
+            "k_selwakeup": sdev_k_syms["_selwakeup"],
+            "k_random_cdevsw": sdev_k_syms["_random_cdevsw"],
+        },
+    )
+    if len(sdev_code) > sdev_code_budget or sdev_bss > sdev_data_budget:
+        raise RuntimeError(
+            f"auditsessions_cave exceeded budget: code={len(sdev_code):#x}/{sdev_code_budget:#x}, "
+            f"bss={sdev_bss:#x}/{sdev_data_budget:#x}"
+        )
+    fk.patch_bytes(
+        "cave.auditsessions_code",
+        sdev_va,
+        sdev_code,
+        expected=(b"\x00" * len(sdev_code)) if sdev_expected_zero else bytes(fk.buf[fk.va_to_off(sdev_va):fk.va_to_off(sdev_va) + len(sdev_code)]),
+        note=f"Compiled {sdev_src.name} ({len(sdev_code)} B code @ {sdev_va:#x}, {sdev_bss} B bss @ {sdev_data_va:#x})",
+    )
+    fk._auditsdev_init_va = sdev_syms["cave_auditsdev_init"]
+
     externals = {
         "copyin": copyin_va,
         "copyout": copyout_va,
+        "k_kalloc_data": sdev_k_syms["_kalloc_data"],
+        "k_kfree_data": sdev_k_syms["_kfree_data"],
+        "cave_auditsdev_notify": sdev_syms["cave_auditsdev_notify"],
         "ml_phys_write_data": ml_phys_write_data_va,
         "kauth_cred_proc_update": sugid["kauth_update_va"],
         "exec_sugid_ret_zero": sugid["ret_zero_va"],
@@ -6186,13 +6264,13 @@ def patch_audit_and_csrctl_cave(
         note=f"Compiled {ext_src.name} ({len(ext_code)} B code, FEAT_FRINTTS/SHA512/LRCPC2)",
     )
     fhm_src = cave_src.parent / "arm64_emu_fhm_cave.c"
-    fhm_budget = 0x3000
+    fhm_budget = 0x4000
     if bb is not None and "__TEXT_EXEC" in bb.segments:
-        # Place at +0x7000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
-        # (416 KiB ROX; +0x100 rosetta, +0x1000 sysv_shm, +0x3000 volfs, +0x4000
-        # arm64_emu_ext, +0x5000 xml_ent, +0x7000..+0x9fff arm64_emu_fhm + NEON DotProd)
+        # Place at +0xF000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
+        # (416 KiB ROX; +0x1000 sysv_shm, +0x3000 volfs, +0x4000 arm64_emu_ext,
+        # +0x5000 xml_ent, +0xA000 nullfs_nvram, +0xB000 rosetta, +0xF000..+0x12fff arm64_emu_fhm)
         # and register in _allocated_caves so kextport skips these pages cleanly.
-        fhm_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x7000 + 15) & ~15
+        fhm_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0xF000 + 15) & ~15
         fk._allocated_caves.append((fhm_va, fhm_va + fhm_budget))
         fhm_expected: bytes | None = None
     else:
@@ -6204,6 +6282,7 @@ def patch_audit_and_csrctl_cave(
         data_va=data_va + bss_sz,
         externals={
             "copyin": copyin_va,
+            "copyout": copyout_va,
             "ml_sign_thread_state": externals["ml_sign_thread_state"],
             "sleh_undef_prev_trampoline": ext_syms["arm64_emu_ext_trampoline"],
             "sleh_sync_clean_exit": externals["sleh_sync_clean_exit"],
@@ -9190,6 +9269,83 @@ def patch_ave2_skip_version_check(fk: FilesetKernel) -> None:
         b_insn,
         expected_insn=orig_cbz,
         note=f"Bypass AppleAVE2 minor-version strncmp mismatch (cbz w0 -> b {target_va:#x})",
+    )
+
+
+def patch_ave2_disable_444(fk: FilesetKernel) -> None:
+    """Omit 4:4:4 chroma format (`"444"`) from AppleAVE2's `HEVCEncoderChromaFormat` property.
+
+    macOS's Apple-signed `VCPRealtimeEncoder.bundle` (validated against Apple Trust Anchors
+    by `VTEncoderXPCService`) only supports `xf44`/`x444` 10-bit 4:4:4 compressed hardware DPB
+    buffers on M1+ (`device_type >= 13`); on A12Z/A13 (`device_type == 11..12`), its DPB
+    format mapper returns `0` (`"Unsupported pixel format: xf44"` -> `-12904` / `-12915`),
+    causing AirPlay Mirroring (which negotiates `HEVC_Main44410_AutoLevel` whenever
+    `HEVCEncoderChromaFormat` includes `"444"`) to send black frames to Apple TV.
+
+    Dynamically locates the `%sEncoderChromaFormat` OSArray builder loop (`add xR, xR, #1;
+    cmp xR, #4; b.ne ...`) over `["400", "420", "422", "444"]` in `com.apple.driver.AppleAVE2`
+    and lowers the bound `cmp xR, #4` -> `cmp xR, #3`, so AirPlay Mirroring negotiates
+    `HEVC_Main10_AutoLevel` (`x420`/`xf20`), which unmodified Apple-signed `VCPRealtimeEncoder`
+    natively encodes on A12Z/A13.
+    """
+    bid = "com.apple.driver.AppleAVE2"
+    if bid not in fk.entries:
+        return
+    e = fk.entries[bid]
+    tx = e.segments["__TEXT"]
+    te = e.segments["__TEXT_EXEC"]
+    s_off = fk.buf.find(b"%sEncoderChromaFormat\x00", tx.fileoff, tx.fileoff + tx.filesize)
+    if s_off < 0:
+        return  # Older AppleAVE2 (e.g. 23H) does not publish %sEncoderChromaFormat
+    s_va = tx.vmaddr + (s_off - tx.fileoff)
+    t_page = s_va & ~0xFFF
+    t_off = s_va & 0xFFF
+    xrefs: list[int] = []
+    for off in range(0, te.filesize - 4, 4):
+        va = te.vmaddr + off
+        w0 = struct.unpack_from("<I", fk.buf, te.fileoff + off)[0]
+        if (w0 & 0x9F000000) != 0x90000000:
+            continue
+        imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        if ((va & ~0xFFF) + (imm << 12)) != t_page:
+            continue
+        rd = w0 & 31
+        for d in range(4, 24, 4):
+            if off + d >= te.filesize:
+                break
+            w1 = struct.unpack_from("<I", fk.buf, te.fileoff + off + d)[0]
+            if (w1 & 0xFFC00000) == 0x91000000 and ((w1 >> 5) & 31) == rd and ((w1 >> 10) & 0xFFF) == t_off:
+                xrefs.append(va + d)
+                break
+    matches: set[tuple[int, int, int]] = set()
+    for xva in xrefs:
+        for d in range(4, 0x100, 4):
+            w = struct.unpack_from("<I", fk.buf, fk.va_to_off(xva - d))[0]
+            if (w & 0xFC000000) == 0x94000000:
+                imm26 = w & 0x03FFFFFF
+                if imm26 & (1 << 25):
+                    imm26 -= 1 << 26
+                tgt = (xva - d) + imm26 * 4
+                if te.vmaddr <= tgt < te.vmaddr + te.filesize:
+                    for off in range(0, 0x140, 4):
+                        va = tgt + off
+                        w0, w1, w2 = struct.unpack_from("<III", fk.buf, fk.va_to_off(va))
+                        if (w0 & 0xFFFFFC00) == 0x91000400 and (w0 & 31) == ((w0 >> 5) & 31):
+                            reg = w0 & 31
+                            if w1 == (0xF100101F | (reg << 5)) and (w2 & 0xFF00001F) == 0x54000001:
+                                matches.add((va + 4, reg, w1))
+    if len(matches) != 1:
+        raise LookupError(f"Expected 1 AppleAVE2 ChromaFormat loop bound in {bid}, got {len(matches)}")
+    cmp_va, reg, orig_cmp = next(iter(matches))
+    new_cmp = 0xF1000C1F | (reg << 5)  # cmp x<reg>, #3
+    fk.patch_u32(
+        "media.ave2_disable_444",
+        cmp_va,
+        new_cmp,
+        expected_insn=orig_cmp,
+        note=f"Omit 4:4:4 from AppleAVE2 EncoderChromaFormat (cmp x{reg}, #4 -> #3) for AirPlay Mirroring",
     )
 
 
@@ -13184,8 +13340,14 @@ def _write_cave_manifest(
     for rec in cave_records:
         by_key[(rec["name"], rec["code_va"])] = rec
 
-    # Map code_va -> allocated budget from fk._allocated_caves
+    # Map code_va -> allocated budget from fk._allocated_caves and assert zero overlaps
     allocs = sorted(getattr(fk, "_allocated_caves", ()))
+    for i in range(1, len(allocs)):
+        if allocs[i][0] < allocs[i - 1][1]:
+            raise RuntimeError(
+                f"Overlapping kernel caves in _allocated_caves: "
+                f"{allocs[i-1][0]:#x}..{allocs[i-1][1]:#x} vs {allocs[i][0]:#x}..{allocs[i][1]:#x}"
+            )
     caves: dict[str, dict] = {}
     for (name, code_va), rec in by_key.items():
         budget = rec["code_len"]
@@ -13347,6 +13509,7 @@ def _apply_all_kernel_patches_inner(
     patch_iomfb_fatal_irq_log_only(fk)
     patch_avd_remove_ios_entitlement(fk)
     patch_ave2_skip_version_check(fk)
+    patch_ave2_disable_444(fk)
     patch_ane_and_manifest_macos_paths(fk)
     patch_ios_entitlement_gates_macos(fk)
     if not restore_ramdisk:

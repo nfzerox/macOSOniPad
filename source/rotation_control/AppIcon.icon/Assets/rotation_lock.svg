@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Clean geometric rotation-lock vector (305-deg circular arrow + centered padlock) -->
+  <!-- Outer circular rotation arc (center 512,512; outer r=322, inner r=262, stroke=60) -->
+  <path fill="white" d="
+    M 742 362
+    A 292 292 0 1 0 778 632
+    A 30 30 0 1 0 723 608
+    A 232 232 0 1 1 694 398
+    L 636 420
+    A 20 20 0 0 0 644 458
+    L 786 472
+    A 22 22 0 0 0 809 448
+    L 794 308
+    A 20 20 0 0 0 757 302
+    Z
+  "/>
+  <!-- Centered padlock (shackle + rounded body with evenodd keyhole cutout? clean solid macOS style) -->
+  <path fill="white" fill-rule="evenodd" d="
+    M 426 488
+    L 426 446
+    A 86 86 0 0 1 598 446
+    L 598 488
+    L 606 488
+    C 632 488 650 506 650 532
+    L 650 636
+    C 650 662 632 680 606 680
+    L 418 680
+    C 392 680 374 662 374 636
+    L 374 532
+    C 374 506 392 488 418 488
+    Z
+    M 468 488
+    L 556 488
+    L 556 446
+    A 44 44 0 0 0 468 446
+    Z
+  "/>
+</svg>

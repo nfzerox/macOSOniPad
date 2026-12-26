@@ -15,6 +15,7 @@
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *pageHistory;
 
 @property (nonatomic, strong) UIButton *langBtn;
+@property (nonatomic, strong) UIButton *rotLockBtn;
 @property (nonatomic, strong) UIButton *emojiBtn;
 @property (nonatomic, strong) UIButton *dismissBtn;
 @property (nonatomic, strong) UIView *bottomHairline;
@@ -70,6 +71,7 @@
 
     self.langBtn    = [self makeTextPillButton:@"EN" action:@selector(onLang)];
     self.langBtn.hidden = !self.showLanguageButton;
+    self.rotLockBtn = [self makeIconButton:@"lock.open.rotation" action:@selector(onRotLock)];
     self.emojiBtn   = [self makeIconButton:@"face.smiling" action:@selector(onEmoji)];
     self.dismissBtn = [self makeIconButton:@"keyboard.chevron.compact.down" action:@selector(onDismiss)];
 
@@ -123,6 +125,15 @@
     [self applyTheme];
 }
 
+- (void)setRotationLocked:(BOOL)rotationLocked {
+    if (_rotationLocked == rotationLocked) return;
+    _rotationLocked = rotationLocked;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16.5 weight:UIImageSymbolWeightRegular];
+    NSString *sym = rotationLocked ? @"lock.rotation" : @"lock.open.rotation";
+    [self.rotLockBtn setImage:[UIImage systemImageNamed:sym withConfiguration:cfg] forState:UIControlStateNormal];
+    [self applyTheme];
+}
+
 - (void)setShowLanguageButton:(BOOL)showLanguageButton {
     if (_showLanguageButton == showLanguageButton) return;
     _showLanguageButton = showLanguageButton;
@@ -153,6 +164,11 @@
     }
     self.emojiBtn.tintColor = self.emojiActive ? activeInk : ink;
     self.emojiBtn.backgroundColor = self.emojiActive ? activePillBg : [UIColor clearColor];
+    UIColor *rotLockBg = self.darkMode
+        ? [UIColor colorWithRed:1.00 green:0.56 blue:0.12 alpha:0.92]
+        : [UIColor colorWithRed:0.95 green:0.46 blue:0.06 alpha:0.94];
+    self.rotLockBtn.tintColor = self.rotationLocked ? activeInk : ink;
+    self.rotLockBtn.backgroundColor = self.rotationLocked ? rotLockBg : [UIColor clearColor];
     self.prevPageBtn.tintColor = ink;
     self.prevPageBtn.backgroundColor = pillBg;
     self.nextPageBtn.tintColor = ink;
@@ -334,10 +350,11 @@
     self.redoBtn.frame  = CGRectMake(lx, btnY, iconW, btnH); lx += iconW + gap;
     self.pasteBtn.frame = CGRectMake(lx, btnY, iconW, btnH); lx += iconW + 14.0;
 
-    // Right cluster: ([EN / 拼] if multiple input sources) [☺] [⌨️]
+    // Right cluster: ([EN / 拼] if multiple input sources) [🔒] [☺] [⌨️]
     CGFloat rx = W - padX;
     rx -= iconW; self.dismissBtn.frame = CGRectMake(rx, btnY, iconW, btnH); rx -= gap;
-    rx -= iconW; self.emojiBtn.frame   = CGRectMake(rx, btnY, iconW, btnH); rx -= (gap + 2.0);
+    rx -= iconW; self.emojiBtn.frame   = CGRectMake(rx, btnY, iconW, btnH); rx -= gap;
+    rx -= iconW; self.rotLockBtn.frame = CGRectMake(rx, btnY, iconW, btnH); rx -= (gap + 2.0);
     if (self.showLanguageButton) {
         CGFloat langW = 38.0;
         rx -= langW;
@@ -360,6 +377,7 @@
 - (void)onRedo    { [self.delegate topBarDidTapRedo]; }
 - (void)onPaste   { [self.delegate topBarDidTapPaste]; }
 - (void)onLang    { [self.delegate topBarDidTapLanguage]; }
+- (void)onRotLock { [self.delegate topBarDidTapRotationLock]; }
 - (void)onEmoji   { [self.delegate topBarDidTapEmoji]; }
 - (void)onDismiss { [self.delegate topBarDidTapDismiss]; }
 - (void)onTapCandidate:(UIButton *)sender {

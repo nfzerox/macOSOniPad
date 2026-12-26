@@ -38,6 +38,9 @@ make -C "$REPO/shims" all
 if [ -d "$REPO/keyboard" ]; then
     make -C "$REPO/keyboard" SCRATCH_DIR="$SCRATCH_DIR" all >/dev/null
 fi
+if [ -d "$REPO/rotation_control" ]; then
+    make -C "$REPO/rotation_control" all >/dev/null
+fi
 
 echo "[2/5] Patching iBSS, iBEC, DeviceTree, TrustCache v2, and KernelCache..."
 "$PYTHON" - "$REPO" "$SCRATCH_DIR" "$MAC_FW" "$OUT" "$BOARD" "$BOOT_ARGS" "${SYSTEM_SPEC:-}" "${IBSS_FALLBACK_RAW:-}" "${IBEC_FALLBACK_RAW:-}" "$G9G12_RETAG" "${FILLER_IM4M:-}" "${SYSTEM_UUID:-61706673-7575-6964-0000-766F6C756D07}" <<'PY'
@@ -117,6 +120,7 @@ extras = [
     repo / "out/shims/smc_dump",
     repo / "out/shims/hdiutil_shim",
     repo / "out/shims/ipad_buttond",
+    repo / "out/shims/ipad_rotated",
     repo / "out/shims/hid_prefs_sync",
     repo / "out/shims/cameracaptured_h10",
     repo / "out/shims/libAppleCVHWA_ipad.dylib",
@@ -133,9 +137,15 @@ extras = [
     repo / "out/shims/libbtleserver_stub_sl.dylib",
     repo / "out/shims/libbtleserver_stub_vv.dylib",
 ]
-kb_bin = repo / "out/keyboard/Keyboard.app/Contents/MacOS/Keyboard"
-if kb_bin.is_file():
-    extras.append(kb_bin)
+for opt_bin in (
+    repo / "out/keyboard/Keyboard.app/Contents/MacOS/Keyboard",
+    repo / "out/shims/AURotationShading.component/Contents/MacOS/AURotationShading",
+    repo / "out/shims/TouchRotateServiceFilter.plugin/Contents/MacOS/TouchRotateServiceFilter",
+    repo / "out/rotation_control/Rotation Lock.app/Contents/MacOS/RotationLock",
+    repo / "out/rotation_control/Rotation Lock.app/Contents/PlugIns/RotationLockControl.appex/Contents/MacOS/RotationLockControl",
+):
+    if opt_bin.is_file():
+        extras.append(opt_bin)
 transplanted_dir = scratch_dir / "transplanted"
 if transplanted_dir.is_dir():
     for p in sorted(transplanted_dir.iterdir()):
@@ -187,11 +197,13 @@ if not extra_cdhashes and mb == "26C62":
         bytes.fromhex("c83d0be971b623edbbeb001cfa9c9bdb7c5688b0"),
     ]
 elif not extra_cdhashes and mb == "26C91":
-    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C91 subcaches (.01, .13, .15; .05 is pristine stock Apple)
+    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C91 subcaches (.01, .07, .13, .15, .17)
     extra_cdhashes = [
-        bytes.fromhex("fb53842f58a03483443253c54b33e20ecfb59b7e"),
+        bytes.fromhex("4cb25bead4cad29283a1b1eaa0f6ca945d918adb"),
+        bytes.fromhex("760ab1796be46ac66683e30e54d54691626554b5"),
         bytes.fromhex("9d72595b81714a9709eb4077da683b7245368a69"),
         bytes.fromhex("9c044597a68be6ca9bcf292614135a4648165a6d"),
+        bytes.fromhex("f64162785fc5f78cd6056ae27221e452957f1827"),
     ]
 # Optionally stage & re-sign host Apple CLT debugserver with task_for_pid-allow for remote LLDB
 dbg_src = Path("/Library/Developer/CommandLineTools/Library/PrivateFrameworks/LLDB.framework/Versions/A/Resources/debugserver")

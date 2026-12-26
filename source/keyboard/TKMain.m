@@ -18,7 +18,14 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <notify.h>
 #import <stdio.h>
+#import <sys/stat.h>
+
+#define kTKNotifyRotLock    "com.macosonipad.rotation_lock"
+#define kTKNotifyRotLockOn  "com.macosonipad.rotation_lock.on"
+#define kTKNotifyRotLockOff "com.macosonipad.rotation_lock.off"
+#define kTKRotLockFilePath  "/var/db/.macosonipad_rotation_lock"
 
 #import "TKInjector.h"
 #import "TKInputSources.h"
@@ -105,6 +112,8 @@ static Class get_or_register_keyboard_panel_class(void) {
 @property (nonatomic, strong) id panelClipContainer;
 @property (nonatomic, strong) id panelVisualEffectView;
 @property (nonatomic, strong) id panelSceneContainer;
+@property (nonatomic, strong) id statusItem;
+@property (nonatomic, strong) id statusMenu;
 
 @property (nonatomic, strong) TKInputSource *activeInputSource;
 @property (nonatomic, assign) BOOL darkMode;
@@ -117,6 +126,8 @@ static Class get_or_register_keyboard_panel_class(void) {
 @property (nonatomic, assign) BOOL emojiShown;
 @property (nonatomic, assign) BOOL manuallyPinned;
 @property (nonatomic, assign) BOOL fullWidth;
+@property (nonatomic, assign) BOOL rotationLocked;
+@property (nonatomic, assign) int rotLockNotifyToken;
 @property (nonatomic, assign) BOOL panelReady;
 @property (nonatomic, assign) uint64_t animGeneration;
 @property (nonatomic, assign) CGRect currentKeyboardRect;
@@ -125,6 +136,8 @@ static Class get_or_register_keyboard_panel_class(void) {
 - (void)onScreenParametersChanged;
 - (void)onSystemInputSourceChanged;
 - (void)onEnabledInputSourcesChanged;
+- (void)handleAppReopen;
+- (void)handleReopenAppleEvent:(id)event withReplyEvent:(id)reply;
 @end
 
 static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
@@ -187,7 +200,25 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
     self.topBar.darkMode = _darkMode;
     self.topBar.showLanguageButton = multiLang;
     self.topBar.languageBadge = self.activeInputSource.shortBadge;
+    self.rotLockNotifyToken = -1;
+    self.rotationLocked = [self readRotationLockedState];
+    self.topBar.rotationLocked = self.rotationLocked;
     [self.view addSubview:self.topBar];
+
+    if (!g_dumpPngPath.length) {
+        __weak typeof(self) weakSelf = self;
+        int tok = -1;
+        if (notify_register_dispatch(kTKNotifyRotLock, &tok, dispatch_get_main_queue(), ^(int t) {
+            (void)t;
+            TKKeyboardHostVC *ss = weakSelf;
+            if (!ss) return;
+            BOOL locked = [ss readRotationLockedState];
+            ss.rotationLocked = locked;
+            ss.topBar.rotationLocked = locked;
+        }) == NOTIFY_STATUS_OK) {
+            self.rotLockNotifyToken = tok;
+        }
+    }
 
     // Unified native multi-touch keyboard view
     self.keyboardView = [[TKKeyboardView alloc] initWithFrame:CGRectZero];
@@ -377,6 +408,70 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
 }
 
 // ---------------------------------------------------------------------------
+// Menu Bar Status Item & Finder/Spotlight Reopen Support
+// ---------------------------------------------------------------------------
+
+- (void)setupStatusBarItem {
+    if (g_dumpPngPath.length > 0 || self.statusItem) return;
+    Class sbCls = objc_getClass("NSStatusBar");
+    Class menuCls = objc_getClass("NSMenu");
+    if (!sbCls || !menuCls) return;
+
+    id sysBar = ((id (*)(id, SEL))objc_msgSend)(sbCls, sel_registerName("systemStatusBar"));
+    id item = ((id (*)(id, SEL, CGFloat))objc_msgSend)(sysBar, sel_registerName("statusItemWithLength:"), -1.0);
+    if (!item) return;
+
+    id btn = ((id (*)(id, SEL))objc_msgSend)(item, sel_registerName("button"));
+    if (btn) {
+        Class imgCls = objc_getClass("NSImage");
+        id img = nil;
+        if (imgCls && [imgCls respondsToSelector:sel_registerName("imageWithSystemSymbolName:accessibilityDescription:")]) {
+            img = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                imgCls, sel_registerName("imageWithSystemSymbolName:accessibilityDescription:"),
+                @"keyboard", @"Touch Keyboard");
+        }
+        if (img) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(img, sel_registerName("setTemplate:"), YES);
+            ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setImage:"), img);
+        } else {
+            ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setTitle:"), @"⌨");
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setToolTip:"), @"Touch Keyboard");
+    }
+
+    id menu = ((id (*)(id, SEL, id))objc_msgSend)([menuCls alloc], sel_registerName("initWithTitle:"), @"Keyboard");
+    ((void (*)(id, SEL, id))objc_msgSend)(menu, sel_registerName("setDelegate:"), self);
+    ((void (*)(id, SEL, id))objc_msgSend)(item, sel_registerName("setMenu:"), menu);
+    self.statusMenu = menu;
+    self.statusItem = item;
+}
+
+- (void)menuNeedsUpdate:(id)menu {
+    if (menu == self.statusMenu) {
+        [self.floatingBtn populateMenu:menu];
+    }
+}
+
+- (void)handleAppReopen {
+    if (!self.panelReady) return;
+    // If the user previously hid the floating button, re-launching Keyboard.app from
+    // Finder/Spotlight restores Automatic mode so the HUD is immediately reachable again.
+    if (self.floatingButtonMode == TKFloatingButtonModeHidden) {
+        [self floatingButtonDidSelectFloatingButtonMode:TKFloatingButtonModeAutomatic];
+    } else {
+        [self updateFloatingButtonVisibilityAnimated:YES];
+    }
+    if (!self.keyboardShown) {
+        [self floatingButtonDidTapToggle:self.floatingBtn];
+    }
+}
+
+- (void)handleReopenAppleEvent:(id)event withReplyEvent:(id)reply {
+    (void)event; (void)reply;
+    [self handleAppReopen];
+}
+
+// ---------------------------------------------------------------------------
 // Non-Activating NSPanel + Behind-Window NSVisualEffectView
 // ---------------------------------------------------------------------------
 
@@ -549,7 +644,16 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
         }
         if (!g_dumpPngPath.length) {
             [self.focusMonitor start];
+            [self setupStatusBarItem];
             [self updateFloatingButtonVisibilityAnimated:NO];
+            Class aemCls = objc_getClass("NSAppleEventManager");
+            if (aemCls) {
+                id aem = ((id (*)(id, SEL))objc_msgSend)(aemCls, sel_registerName("sharedAppleEventManager"));
+                ((void (*)(id, SEL, id, SEL, uint32_t, uint32_t))objc_msgSend)(
+                    aem, sel_registerName("setEventHandler:andSelector:forEventClass:andEventID:"),
+                    self, @selector(handleReopenAppleEvent:withReplyEvent:),
+                    0x61657674u /* kCoreEventClass 'aevt' */, 0x72617070u /* kAEReopenApplication 'rapp' */);
+            }
         }
         fprintf(stderr, "[TK] Ready! (AXTrusted=%d, PostEvent=%d, hwKbd=%d, theme=%s, lang=%s, style=%ld)\n",
                 self.focusMonitor.accessibilityTrusted, CGPreflightPostEventAccess(),
@@ -875,12 +979,40 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
 // TKTopBarDelegate
 // ---------------------------------------------------------------------------
 
-- (void)topBarDidTapUndo    { [TKInjector sendUndo]; }
-- (void)topBarDidTapRedo    { [TKInjector sendRedo]; }
-- (void)topBarDidTapPaste   { [TKInjector sendPaste]; }
-- (void)topBarDidTapLanguage{ [self cycleLanguageSafely]; }
-- (void)topBarDidTapEmoji   { [self toggleEmojiPicker]; }
-- (void)topBarDidTapDismiss { [self hideKeyboardAnimated:YES]; }
+- (BOOL)readRotationLockedState {
+    if (self.rotLockNotifyToken >= 0) {
+        uint64_t state = 0;
+        if (notify_get_state(self.rotLockNotifyToken, &state) == NOTIFY_STATUS_OK) {
+            return (state & 1ULL) != 0;
+        }
+    }
+    int tok = -1;
+    if (notify_register_check(kTKNotifyRotLock, &tok) == NOTIFY_STATUS_OK) {
+        uint64_t state = 0;
+        uint32_t ok = notify_get_state(tok, &state);
+        notify_cancel(tok);
+        if (ok == NOTIFY_STATUS_OK) {
+            return (state & 1ULL) != 0;
+        }
+    }
+    struct stat st;
+    return (stat(kTKRotLockFilePath, &st) == 0);
+}
+
+- (void)toggleRotationLock {
+    BOOL nextLocked = ![self readRotationLockedState];
+    self.rotationLocked = nextLocked;
+    self.topBar.rotationLocked = nextLocked;
+    notify_post(nextLocked ? kTKNotifyRotLockOn : kTKNotifyRotLockOff);
+}
+
+- (void)topBarDidTapUndo        { [TKInjector sendUndo]; }
+- (void)topBarDidTapRedo        { [TKInjector sendRedo]; }
+- (void)topBarDidTapPaste       { [TKInjector sendPaste]; }
+- (void)topBarDidTapLanguage    { [self cycleLanguageSafely]; }
+- (void)topBarDidTapRotationLock{ [self toggleRotationLock]; }
+- (void)topBarDidTapEmoji       { [self toggleEmojiPicker]; }
+- (void)topBarDidTapDismiss     { [self hideKeyboardAnimated:YES]; }
 
 - (void)topBarDidSelectCandidateAtIndex:(NSUInteger)index {
     NSUInteger delCount = 0;
@@ -1020,6 +1152,10 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
     [self setEmojiDrawerVisible:YES];
 }
 
+- (void)floatingButtonDidToggleRotationLock {
+    [self toggleRotationLock];
+}
+
 - (void)floatingButtonDidSelectInputSourceID:(NSString *)sourceID {
     for (TKInputSource *s in [[TKInputSources shared] enabledSources]) {
         if ([s.sourceID isEqualToString:sourceID]) {
@@ -1077,6 +1213,7 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
 - (TKReturnDismissMode)currentReturnDismissMode     { return self.returnDismissMode; }
 - (TKFloatingButtonMode)currentFloatingButtonMode   { return self.floatingButtonMode; }
 - (BOOL)currentFullWidth                            { return self.fullWidth; }
+- (BOOL)currentRotationLocked                       { return [self readRotationLockedState]; }
 - (nullable NSString *)currentInputSourceID         { return self.activeInputSource.sourceID; }
 
 @end
@@ -1118,11 +1255,20 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
     (void)sender; (void)flag;
     TKKeyboardHostVC *vc = g_sharedHostVC;
     if (vc && vc.panelReady) {
-        [vc floatingButtonDidTapToggle:vc.floatingBtn];
+        [vc handleAppReopen];
     }
     return NO;
 }
 @end
+
+static BOOL tk_catalyst_reopen(id self, SEL _cmd, id sender, BOOL flag) {
+    (void)self; (void)_cmd; (void)sender; (void)flag;
+    TKKeyboardHostVC *vc = g_sharedHostVC;
+    if (vc && vc.panelReady) {
+        [vc handleAppReopen];
+    }
+    return NO;
+}
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
@@ -1175,6 +1321,15 @@ int main(int argc, char *argv[]) {
         }
         swizzle(objc_getClass("UINSSceneView"), sel_registerName("acceptsFirstMouse:"), (IMP)ret_YES_1);
         swizzle(objc_getClass("UINSInputView"), sel_registerName("acceptsFirstMouse:"), (IMP)ret_YES_1);
+        Class uinsDel = objc_getClass("UINSApplicationDelegate");
+        if (uinsDel) {
+            SEL reopenSel = sel_registerName("applicationShouldHandleReopen:hasVisibleWindows:");
+            if (class_getInstanceMethod(uinsDel, reopenSel)) {
+                swizzle(uinsDel, reopenSel, (IMP)tk_catalyst_reopen);
+            } else {
+                class_addMethod(uinsDel, reopenSel, (IMP)tk_catalyst_reopen, "B28@0:8@16B24");
+            }
+        }
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([TKAppDelegate class]));
     }
 }

@@ -344,12 +344,14 @@ if [ ! -f "$DSC_DIR/dyld_shared_cache_arm64e" ]; then
     "$IPSW" extract --dyld --dyld-arch arm64e "$MAC_IPSW" -o "$SCRATCH_DIR/dsc_mac_${MB}"
 fi
 if [ "$MINIMAL_TEST" -eq 1 ]; then
-    echo "  [--minimal-test] Copying subcaches .01, .05, .13, & .15 to exercise tools/patch_dsc.py end-to-end..."
+    echo "  [--minimal-test] Copying subcaches .01, .05, .07, .13, .15, & .17 to exercise tools/patch_dsc.py end-to-end..."
     cp "$DSC_DIR/dyld_shared_cache_arm64e" "$TARGET_DYLD/dyld_shared_cache_arm64e"
     cp "$DSC_DIR/dyld_shared_cache_arm64e.01" "$TARGET_DYLD/dyld_shared_cache_arm64e.01"
     cp "$DSC_DIR/dyld_shared_cache_arm64e.05" "$TARGET_DYLD/dyld_shared_cache_arm64e.05"
+    cp "$DSC_DIR/dyld_shared_cache_arm64e.07" "$TARGET_DYLD/dyld_shared_cache_arm64e.07"
     cp "$DSC_DIR/dyld_shared_cache_arm64e.13" "$TARGET_DYLD/dyld_shared_cache_arm64e.13"
     cp "$DSC_DIR/dyld_shared_cache_arm64e.15" "$TARGET_DYLD/dyld_shared_cache_arm64e.15"
+    cp "$DSC_DIR/dyld_shared_cache_arm64e.17" "$TARGET_DYLD/dyld_shared_cache_arm64e.17"
 else
     for f in "$DSC_DIR"/dyld_shared_cache_arm64e*; do
         base="$(basename "$f")"
@@ -384,6 +386,7 @@ install -m 755 "$REPO/out/shims/set_default_audio" "$TARGET/usr/local/bin/set_de
 install -m 755 "$REPO/out/shims/mt_probe" "$TARGET/usr/local/bin/mt_probe"
 install -m 755 "$REPO/out/shims/smc_dump" "$TARGET/usr/local/bin/smc_dump"
 install -m 755 "$REPO/out/shims/ipad_buttond" "$TARGET/usr/local/bin/ipad_buttond"
+install -m 755 "$REPO/out/shims/ipad_rotated" "$TARGET/usr/local/bin/ipad_rotated"
 install -m 755 "$REPO/out/shims/hid_prefs_sync" "$TARGET/usr/local/bin/hid_prefs_sync"
 install -m 755 "$REPO/out/shims/awc_enable" "$TARGET/usr/local/bin/awc_enable"
 install -m 755 "$REPO/out/shims/pencil_pair" "$TARGET/usr/local/bin/pencil_pair"
@@ -402,6 +405,30 @@ fi
 if [ -f "$REPO/out/shims/libAppleCVHWA_ipad.dylib" ]; then
     install -m 755 "$REPO/out/shims/libAppleCVHWA_ipad.dylib" "$TARGET/usr/local/lib/libAppleCVHWA_ipad.dylib"
     cp "$REPO/out/shims/libAppleCVHWA_ipad.dylib" "$TRANSPLANTED_DIR/libAppleCVHWA_ipad.dylib"
+fi
+if [ -d "$REPO/out/shims/AURotationShading.component" ]; then
+    rm -rf "$TARGET/System/Library/Components/AURotationShading.component"
+    ditto "$REPO/out/shims/AURotationShading.component" "$TARGET/System/Library/Components/AURotationShading.component"
+    maybe_chown -R root:wheel "$TARGET/System/Library/Components/AURotationShading.component"
+    cp "$REPO/out/shims/AURotationShading.component/Contents/MacOS/AURotationShading" "$TRANSPLANTED_DIR/AURotationShading"
+fi
+if [ -d "$REPO/out/shims/TouchRotateServiceFilter.plugin" ]; then
+    mkdir -p "$TARGET/System/Library/HIDPlugins/ServiceFilters"
+    rm -rf "$TARGET/System/Library/HIDPlugins/ServiceFilters/TouchRotateServiceFilter.plugin"
+    ditto "$REPO/out/shims/TouchRotateServiceFilter.plugin" "$TARGET/System/Library/HIDPlugins/ServiceFilters/TouchRotateServiceFilter.plugin"
+    maybe_chown -R root:wheel "$TARGET/System/Library/HIDPlugins/ServiceFilters/TouchRotateServiceFilter.plugin"
+    cp "$REPO/out/shims/TouchRotateServiceFilter.plugin/Contents/MacOS/TouchRotateServiceFilter" "$TRANSPLANTED_DIR/TouchRotateServiceFilter"
+fi
+if [ -d "$REPO/rotation_control" ]; then
+    make -C "$REPO/rotation_control" all >/dev/null
+fi
+if [ -d "$REPO/out/rotation_control/Rotation Lock.app" ]; then
+    mkdir -p "$TARGET/System/Library/CoreServices"
+    rm -rf "$TARGET/System/Library/CoreServices/RotationLock.app" "$TARGET/System/Library/CoreServices/Rotation Lock.app" "$TARGET/Library/Application Support/macOSOniPad/Rotation Lock.app"
+    ditto "$REPO/out/rotation_control/Rotation Lock.app" "$TARGET/System/Library/CoreServices/Rotation Lock.app"
+    maybe_chown -R root:wheel "$TARGET/System/Library/CoreServices/Rotation Lock.app"
+    cp "$REPO/out/rotation_control/Rotation Lock.app/Contents/MacOS/RotationLock" "$TRANSPLANTED_DIR/RotationLock"
+    cp "$REPO/out/rotation_control/Rotation Lock.app/Contents/PlugIns/RotationLockControl.appex/Contents/MacOS/RotationLockControl" "$TRANSPLANTED_DIR/RotationLockControl"
 fi
 
 VOLUME_LAYOUT="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
@@ -542,7 +569,7 @@ if [ -f "$REPO/out/shims/agx_metal_proxy" ]; then
     fi
     SYS_SB="$TARGET/System/Library/Sandbox/Profiles/system.sb"
     if [ -f "$SYS_SB" ] && ! grep -q "com.macosonipad.agx_metal_proxy" "$SYS_SB"; then
-        python3 -c '
+        "$PYTHON" -c '
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
@@ -1241,6 +1268,16 @@ if [ -d "$TARGET/System/Library/Sandbox/Profiles" ]; then
             ln -s "$base" "$TARGET/System/Library/Sandbox/Profiles/$low"
         fi
     done
+    # Round Sandbox profile mtimes to exact integer seconds: APFS nanosecond mtimes
+    # lose 1 ULP (119 ns) across NSDate/bplist serialization, breaking secinitd's
+    # SandboxProfileDataValidationInfo equality check (0% cache hit -> +200 ms per app launch).
+    "$PYTHON" -c '
+import glob, os, sys
+for p in glob.glob(os.path.join(sys.argv[1], "*")):
+    if os.path.isfile(p) and not os.path.islink(p):
+        s = int(os.stat(p).st_mtime)
+        os.utime(p, (s, s))
+' "$TARGET/System/Library/Sandbox/Profiles"
 fi
 
 # Skip SetupAssistant & Mini-Buddy, stage default admin account + auto-login + SSH drop-in
@@ -1531,6 +1568,31 @@ PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.ipad-buttond.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.ipad-buttond.plist"
 
+# Dynamic auto-rotation daemon (AOP BMI282 accelerometer -> SkyLight display rotation,
+# AURotationShading quad-speaker stereo routing, and Apple Pencil orientation sync).
+cat > "$BTM_LD_DIR/com.macosonipad.ipad-rotated.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.ipad-rotated</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/ipad_rotated</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>/var/log/ipad_rotated.log</string>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.ipad-rotated.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.ipad-rotated.plist"
+
 # Stage event-driven user HID preferences & keyboard modifier-mapping restorer in BTM LaunchAgents
 # (suppresses spurious "Background Items Added" notifications while launchd auto-bootstraps it).
 # Replaces the old one-shot hardcoded hid-accel script so user Mouse/Scroll/Trackpad/Double-Click
@@ -1563,6 +1625,32 @@ cat > "$BTM_LA_DIR/com.macosonipad.hid-prefs-sync.plist" <<'PLIST'
 PLIST
 maybe_chown root:wheel "$BTM_LA_DIR/com.macosonipad.hid-prefs-sync.plist"
 chmod 644 "$BTM_LA_DIR/com.macosonipad.hid-prefs-sync.plist"
+
+# One-time Control Center Rotation Lock default-set seeder (adds Rotation Lock to the
+# default Control Center grid on first login; user can freely edit/remove via Edit Controls).
+cat > "$BTM_LA_DIR/com.macosonipad.cc-seed.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.cc-seed</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/System/Library/CoreServices/Rotation Lock.app/Contents/MacOS/RotationLock</string>
+        <string>--seed</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <array>
+        <string>Aqua</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LA_DIR/com.macosonipad.cc-seed.plist"
+chmod 644 "$BTM_LA_DIR/com.macosonipad.cc-seed.plist"
 
 # Stage Day-1 touch-mode enabler (MultitouchHID.plugin boots in detection mode 255 until an
 # Admin HID client sets InputDetectionMode=0)
@@ -1895,6 +1983,12 @@ for check in \
     "$TARGET/usr/local/bin/hid_prefs_sync" \
     "$TARGET/usr/local/bin/mt_probe" \
     "$TARGET/usr/local/bin/ipad_buttond" \
+    "$TARGET/usr/local/bin/ipad_rotated" \
+    "$TARGET/System/Library/CoreServices/Rotation Lock.app/Contents/MacOS/RotationLock" \
+    "$TARGET/System/Library/CoreServices/Rotation Lock.app/Contents/PlugIns/RotationLockControl.appex/Contents/MacOS/RotationLockControl" \
+    "$BTM_LA_DIR/com.macosonipad.cc-seed.plist" \
+    "$TARGET/System/Library/Components/AURotationShading.component/Contents/MacOS/AURotationShading" \
+    "$TARGET/System/Library/HIDPlugins/ServiceFilters/TouchRotateServiceFilter.plugin/Contents/MacOS/TouchRotateServiceFilter" \
     "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" \
     "$TARGET/private/var/db/dslocal/nodes/Default/users/${STAGE_USER}.plist" \
     "$TARGET/private/etc/kcpassword" \

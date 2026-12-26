@@ -267,6 +267,30 @@ def verify_stage_rootfs_invariants() -> None:
     )
     assert te_plist.get("KeepAlive") is True, "com.macosonipad.touch-enable must set KeepAlive=true"
 
+    # Verify com.macosonipad.ipad-rotated and native RotationLock --seed (zero Python/CLT dependency)
+    m_rot = re.search(
+        r'cat > "\$BTM_LD_DIR/com\.macosonipad\.ipad-rotated\.plist" <<\'PLIST\'\n(.*?)\nPLIST',
+        sr,
+        re.S,
+    )
+    assert m_rot, "Could not locate com.macosonipad.ipad-rotated.plist heredoc in stage-rootfs.sh"
+    rot_plist = plistlib.loads(m_rot.group(1).encode("utf-8"))
+    assert rot_plist.get("ProgramArguments") == ["/usr/local/bin/ipad_rotated"]
+    assert rot_plist.get("KeepAlive") is True
+
+    m_cc = re.search(
+        r'cat > "\$BTM_LA_DIR/com\.macosonipad\.cc-seed\.plist" <<\'PLIST\'\n(.*?)\nPLIST',
+        sr,
+        re.S,
+    )
+    assert m_cc, "Could not locate com.macosonipad.cc-seed.plist heredoc in stage-rootfs.sh"
+    cc_plist = plistlib.loads(m_cc.group(1).encode("utf-8"))
+    assert cc_plist.get("ProgramArguments") == [
+        "/System/Library/CoreServices/Rotation Lock.app/Contents/MacOS/RotationLock",
+        "--seed",
+    ], f"com.macosonipad.cc-seed must use native RotationLock --seed (no Python): {cc_plist.get('ProgramArguments')}"
+    assert "os.utime(p, (s, s))" in sr, "stage-rootfs.sh must round Sandbox/Profiles mtimes to integer seconds"
+
     # Verify com.macosonipad.audio polls CoreAudio with --wait instead of a brittle one-shot sleep
     assert "<string>--wait</string>" in sr and "sleep 8; /usr/local/bin/set_default_audio" not in sr, (
         "com.macosonipad.audio must invoke set_default_audio --wait instead of fixed sleep 8"
@@ -318,10 +342,16 @@ def verify_media_dspg_transforms() -> None:
         "in telemetry\nout out\nout ref\n",
         "box LeftBalance dbgn 1 1\n",
         "box RightBalance dbgn 1 1\n",
+        "box stereoJoin join 2 1\n",
+        "box AURotationShading ( aufx rosh appl ) 1 1\n",
         "box Ramp dbgn 1 1\n",
+        "wire ( stereoJoin 0 ) ( AURotationShading 0 ) inputFormatFixedChannelCount2",
+        "wire ( AURotationShading 0 ) ( AUToneMeisterHF 0 ) outputFormatFixedChannelCount4",
+        "wire ( AURotationShading 0 ) ( AUToneMeisterLF 0 ) outputFormatFixedChannelCount4",
         "wire ( telemetry 0 ) ( AUSpeakerProtectionV3 1 )",
         "wire ( AUSpeakerProtectionV3 0 ) ( Ramp 0 ) outputFormatFixedChannelCount8",
         "wire ( Ramp 0 ) ( out 0 ) outputFormatFixedChannelCount8",
+        "wireGraphParam oren (AURotationShading 0 0 0)",
         "wireGraphParam lbal (LeftBalance 0 0 0)",
         "wireGraphParam rbal (RightBalance 0 0 0)",
         "wireGraphParam rpss (Ramp 1 0 0)",

@@ -300,11 +300,12 @@ check_host_prereqs() {
         die "Xcode iPhoneOS SDK not found."
     fi
     if ! command -v brew >/dev/null 2>&1; then
-        warn "Homebrew was not found on PATH."
-        printf 'Install Homebrew first from https://brew.sh :\n'
-        printf '  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"\n\n'
-        if ! ask_yes_no "Continue anyway (assuming ipsw/irecovery/iproxy/libusb/cmake/ninja/lzfse/python@3.12 are installed)?" "N"; then
-            exit 1
+        info "Homebrew not found on PATH — installing Homebrew automatically (NONINTERACTIVE=1)..."
+        if NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"; then
+            [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"
+            [ -x /usr/local/bin/brew ] && eval "$(/usr/local/bin/brew shellenv)"
+        else
+            warn "Automatic Homebrew install failed — continuing (assuming ipsw/irecovery/iproxy/libusb/cmake/ninja/lzfse/python@3.12 are already on PATH)."
         fi
     fi
 }
@@ -383,7 +384,7 @@ cmd_setup() {
         command -v go >/dev/null 2>&1 || need_brew+=(go)
         if [ -n "${need_brew[*]-}" ]; then
             info "Installing missing Homebrew packages: ${need_brew[*]}"
-            brew install "${need_brew[@]}"
+            NONINTERACTIVE=1 HOMEBREW_NO_ENV_HINTS=1 brew install "${need_brew[@]}" </dev/null
         fi
     else
         info "Warning: Homebrew not found — assuming ipsw/irecovery/iproxy/libusb/cmake/ninja are already on PATH."
@@ -439,11 +440,14 @@ cmd_setup() {
     info "Extracting firmware components and proven 22G100 iBoot-11881..."
     "$REPO/scripts/fetch-firmware.sh"
 
-    # 8. Build shims + native Keyboard.app (incremental make ensures updates are never stale)
-    info "Building arm64e shims & native Keyboard.app..."
+    # 8. Build shims + native Keyboard.app + RotationLock.app (incremental make ensures updates are never stale)
+    info "Building arm64e shims, Keyboard.app & RotationLock.app..."
     make -C "$REPO/shims" all
     if [ -f "$REPO/keyboard/Makefile" ]; then
         make -C "$REPO/keyboard" SCRATCH_DIR="$SCRATCH_DIR" all
+    fi
+    if [ -f "$REPO/rotation_control/Makefile" ]; then
+        make -C "$REPO/rotation_control" all
     fi
 
     # 9. Stage macOS rootfs tar(s) if missing (skipped when wizard stages after fetch-ticket)

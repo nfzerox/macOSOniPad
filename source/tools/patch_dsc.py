@@ -17,12 +17,12 @@ and writes the updated 20-byte cdhashes for TrustCache v2 merging:
        - _WSInitialize: tolerate missing legacy IOHIDSystem without -virtualonly (skip
          open_event_driver on empty iterator and jump past legacy IOHIDSetEventsEnable right
          after initializing sCGXEventTap[0], landing directly on _CGSMouseStateCreate).
-       - _WSDisplayRenderSpaceReferenceToScreenTransform: route rotation==0 to the built-in
-         270° (0x10e) matrix so the portrait grape sensor (16012x22924) maps 1:1 onto the
-         landscapeRight (2388x1668) display (x'=y, y'=1-x).
        - __EVGSetMouseLocation: change 1/256.0 (0x3f70000000000000) -> 1.0 (0x3ff0000000000000)
          so the evg==NULL path (no legacy IOHIDSystem) does not divide cursor coordinates by 256
          on every pointer event (which snapped the cursor back to (0, 0)).
+       (Portrait touch rotation is handled natively at the hidd level by TouchRotateServiceFilter.plugin
+        so stock SkyLight, Assistive Control.app, and all IOHIDEventSystemClient apps work uniformly.
+        Audit sessions & /dev/auditsessions are implemented natively in-kernel via auditsessions_cave.c.)
   7. TCC.framework (subcache .01):
        - _tcc_authorization_check_audit_token_with_indirect_object: guard NULL return from
          _tcc_service_singleton_for_CF_name (iPadOS-only HID TCC services) via a 20-byte cave
@@ -45,6 +45,15 @@ and writes the updated 20-byte cdhashes for TrustCache v2 merging:
          thumbnail selection to the native hardware ASTC format list [5005, 4531, 3316, 3355]
          (MTLPixelFormatASTC_4x4_LDR = 204) instead of BC7 (152), which AGXA12/A13 do not support
          and which causes Photos.app to abort in -[MTLTextureDescriptorInternal validateWithDevice:].
+  11. AirPlaySupport.framework:
+       - ___APSHas4K60444SenderSupport_block_invoke: default senderSupports4k60444 to 0 instead
+         of 1 so AirPlay Mirroring uses 4:2:0 instead of 'xf44' (10-bit 4:4:4), which A12Z
+         VCPRealtimeEncoder rejects with err=-12904 (causing black screen on Apple TV).
+  12. Espresso.framework:
+       - _e5rt_e5_compiler_options_set_compute_device_types_mask: when mask != 0, ensure CPU
+         fallback bit (0x1) is set so strict ANE-only (0x4) E5 MIL models (e.g. TextRecognition)
+         that contain H13+ ops unsupported on A12Z H11 ANE fall back cleanly instead of failing
+         with E5RT Code 2 (fixes mediaanalysisd 76% CPU / 2 GB RAM crash loop and Live Text OCR).
 """
 
 from __future__ import annotations
@@ -90,6 +99,10 @@ def _decode_branch26_target(src_va: int, word: int) -> int:
     if imm26 & (1 << 25):
         imm26 -= 1 << 26
     return src_va + imm26 * 4
+
+
+def enc_cmp_w_imm(rn: int, imm12: int) -> int:
+    return 0x7100001F | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5)
 
 
 def enc_b_cond(cond: int, src_va: int, dst_va: int) -> int:
@@ -601,44 +614,11 @@ def patch_dsc_dir(
         mark_dirty(p_s2, foff_s2, 4)
         print(f"  [OK] SkyLight _WSInitialize site2  @ {site2_va:#x}: b {mouse_va:#x} ({new_s2:#010x})")
 
-        # Site 3: _WSDisplayRenderSpaceReferenceToScreenTransform — redirect rotation==0 (identity)
-        #         to the built-in 270° (0x10e) matrix: x'=y, y'=1-x (portrait sensor -> landscapeRight).
-        rts_insns = _disasm_dsc_func(
-            ref,
-            "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight",
-            "_WSDisplayRenderSpaceReferenceToScreenTransform",
-            ipsw,
-        )
-        rot270_va = site3_va = None
-        for i in range(len(rts_insns) - 5):
-            if re.match(r"cmp\tw\d+,\s*#0x10e$", rts_insns[i][1]):
-                m_eq = re.match(r"b\.eq\t(0x[0-9a-fA-F]+)$", rts_insns[i + 1][1])
-                if not m_eq:
-                    continue
-                cand_270 = int(m_eq.group(1), 16)
-                for j in range(i + 2, min(len(rts_insns) - 1, i + 8)):
-                    if re.match(r"cmp\tw\d+,\s*#0x5a$", rts_insns[j][1]) and rts_insns[j + 1][1].startswith("b.ne\t"):
-                        rot270_va = cand_270
-                        site3_va = rts_insns[j + 1][0]
-                        break
-                if site3_va is not None:
-                    break
-        if site3_va is None or rot270_va is None:
-            raise LookupError("Could not locate rotation switch in _WSDisplayRenderSpaceReferenceToScreenTransform")
-        p_s3, foff_s3 = _locate_va(subcaches, site3_va)
-        f_s3 = get_fh(p_s3)
-        f_s3.seek(foff_s3)
-        cur_s3 = struct.unpack("<I", f_s3.read(4))[0]
-        new_s3 = enc_b_cond(1, site3_va, rot270_va)  # b.ne rot270_va
-        if cur_s3 != new_s3:
-            if (cur_s3 & 0xFF00001F) != 0x54000001:
-                raise AssertionError(f"ReferenceToScreenTransform site3 @ {site3_va:#x}: unexpected {cur_s3:#010x}")
-            f_s3.seek(foff_s3)
-            f_s3.write(struct.pack("<I", new_s3))
-        mark_dirty(p_s3, foff_s3, 4)
-        print(f"  [OK] SkyLight RefToScreen rot0->270 @ {site3_va:#x}: b.ne {rot270_va:#x} ({new_s3:#010x})")
+        # (Touch coordinate rotation is now performed natively inside hidd by
+        #  TouchRotateServiceFilter.plugin, leaving _WSDisplayRenderSpaceReferenceToScreenTransform
+        #  100% stock Apple for all 4 orientations, mirrored resolutions, and System AX Keyboard.)
 
-        # Site 4: __EVGSetMouseLocation — when evg == NULL (no legacy IOHIDSystem), SkyLight skips
+        # Site 3: __EVGSetMouseLocation — when evg == NULL (no legacy IOHIDSystem), SkyLight skips
         #         converting (x, y) to 24.8 fixed point (`fcvtzs w20, d9, #8`) yet still multiplies
         #         by 1/256.0 (0x3f70000000000000) before broadcasting/returning, collapsing the
         #         cursor back to (0, 0) within 2 pointer events. Since evg is always NULL, scale by 1.0.
@@ -681,6 +661,53 @@ def patch_dsc_dir(
             f_s4.write(struct.pack("<I", new_s4))
         mark_dirty(p_s4, foff_s4, 4)
         print(f"  [OK] SkyLight __EVGSetMouseLocation @ {site4_va:#x}: mov x{site4_reg}, #1.0 ({new_s4:#010x})")
+
+        # Site 5: DisplayStreamStateMetal::CopyFrame — on G11/G12 GPUs (A12/A13),
+        #         -[MTLDevice supportsYCBCRFormats12] is NO, so SkyLight enters the
+        #         fallback pixel-format switch (`420f`/`420v`/`444f`/`444v`/`l10r`/`BGRA`).
+        #         That switch omits `RGhA` (`kCVPixelFormatType_64RGBAHalf`) and branches
+        #         past `ScaleTextureRectToTextureBGRA`, leaving OBS / ScreenCaptureKit
+        #         SDR `RGhA` surfaces all-zero even though `QueueEntryMetal` already
+        #         allocated the RGBA16Float MTLTexture at `+0x58`. Redirect the default
+        #         branch after `BGRA` to the single-plane `ScaleTextureRectToTextureBGRA`
+        #         path (`StartCompositeForDisplayStream` is NULL-safe if `+0x58` is nil).
+        dsm_insns = _disasm_dsc_func(
+            ref,
+            "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight",
+            "__ZN23DisplayStreamStateMetal9CopyFrameEP16CGXDisplayStreamNSt3__110shared_ptrIN2WS8Displays7DisplayEEE",
+            ipsw,
+        )
+        site5_va = site5_draw_va = None
+        for i in range(len(dsm_insns) - 8):
+            if (
+                re.match(r"mov\tw\d+,\s*#0x3072\b", dsm_insns[i][1])
+                and re.match(r"movk\tw\d+,\s*#0x6c31,\s*lsl\s*#16\b", dsm_insns[i + 1][1])
+                and dsm_insns[i + 2][1].startswith("cmp\t")
+                and (m_l10r := re.match(r"b\.eq\t(0x[0-9a-fA-F]+)$", dsm_insns[i + 3][1]))
+                and re.match(r"mov\tw\d+,\s*#0x5241\b", dsm_insns[i + 4][1])
+                and re.match(r"movk\tw\d+,\s*#0x4247,\s*lsl\s*#16\b", dsm_insns[i + 5][1])
+                and dsm_insns[i + 6][1].startswith("cmp\t")
+                and (m_bgra := re.match(r"b\.eq\t(0x[0-9a-fA-F]+)$", dsm_insns[i + 7][1]))
+                and m_l10r.group(1) == m_bgra.group(1)
+                and dsm_insns[i + 8][1].startswith("b\t0x")
+            ):
+                site5_draw_va = int(m_bgra.group(1), 16)
+                site5_va = dsm_insns[i + 8][0]
+                break
+        if site5_va is None or site5_draw_va is None:
+            raise LookupError("Could not locate l10r/BGRA fallback switch in DisplayStreamStateMetal::CopyFrame")
+        p_s5, foff_s5 = _locate_va(subcaches, site5_va)
+        f_s5 = get_fh(p_s5)
+        f_s5.seek(foff_s5)
+        cur_s5 = struct.unpack("<I", f_s5.read(4))[0]
+        new_s5 = enc_b(site5_va, site5_draw_va)
+        if cur_s5 != new_s5:
+            if (cur_s5 & 0xFC000000) != 0x14000000:
+                raise AssertionError(f"DisplayStreamStateMetal::CopyFrame site5 @ {site5_va:#x}: unexpected {cur_s5:#010x}")
+            f_s5.seek(foff_s5)
+            f_s5.write(struct.pack("<I", new_s5))
+        mark_dirty(p_s5, foff_s5, 4)
+        print(f"  [OK] SkyLight DisplayStream RGhA    @ {site5_va:#x}: b {site5_draw_va:#x} ({new_s5:#010x})")
 
         # 7. TCC.framework: guard NULL service in _tcc_authorization_check_audit_token_with_indirect_object.
         #    When an iPadOS-only HID TCC service name is queried by WindowServer,
@@ -990,6 +1017,120 @@ def patch_dsc_dir(
             f"  [OK] PhotoLibraryServicesCore ASTC @ {astc_va:#x}, {cfg_mov_va:#x}, "
             f"{thumb_site_va:#x}->{thumb_astc_va:#x} ({p_plsc.name})"
         )
+
+        # 11. AirPlaySupport.framework: disable 4K60 4:4:4 ('xf44') default on A12/A13.
+        #     A12Z VCPRealtimeEncoder rejects 'xf44' with err=-12904, causing black screen on Apple TV.
+        aps_insns = _disasm_dsc_func(
+            ref,
+            "/System/Library/PrivateFrameworks/AirPlaySupport.framework/Versions/A/AirPlaySupport",
+            "___APSHas4K60444SenderSupport_block_invoke",
+            ipsw,
+        )
+        aps_mov_va = None
+        for i in range(len(aps_insns) - 1):
+            if (
+                aps_insns[i][1] in ("mov\tw2, #0x1", "mov\tw2, #0x0")
+                and "_APSSettingsGetIntWithOverrideAndDefault" in aps_insns[i + 1][1]
+            ):
+                aps_mov_va = aps_insns[i][0]
+                break
+        if aps_mov_va is None:
+            raise LookupError("Could not locate `mov w2, #0x1` in ___APSHas4K60444SenderSupport_block_invoke")
+        patch_u32_va(aps_mov_va, 0x52800022, 0x52800002, "AirPlaySupport disable 4K60 4:4:4")
+        p_aps, _ = _locate_va(subcaches, aps_mov_va)
+        print(f"  [OK] AirPlaySupport 444=0          @ {aps_mov_va:#x} ({p_aps.name})")
+
+        # 11b. AVConference.framework (subcache .17): stop -[VCHardwareSettingsMac addPixelFormat]
+        #      from advertising 4:4:4 pixel formats ('444v', '444f', 'xf44', 'x444') on A12Z.
+        #      Keeps 4:2:0 ('420v', '420f') and 10-bit 4:2:0 ('x420'), then branches straight
+        #      to epilogue so AVCMediaStreamNegotiator negotiates 4:2:0 instead of 'xf44'.
+        avc_insns = _disasm_dsc_func(
+            ref,
+            "/System/Library/PrivateFrameworks/AVConference.framework/Versions/A/AVConference",
+            "-[VCHardwareSettingsMac addPixelFormat]",
+            ipsw,
+        )
+        avc_site_va = avc_epi_va = None
+        for i in range(len(avc_insns) - 6):
+            m_cbz = re.match(r"cbz\tw0,\s*(0x[0-9a-fA-F]+)$", avc_insns[i][1])
+            if not m_cbz:
+                continue
+            cand_epi = int(m_cbz.group(1), 16)
+            # Right after cbz w0, epilogue is the first 4-insn block adding 'x420':
+            #   ldr x0, [x19, x20]; adrp x2, ...; add x2, x2, ...; bl addObject:
+            # Patch the 5th insn (start of '444v' block) to branch straight to cand_epi.
+            if (
+                avc_insns[i + 1][1].startswith("ldr\tx0,")
+                and avc_insns[i + 4][1].startswith("bl\t")
+                and (avc_insns[i + 5][1].startswith("ldr\tx0,") or avc_insns[i + 5][1].startswith("b\t"))
+            ):
+                avc_site_va = avc_insns[i + 5][0]
+                avc_epi_va = cand_epi
+                break
+        if avc_site_va is None or avc_epi_va is None:
+            raise LookupError("Could not locate 4:4:4 pixelFormat block in -[VCHardwareSettingsMac addPixelFormat]")
+        p_avc, foff_avc = _locate_va(subcaches, avc_site_va)
+        fh_avc = get_fh(p_avc)
+        fh_avc.seek(foff_avc)
+        cur_avc_w = struct.unpack("<I", fh_avc.read(4))[0]
+        want_avc_b = enc_b(avc_site_va, avc_epi_va)
+        if cur_avc_w != want_avc_b:
+            # Verify displaced instruction is `ldr x0, [x19, x20]` (0xf8746a60) or similar ldr x0
+            if (cur_avc_w & 0xFFE00C1F) != 0xF8600800 and (cur_avc_w & 0xFFC0001F) != 0xF9400000:
+                raise AssertionError(f"AVConference addPixelFormat @ {avc_site_va:#x}: unexpected {cur_avc_w:#010x}")
+            fh_avc.seek(foff_avc)
+            fh_avc.write(struct.pack("<I", want_avc_b))
+        mark_dirty(p_avc, foff_avc, 4)
+        print(f"  [OK] AVConference skip 444 pixfmts @ {avc_site_va:#x} -> {avc_epi_va:#x} ({p_avc.name})")
+
+        # 11c. MediaToolbox.framework (subcache .07): disable hardcoded 4:4:4 encoder capability
+        #      flags so FigVirtualDisplayProcessor never requests 'xf44' on A12Z AppleAVE2.
+        mt_img = "/System/Library/Frameworks/MediaToolbox.framework/Versions/A/MediaToolbox"
+        for mt_sym in ("_FVDUtilsH264EncoderSupports444", "_FVDUtilsHEVCEncoderSupports44410"):
+            mt_insns = _disasm_dsc_func(ref, mt_img, mt_sym, ipsw)
+            if not mt_insns or mt_insns[0][1] not in ("mov\tw0, #0x1", "mov\tw0, #0x0"):
+                raise LookupError(f"Unexpected prologue in {mt_sym}: {mt_insns[:2]}")
+            patch_u32_va(mt_insns[0][0], 0x52800020, 0x52800000, f"MediaToolbox {mt_sym}=0")
+            p_mt, _ = _locate_va(subcaches, mt_insns[0][0])
+            print(f"  [OK] MediaToolbox {mt_sym}=0 @ {mt_insns[0][0]:#x} ({p_mt.name})")
+
+        # 13. Espresso.framework: ensure CPU fallback bit (0x1) is enabled in E5RT compute
+        #     device masks so strict ANE-only (0x4) MIL models (TextRecognition OCR) fall back
+        #     cleanly for H13+ ops unsupported on A12Z H11 ANE instead of failing with Code 2.
+        esp_insns = _disasm_dsc_func(
+            ref,
+            "/System/Library/PrivateFrameworks/Espresso.framework/Versions/A/Espresso",
+            "_e5rt_e5_compiler_options_set_compute_device_types_mask",
+            ipsw,
+        )
+        esp_site_va = None
+        for i in range(len(esp_insns) - 1):
+            if esp_insns[i][1] == "mov\tx8, sp" and (
+                esp_insns[i + 1][1] == "stp\tx1, x16, [sp]" or esp_insns[i + 1][1].startswith("b\t0x")
+            ):
+                esp_site_va = esp_insns[i + 1][0]
+                break
+        if esp_site_va is None:
+            raise LookupError("Could not locate `stp x1, x16, [sp]` in _e5rt_e5_compiler_options_set_compute_device_types_mask")
+        p_esp, _ = _locate_va(subcaches, esp_site_va)
+        esp_maps = next(maps for p, maps, _co, _cs in subcaches if p == p_esp)
+        esp_rx_a, esp_rx_b, esp_rx_fo = next((a, b, fo) for a, b, fo in esp_maps if a <= esp_site_va < b)
+        cave_esp_va = esp_rx_b - 0x40
+        cave_esp_fo = esp_rx_fo + (cave_esp_va - esp_rx_a)
+        _write_cave(
+            p_esp,
+            cave_esp_va,
+            cave_esp_fo,
+            [
+                0x34000041,                             # cbz  w1, +8
+                0x32000021,                             # orr  w1, w1, #1  (allow CPU fallback on H11)
+                0xA90043E1,                             # stp  x1, x16, [sp]
+                enc_b(cave_esp_va + 12, esp_site_va + 4),
+            ],
+            "Espresso E5RT H11 CPU fallback",
+        )
+        patch_u32_va(esp_site_va, 0xA90043E1, enc_b(esp_site_va, cave_esp_va), "Espresso E5RT compute mask")
+        print(f"  [OK] Espresso E5RT H11 fallback    @ {esp_site_va:#x} -> cave {cave_esp_va:#x} ({p_esp.name})")
     finally:
         for fh in handles.values():
             fh.close()

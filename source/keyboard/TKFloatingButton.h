@@ -26,6 +26,7 @@ typedef NS_ENUM(NSInteger, TKFloatingButtonMode) {
 @protocol TKFloatingButtonDelegate <NSObject>
 - (void)floatingButtonDidTapToggle:(id)sender;
 - (void)floatingButtonDidTapEmoji:(id)sender;
+- (void)floatingButtonDidToggleRotationLock;
 - (void)floatingButtonDidSelectInputSourceID:(NSString *)sourceID;
 - (void)floatingButtonDidSelectTriggerMode:(TKTriggerMode)mode;
 - (void)floatingButtonDidSelectLayoutStyle:(TKLayoutStyle)style;
@@ -38,6 +39,7 @@ typedef NS_ENUM(NSInteger, TKFloatingButtonMode) {
 - (TKReturnDismissMode)currentReturnDismissMode;
 - (TKFloatingButtonMode)currentFloatingButtonMode;
 - (BOOL)currentFullWidth;
+- (BOOL)currentRotationLocked;
 - (nullable NSString *)currentInputSourceID;
 @end
 
@@ -53,6 +55,7 @@ typedef NS_ENUM(NSInteger, TKFloatingButtonMode) {
 - (void)hideAnimated:(BOOL)animated;
 - (void)reclampToVisibleScreen;
 - (BOOL)containsCGPoint:(CGPoint)cgPoint;
+- (void)populateMenu:(id)menu;
 @end
 
 NS_ASSUME_NONNULL_END

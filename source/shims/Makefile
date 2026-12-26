@@ -13,7 +13,7 @@ TOOLSDIR := ../out/tools
 
 .PHONY: all clean
 
-all: $(OUTDIR)/libagxa12_macos_glue.dylib $(OUTDIR)/agx_metal_proxy $(OUTDIR)/AGXMetalA12_x86_64 $(OUTDIR)/libAppleCVHWA_ipad.dylib $(OUTDIR)/libbt_btsync.dylib $(OUTDIR)/libbtleserver_stub.dylib $(OUTDIR)/libbtleserver_stub_bb.dylib $(OUTDIR)/libbtleserver_stub_sl.dylib $(OUTDIR)/libbtleserver_stub_vv.dylib $(OUTDIR)/AccessoryiAP2Shim $(OUTDIR)/apfs_boot_util $(OUTDIR)/absentd $(OUTDIR)/set_default_audio $(OUTDIR)/mt_probe $(OUTDIR)/smc_dump $(OUTDIR)/hdiutil_shim $(OUTDIR)/ipad_ramdiskd $(OUTDIR)/ipad_buttond $(OUTDIR)/hid_prefs_sync $(OUTDIR)/cameracaptured_h10 $(OUTDIR)/awc_enable $(OUTDIR)/pencil_pair $(OUTDIR)/pencil_hid_bridge $(OUTDIR)/kbd_power $(OUTDIR)/trackpad_bridge $(OUTDIR)/kpatch_cli $(TOOLSDIR)/da_block_mount
+all: $(OUTDIR)/libagxa12_macos_glue.dylib $(OUTDIR)/agx_metal_proxy $(OUTDIR)/AGXMetalA12_x86_64 $(OUTDIR)/libAppleCVHWA_ipad.dylib $(OUTDIR)/libbt_btsync.dylib $(OUTDIR)/libbtleserver_stub.dylib $(OUTDIR)/libbtleserver_stub_bb.dylib $(OUTDIR)/libbtleserver_stub_sl.dylib $(OUTDIR)/libbtleserver_stub_vv.dylib $(OUTDIR)/AccessoryiAP2Shim $(OUTDIR)/apfs_boot_util $(OUTDIR)/absentd $(OUTDIR)/set_default_audio $(OUTDIR)/mt_probe $(OUTDIR)/smc_dump $(OUTDIR)/hdiutil_shim $(OUTDIR)/ipad_ramdiskd $(OUTDIR)/ipad_buttond $(OUTDIR)/ipad_rotated $(OUTDIR)/hid_prefs_sync $(OUTDIR)/cameracaptured_h10 $(OUTDIR)/awc_enable $(OUTDIR)/pencil_pair $(OUTDIR)/pencil_hid_bridge $(OUTDIR)/kbd_power $(OUTDIR)/trackpad_bridge $(OUTDIR)/kpatch_cli $(OUTDIR)/AURotationShading.component $(OUTDIR)/TouchRotateServiceFilter.plugin $(TOOLSDIR)/da_block_mount
 
 $(OUTDIR) $(TOOLSDIR):
 	mkdir -p $@
@@ -75,6 +75,10 @@ $(OUTDIR)/ipad_buttond: ipad_buttond.c ipad_buttond.entitlements | $(OUTDIR)
 	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -o $@ $<
 	codesign -f -s - --timestamp=none --entitlements ipad_buttond.entitlements $@
 
+$(OUTDIR)/ipad_rotated: ipad_rotated.c | $(OUTDIR)
+	$(CC) $(CFLAGS) -framework CoreFoundation -framework CoreGraphics -framework IOKit -o $@ $<
+	codesign -f -s - --timestamp=none $@
+
 $(OUTDIR)/hid_prefs_sync: hid_prefs_sync.c mt_probe.entitlements | $(OUTDIR)
 	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -lobjc -o $@ $<
 	codesign -f -s - --timestamp=none --entitlements mt_probe.entitlements $@
@@ -107,7 +111,7 @@ $(OUTDIR)/pencil_pair: pencil_pair.m pencil_pair.entitlements | $(OUTDIR)
 	codesign -f -s - --timestamp=none --entitlements pencil_pair.entitlements $@
 
 $(OUTDIR)/pencil_hid_bridge: pencil_hid_bridge.c pencil_hid_bridge.entitlements | $(OUTDIR)
-	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -o $@ $<
+	$(CC) $(CFLAGS) -framework CoreFoundation -framework CoreGraphics -framework IOKit -o $@ $<
 	codesign -f -s - --timestamp=none --entitlements pencil_hid_bridge.entitlements $@
 
 $(OUTDIR)/libbt_btsync.dylib: bt_btsync.c | $(OUTDIR)
@@ -149,6 +153,24 @@ $(OUTDIR)/AGXMetalA12_x86_64: agx_metal_x86_plugin.m agx_metal_proxy_proto.h met
 		-framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
 		-o $@
 	codesign -f -s - -i com.apple.AGXMetalA12 --timestamp=none $@
+
+$(OUTDIR)/AURotationShading.component: au_rotation_shading.c au_rotation_shading.plist | $(OUTDIR)
+	rm -rf $@
+	mkdir -p $@/Contents/MacOS
+	cp au_rotation_shading.plist $@/Contents/Info.plist
+	$(CC) -arch arm64 -arch arm64e $(MINVER) -O2 -Wall -Wextra -bundle \
+		-framework AudioToolbox -framework CoreFoundation \
+		-o $@/Contents/MacOS/AURotationShading au_rotation_shading.c
+	codesign -f -s - --timestamp=none -i com.apple.audio.units.AURotationShading $@
+
+$(OUTDIR)/TouchRotateServiceFilter.plugin: touch_rotate_filter.m touch_rotate_filter.plist | $(OUTDIR)
+	rm -rf $@
+	mkdir -p $@/Contents/MacOS
+	cp touch_rotate_filter.plist $@/Contents/Info.plist
+	$(CC) -arch arm64 -arch arm64e $(MINVER) -O2 -Wall -Wextra -fobjc-arc -bundle \
+		-framework Foundation \
+		-o $@/Contents/MacOS/TouchRotateServiceFilter touch_rotate_filter.m
+	codesign -f -s - --timestamp=none -i com.apple.hid.TouchRotateServiceFilter $@
 
 $(TOOLSDIR)/da_block_mount: ../tools/da_block_mount.c | $(TOOLSDIR)
 	$(CC) -O2 -Wall -Wextra -framework DiskArbitration -framework CoreFoundation \

@@ -44,7 +44,8 @@ def _generate_speaker_dspg(src_text: str) -> str:
         "box stereoSplit split 1 2\n"
         "box LeftBalance dbgn 1 1\n"
         "box RightBalance dbgn 1 1\n"
-        "box quadJoin join 4 1\n"
+        "box stereoJoin join 2 1\n"
+        "box AURotationShading ( aufx rosh appl ) 1 1\n"
         "box Ramp dbgn 1 1\n",
         "speaker:rosh",
     )
@@ -58,12 +59,11 @@ def _generate_speaker_dspg(src_text: str) -> str:
         "wire ( Gain 0 ) ( stereoSplit 0 ) inputFormatFixedChannelCount2\n"
         "wire ( stereoSplit 0 ) ( LeftBalance 0 ) outputFormatFixedChannelCount1\n"
         "wire ( stereoSplit 1 ) ( RightBalance 0 ) outputFormatFixedChannelCount1\n"
-        "wire ( RightBalance 0 ) ( quadJoin [BL_SPEAKER] ) outputFormatFixedChannelCount1\n"
-        "wire ( RightBalance 0 ) ( quadJoin [BR_SPEAKER] ) outputFormatFixedChannelCount1\n"
-        "wire ( LeftBalance 0 ) ( quadJoin [TL_SPEAKER] ) outputFormatFixedChannelCount1\n"
-        "wire ( LeftBalance 0 ) ( quadJoin [TR_SPEAKER] ) outputFormatFixedChannelCount1\n"
-        "wire ( quadJoin 0 ) ( AUToneMeisterHF 0 ) outputFormatFixedChannelCount4\n"
-        "wire ( quadJoin 0 ) ( AUToneMeisterLF 0 ) outputFormatFixedChannelCount4\n",
+        "wire ( LeftBalance 0 ) ( stereoJoin 0 ) outputFormatFixedChannelCount1\n"
+        "wire ( RightBalance 0 ) ( stereoJoin 1 ) outputFormatFixedChannelCount1\n"
+        "wire ( stereoJoin 0 ) ( AURotationShading 0 ) inputFormatFixedChannelCount2\n"
+        "wire ( AURotationShading 0 ) ( AUToneMeisterHF 0 ) outputFormatFixedChannelCount4\n"
+        "wire ( AURotationShading 0 ) ( AUToneMeisterLF 0 ) outputFormatFixedChannelCount4\n",
         "speaker:wire_rosh",
     )
     out = _replace_exact(
@@ -78,7 +78,7 @@ def _generate_speaker_dspg(src_text: str) -> str:
     out = _replace_exact(
         out,
         "param oren 0\nwireGraphParam oren (AURotationShading 0 0 0)\n",
-        "param oren 3\n",
+        "param oren 3\nwireGraphParam oren (AURotationShading 0 0 0)\n",
         "speaker:oren",
     )
     # Note: intentionally do NOT wire mvsc -> AUVariableEQV2 5 (causes double

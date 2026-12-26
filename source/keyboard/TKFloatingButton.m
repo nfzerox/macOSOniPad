@@ -11,6 +11,10 @@ static const CGFloat kDragThresh = 5.0;
 
 static BOOL ret_NO(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
 static BOOL ret_YES_1(id self, SEL _cmd, id a) { (void)self; (void)_cmd; (void)a; return YES; }
+static CGRect panel_constrain_passthrough(id self, SEL _cmd, CGRect frameRect, id screen) {
+    (void)self; (void)_cmd; (void)screen;
+    return frameRect;
+}
 
 @interface TKFloatingButtonController () {
     id _panel;
@@ -45,6 +49,9 @@ static Class get_or_register_button_panel_class(void) {
     Class sub = objc_allocateClassPair(nsPanel, "TKFloatingButtonPanel", 0);
     class_addMethod(sub, sel_registerName("canBecomeKeyWindow"), (IMP)ret_NO, "B16@0:8");
     class_addMethod(sub, sel_registerName("canBecomeMainWindow"), (IMP)ret_NO, "B16@0:8");
+    class_addMethod(sub, sel_registerName("constrainFrameRect:toScreen:"),
+                    (IMP)panel_constrain_passthrough,
+                    "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48");
     objc_registerClassPair(sub);
     return sub;
 }
@@ -70,16 +77,95 @@ static CGRect primary_screen_frame(void) {
     return scr ? ((CGRect (*)(id, SEL))objc_msgSend)(scr, sel_registerName("frame")) : CGRectZero;
 }
 
-static CGRect screen_visible_frame_for_point(CGPoint appKitPt) {
+/* Snap bounds for the screen nearest to appKitPt: full physical screen frame on
+ * left, right, and bottom edges (so Dock/Stage Manager never trap the floating dot
+ * away from an edge), keeping only the top edge below the menu bar. */
+static CGRect screen_snap_bounds_for_point(CGPoint appKitPt) {
     NSArray *screens = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("NSScreen"), sel_registerName("screens"));
+    id bestScr = nil;
+    CGFloat bestDistSq = INFINITY;
     for (id scr in screens) {
         CGRect f = ((CGRect (*)(id, SEL))objc_msgSend)(scr, sel_registerName("frame"));
         if (CGRectContainsPoint(f, appKitPt)) {
-            return ((CGRect (*)(id, SEL))objc_msgSend)(scr, sel_registerName("visibleFrame"));
+            bestScr = scr;
+            break;
+        }
+        CGFloat cx = fmin(fmax(appKitPt.x, CGRectGetMinX(f)), CGRectGetMaxX(f));
+        CGFloat cy = fmin(fmax(appKitPt.y, CGRectGetMinY(f)), CGRectGetMaxY(f));
+        CGFloat dx = appKitPt.x - cx, dy = appKitPt.y - cy;
+        CGFloat d2 = dx * dx + dy * dy;
+        if (d2 < bestDistSq) {
+            bestDistSq = d2;
+            bestScr = scr;
         }
     }
-    id mainScr = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("NSScreen"), sel_registerName("mainScreen"));
-    return ((CGRect (*)(id, SEL))objc_msgSend)(mainScr, sel_registerName("visibleFrame"));
+    if (!bestScr) {
+        bestScr = screens.firstObject ?: ((id (*)(id, SEL))objc_msgSend)(objc_getClass("NSScreen"), sel_registerName("mainScreen"));
+    }
+    if (!bestScr) return CGRectMake(0, 0, 1024, 768);
+    CGRect f  = ((CGRect (*)(id, SEL))objc_msgSend)(bestScr, sel_registerName("frame"));
+    CGRect vf = ((CGRect (*)(id, SEL))objc_msgSend)(bestScr, sel_registerName("visibleFrame"));
+    CGFloat topLimit = (vf.size.height > 0 && CGRectGetMaxY(vf) <= CGRectGetMaxY(f))
+        ? CGRectGetMaxY(vf) : CGRectGetMaxY(f);
+    CGFloat h = topLimit - f.origin.y;
+    if (h < kButtonSize + 2.0 * kEdgeMargin) h = f.size.height;
+    return CGRectMake(f.origin.x, f.origin.y, f.size.width, h);
+}
+
+/* Edge encoding: 0 = Left, 1 = Right, 2 = Bottom, 3 = Top */
+static CGPoint origin_for_edge_fraction(CGRect b, NSInteger edge, CGFloat frac) {
+    CGFloat minX = b.origin.x + kEdgeMargin;
+    CGFloat maxX = fmax(minX, CGRectGetMaxX(b) - kButtonSize - kEdgeMargin);
+    CGFloat minY = b.origin.y + kEdgeMargin;
+    CGFloat maxY = fmax(minY, CGRectGetMaxY(b) - kButtonSize - kEdgeMargin);
+    frac = fmin(fmax(frac, 0.0), 1.0);
+    switch (edge) {
+        case 0:  return CGPointMake(minX, minY + frac * (maxY - minY));
+        case 1:  return CGPointMake(maxX, minY + frac * (maxY - minY));
+        case 2:  return CGPointMake(minX + frac * (maxX - minX), minY);
+        case 3:  return CGPointMake(minX + frac * (maxX - minX), maxY);
+        default: return CGPointMake(maxX, minY + 0.35 * (maxY - minY));
+    }
+}
+
+static CGPoint nearest_edge_origin(CGRect b, CGPoint curOrigin, NSInteger *outEdge, CGFloat *outFrac) {
+    CGFloat minX = b.origin.x + kEdgeMargin;
+    CGFloat maxX = fmax(minX, CGRectGetMaxX(b) - kButtonSize - kEdgeMargin);
+    CGFloat minY = b.origin.y + kEdgeMargin;
+    CGFloat maxY = fmax(minY, CGRectGetMaxY(b) - kButtonSize - kEdgeMargin);
+
+    CGFloat cx = fmin(fmax(curOrigin.x, minX), maxX);
+    CGFloat cy = fmin(fmax(curOrigin.y, minY), maxY);
+
+    CGFloat dLeft   = cx - minX;
+    CGFloat dRight  = maxX - cx;
+    CGFloat dBottom = cy - minY;
+    CGFloat dTop    = maxY - cy;
+
+    NSInteger edge = 1;
+    CGFloat frac = 0.35;
+    CGPoint target = CGPointMake(cx, cy);
+    CGFloat minDist = fmin(fmin(dLeft, dRight), fmin(dBottom, dTop));
+    if (minDist == dLeft) {
+        edge = 0;
+        target.x = minX;
+        frac = (maxY > minY) ? (cy - minY) / (maxY - minY) : 0.5;
+    } else if (minDist == dRight) {
+        edge = 1;
+        target.x = maxX;
+        frac = (maxY > minY) ? (cy - minY) / (maxY - minY) : 0.5;
+    } else if (minDist == dBottom) {
+        edge = 2;
+        target.y = minY;
+        frac = (maxX > minX) ? (cx - minX) / (maxX - minX) : 0.5;
+    } else {
+        edge = 3;
+        target.y = maxY;
+        frac = (maxX > minX) ? (cx - minX) / (maxX - minX) : 0.5;
+    }
+    if (outEdge) *outEdge = edge;
+    if (outFrac) *outFrac = fmin(fmax(frac, 0.0), 1.0);
+    return target;
 }
 
 @implementation TKFloatingButtonController
@@ -98,24 +184,27 @@ static CGRect screen_visible_frame_for_point(CGPoint appKitPt) {
         return;
     }
 
-    CGRect vf = screen_visible_frame_for_point(CGPointZero);
-    CGFloat initX = CGRectGetMaxX(vf) - kButtonSize - kEdgeMargin;
-    CGFloat initY = vf.origin.y + vf.size.height * 0.35;
+    CGRect sb = screen_snap_bounds_for_point(CGPointZero);
+    CGPoint initOrigin = origin_for_edge_fraction(sb, 1, 0.35);
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if ([ud objectForKey:@"TKFloatingButtonOriginX"] && [ud objectForKey:@"TKFloatingButtonOriginY"]) {
+    if ([ud objectForKey:@"TKFloatingButtonEdge"] && [ud objectForKey:@"TKFloatingButtonFraction"]) {
+        NSInteger savedEdge = [ud integerForKey:@"TKFloatingButtonEdge"];
+        CGFloat savedFrac = (CGFloat)[ud doubleForKey:@"TKFloatingButtonFraction"];
+        initOrigin = origin_for_edge_fraction(sb, savedEdge, savedFrac);
+    } else if ([ud objectForKey:@"TKFloatingButtonOriginX"] && [ud objectForKey:@"TKFloatingButtonOriginY"]) {
         CGFloat sx = (CGFloat)[ud doubleForKey:@"TKFloatingButtonOriginX"];
         CGFloat sy = (CGFloat)[ud doubleForKey:@"TKFloatingButtonOriginY"];
-        CGRect svf = screen_visible_frame_for_point(CGPointMake(sx + kButtonSize * 0.5, sy + kButtonSize * 0.5));
-        initX = fmin(fmax(sx, svf.origin.x + kEdgeMargin), CGRectGetMaxX(svf) - kButtonSize - kEdgeMargin);
-        initY = fmin(fmax(sy, svf.origin.y + kEdgeMargin), CGRectGetMaxY(svf) - kButtonSize - kEdgeMargin);
+        CGRect ssb = screen_snap_bounds_for_point(CGPointMake(sx + kButtonSize * 0.5, sy + kButtonSize * 0.5));
+        initOrigin = nearest_edge_origin(ssb, CGPointMake(sx, sy), NULL, NULL);
     }
-    CGRect initFrame = CGRectMake(initX, initY, kButtonSize, kButtonSize);
+    CGRect initFrame = CGRectMake(initOrigin.x, initOrigin.y, kButtonSize, kButtonSize);
 
     Class panelCls = get_or_register_button_panel_class();
     _panel = ((id (*)(id, SEL, CGRect, NSUInteger, NSUInteger, BOOL))objc_msgSend)(
         [panelCls alloc], sel_registerName("initWithContentRect:styleMask:backing:defer:"),
         initFrame, (1 << 7), 2, NO);
     ((void (*)(id, SEL, BOOL))objc_msgSend)(_panel, sel_registerName("setFloatingPanel:"), YES);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(_panel, sel_registerName("setMovable:"), NO);
     ((void (*)(id, SEL, NSInteger))objc_msgSend)(_panel, sel_registerName("setLevel:"), 1501);
     ((void (*)(id, SEL, BOOL))objc_msgSend)(_panel, sel_registerName("setHidesOnDeactivate:"), NO);
     ((void (*)(id, SEL, BOOL))objc_msgSend)(_panel, sel_registerName("setOpaque:"), NO);
@@ -281,6 +370,8 @@ static CGPoint current_mouse_location_appkit(void) {
     _movedBeyondThresh = NO;
     _dragStartMouse = current_mouse_location_appkit();
     CGRect pf = ((CGRect (*)(id, SEL))objc_msgSend)(_panel, sel_registerName("frame"));
+    /* Cancel any in-flight snap animation cleanly at the current frame. */
+    ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(_panel, sel_registerName("setFrame:display:"), pf, NO);
     _dragStartOrigin = pf.origin;
 }
 
@@ -292,8 +383,15 @@ static CGPoint current_mouse_location_appkit(void) {
     CGFloat dy = cur.y - _dragStartMouse.y;
     if (hypot(dx, dy) > kDragThresh) _movedBeyondThresh = YES;
     if (_movedBeyondThresh) {
-        CGPoint newOrigin = CGPointMake(_dragStartOrigin.x + dx, _dragStartOrigin.y + dy);
-        ((void (*)(id, SEL, CGPoint))objc_msgSend)(_panel, sel_registerName("setFrameOrigin:"), newOrigin);
+        CGPoint rawOrigin = CGPointMake(_dragStartOrigin.x + dx, _dragStartOrigin.y + dy);
+        CGRect sb = screen_snap_bounds_for_point(CGPointMake(rawOrigin.x + kButtonSize * 0.5, rawOrigin.y + kButtonSize * 0.5));
+        CGFloat minX = sb.origin.x + kEdgeMargin;
+        CGFloat maxX = fmax(minX, CGRectGetMaxX(sb) - kButtonSize - kEdgeMargin);
+        CGFloat minY = sb.origin.y + kEdgeMargin;
+        CGFloat maxY = fmax(minY, CGRectGetMaxY(sb) - kButtonSize - kEdgeMargin);
+        CGPoint clamped = CGPointMake(fmin(fmax(rawOrigin.x, minX), maxX),
+                                      fmin(fmax(rawOrigin.y, minY), maxY));
+        ((void (*)(id, SEL, CGPoint))objc_msgSend)(_panel, sel_registerName("setFrameOrigin:"), clamped);
     }
 }
 
@@ -304,52 +402,68 @@ static CGPoint current_mouse_location_appkit(void) {
     if (!_movedBeyondThresh) {
         [self.delegate floatingButtonDidTapToggle:self];
     } else {
-        [self snapToNearestEdge];
+        [self snapToNearestEdgeAnimated:YES];
     }
     [self bumpActiveAlpha];
 }
 
-- (void)snapToNearestEdge {
+- (void)snapToNearestEdgeAnimated:(BOOL)animated {
+    if (!_panel) return;
     CGRect pf = ((CGRect (*)(id, SEL))objc_msgSend)(_panel, sel_registerName("frame"));
     CGPoint center = CGPointMake(CGRectGetMidX(pf), CGRectGetMidY(pf));
-    CGRect vf = screen_visible_frame_for_point(center);
+    CGRect sb = screen_snap_bounds_for_point(center);
 
-    CGFloat minX = vf.origin.x + kEdgeMargin;
-    CGFloat maxX = CGRectGetMaxX(vf) - kButtonSize - kEdgeMargin;
-    CGFloat minY = vf.origin.y + kEdgeMargin;
-    CGFloat maxY = CGRectGetMaxY(vf) - kButtonSize - kEdgeMargin;
-
-    CGFloat clampedX = fmin(fmax(pf.origin.x, minX), maxX);
-    CGFloat clampedY = fmin(fmax(pf.origin.y, minY), maxY);
-
-    CGFloat dLeft   = fabs(clampedX - minX);
-    CGFloat dRight  = fabs(maxX - clampedX);
-    CGFloat dBottom = fabs(clampedY - minY);
-    CGFloat dTop    = fabs(maxY - clampedY);
-
-    CGPoint target = CGPointMake(clampedX, clampedY);
-    CGFloat minDist = fmin(fmin(dLeft, dRight), fmin(dBottom, dTop));
-    if (minDist == dLeft)        target.x = minX;
-    else if (minDist == dRight)  target.x = maxX;
-    else if (minDist == dBottom) target.y = minY;
-    else                         target.y = maxY;
-
+    NSInteger edge = 1;
+    CGFloat frac = 0.35;
+    CGPoint target = nearest_edge_origin(sb, pf.origin, &edge, &frac);
     CGRect targetFrame = CGRectMake(target.x, target.y, kButtonSize, kButtonSize);
+
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setInteger:edge forKey:@"TKFloatingButtonEdge"];
+    [ud setDouble:(double)frac forKey:@"TKFloatingButtonFraction"];
     [ud setDouble:(double)target.x forKey:@"TKFloatingButtonOriginX"];
     [ud setDouble:(double)target.y forKey:@"TKFloatingButtonOriginY"];
+
+    if (!animated) {
+        ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(_panel, sel_registerName("setFrame:display:"), targetFrame, YES);
+        return;
+    }
+
     Class ctxCls = objc_getClass("NSAnimationContext");
-    ((void (*)(id, SEL))objc_msgSend)(ctxCls, sel_registerName("beginGrouping"));
-    id curCtx = ((id (*)(id, SEL))objc_msgSend)(ctxCls, sel_registerName("currentContext"));
-    ((void (*)(id, SEL, double))objc_msgSend)(curCtx, sel_registerName("setDuration:"), 0.24);
-    id animator = ((id (*)(id, SEL))objc_msgSend)(_panel, sel_registerName("animator"));
-    ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(animator, sel_registerName("setFrame:display:"), targetFrame, YES);
-    ((void (*)(id, SEL))objc_msgSend)(ctxCls, sel_registerName("endGrouping"));
+    id panel = _panel;
+    __weak typeof(self) ws = self;
+    void (^changes)(id) = ^(id ctx) {
+        ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(ctx, sel_registerName("setDuration:"), 0.22);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setAllowsImplicitAnimation:"), YES);
+        id animator = ((id (*)(id, SEL))objc_msgSend)(panel, sel_registerName("animator"));
+        ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(animator, sel_registerName("setFrame:display:"), targetFrame, YES);
+    };
+    void (^done)(void) = ^{
+        TKFloatingButtonController *ss = ws;
+        if (ss && !ss->_isDragging && ss->_panel) {
+            ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(ss->_panel, sel_registerName("setFrame:display:"), targetFrame, YES);
+        }
+    };
+    ((void (*)(id, SEL, id, id))objc_msgSend)(ctxCls, sel_registerName("runAnimationGroup:completionHandler:"), changes, done);
+}
+
+- (void)snapToNearestEdge {
+    [self snapToNearestEdgeAnimated:YES];
 }
 
 - (void)reclampToVisibleScreen {
     if (!_panel) return;
-    [self snapToNearestEdge];
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:@"TKFloatingButtonEdge"] && [ud objectForKey:@"TKFloatingButtonFraction"]) {
+        CGRect pf = ((CGRect (*)(id, SEL))objc_msgSend)(_panel, sel_registerName("frame"));
+        CGRect sb = screen_snap_bounds_for_point(CGPointMake(CGRectGetMidX(pf), CGRectGetMidY(pf)));
+        CGPoint target = origin_for_edge_fraction(sb, [ud integerForKey:@"TKFloatingButtonEdge"],
+                                                  (CGFloat)[ud doubleForKey:@"TKFloatingButtonFraction"]);
+        CGRect targetFrame = CGRectMake(target.x, target.y, kButtonSize, kButtonSize);
+        ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(_panel, sel_registerName("setFrame:display:"), targetFrame, YES);
+        return;
+    }
+    [self snapToNearestEdgeAnimated:NO];
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +472,7 @@ static CGPoint current_mouse_location_appkit(void) {
 
 - (void)menuToggleKeyboard:(id)sender { (void)sender; [self.delegate floatingButtonDidTapToggle:self]; }
 - (void)menuOpenEmoji:(id)sender      { (void)sender; [self.delegate floatingButtonDidTapEmoji:self]; }
+- (void)menuToggleRotLock:(id)sender  { (void)sender; [self.delegate floatingButtonDidToggleRotationLock]; }
 - (void)menuSelectLang:(id)sender {
     NSString *sid = ((id (*)(id, SEL))objc_msgSend)(sender, sel_registerName("representedObject"));
     if (sid.length) [self.delegate floatingButtonDidSelectInputSourceID:sid];
@@ -401,23 +516,23 @@ static id make_submenu_item(NSString *title, NSArray *children) {
     return item;
 }
 
-- (void)handleRightMouseDown:(id)nsEvent {
-    [self bumpActiveAlpha];
-    Class menuCls = objc_getClass("NSMenu");
-    Class miCls   = objc_getClass("NSMenuItem");
-    id menu = ((id (*)(id, SEL, id))objc_msgSend)([menuCls alloc], sel_registerName("initWithTitle:"), @"Keyboard");
+- (void)populateMenu:(id)menu {
+    Class miCls = objc_getClass("NSMenuItem");
+    ((void (*)(id, SEL))objc_msgSend)(menu, sel_registerName("removeAllItems"));
 
     TKTriggerMode mode           = [self.delegate currentTriggerMode];
     TKLayoutStyle style          = [self.delegate currentLayoutStyle];
     TKReturnDismissMode retMode  = [self.delegate currentReturnDismissMode];
     TKFloatingButtonMode btnMode = [self.delegate currentFloatingButtonMode];
     BOOL fullW                   = [self.delegate currentFullWidth];
+    BOOL rotLocked               = [self.delegate currentRotationLocked];
 
     void (^add)(id) = ^(id it) { ((void (*)(id, SEL, id))objc_msgSend)(menu, sel_registerName("addItem:"), it); };
     id (^sep)(void) = ^{ return ((id (*)(id, SEL))objc_msgSend)(miCls, sel_registerName("separatorItem")); };
 
     add(make_menu_item(_keyboardVisible ? @"Hide Keyboard" : @"Show Keyboard", @selector(menuToggleKeyboard:), self, NO, nil));
     add(make_menu_item(@"Emoji & Symbols", @selector(menuOpenEmoji:), self, NO, nil));
+    add(make_menu_item(@"Lock Screen Rotation", @selector(menuToggleRotLock:), self, rotLocked, nil));
     add(sep());
 
     // Input Source submenu (only shown when more than one keyboard input method is configured)
@@ -465,7 +580,13 @@ static id make_submenu_item(NSString *title, NSArray *children) {
 
     add(sep());
     add(make_menu_item(@"Quit Keyboard", @selector(menuQuit:), self, NO, nil));
+}
 
+- (void)handleRightMouseDown:(id)nsEvent {
+    [self bumpActiveAlpha];
+    Class menuCls = objc_getClass("NSMenu");
+    id menu = ((id (*)(id, SEL, id))objc_msgSend)([menuCls alloc], sel_registerName("initWithTitle:"), @"Keyboard");
+    [self populateMenu:menu];
     ((void (*)(id, SEL, id, id, id))objc_msgSend)(
         menuCls, sel_registerName("popUpContextMenu:withEvent:forView:"), menu, nsEvent, _buttonView);
 }

@@ -282,7 +282,7 @@ static void wait_for_stop_idle(void) {
     if (!atomic_load(&g_stopping)) return;
     fprintf(stderr, "[cameracaptured_h10] waiting for previous H10ISP session to finish stopping...\n");
     fflush(stderr);
-    long r = dispatch_semaphore_wait(g_stop_sem, dispatch_time(DISPATCH_TIME_NOW, 7LL * NSEC_PER_SEC));
+    long r = dispatch_semaphore_wait(g_stop_sem, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC));
     atomic_store(&g_stopping, false);
     fprintf(stderr, "[cameracaptured_h10] previous session stop wait done (timeout=%ld)\n", r);
     fflush(stderr);
@@ -317,16 +317,22 @@ static BOOL hook_sess_start(id self, SEL _cmd, id stream, NSError **err) {
 }
 static BOOL hook_sess_stop(id self, SEL _cmd, id stream, NSError **err) {
     id target = lookup_ctrl(stream) ?: self;
-    while (dispatch_semaphore_wait(g_stop_sem, DISPATCH_TIME_NOW) == 0) {}
-    atomic_store(&g_stopping, true);
+    BOOL wasRunning = NO;
     @synchronized(g_obj_to_ctrl) {
-        if (g_streaming_sink_stream == stream) g_streaming_sink_stream = nil;
+        if (g_streaming_sink_stream == stream) {
+            g_streaming_sink_stream = nil;
+            wasRunning = YES;
+        }
     }
-    fprintf(stderr, "[cameracaptured_h10] stopSession stream=%p target=%p\n",
-            (__bridge void *)stream, (__bridge void *)target);
+    if (wasRunning) {
+        while (dispatch_semaphore_wait(g_stop_sem, DISPATCH_TIME_NOW) == 0) {}
+        atomic_store(&g_stopping, true);
+    }
+    fprintf(stderr, "[cameracaptured_h10] stopSession stream=%p target=%p (wasRunning=%d)\n",
+            (__bridge void *)stream, (__bridge void *)target, wasRunning);
     fflush(stderr);
     BOOL ok = orig_sess_stop(target, _cmd, stream, err);
-    if (!ok) {
+    if (!ok && wasRunning) {
         atomic_store(&g_stopping, false);
     }
     return ok;
@@ -351,6 +357,17 @@ static void hook_bw_post_notif(id self, SEL _cmd, id notif, id payload) {
     orig_bw_post_notif(self, _cmd, notif, payload);
     if (notif && [[notif description] isEqualToString:@"DidStopRunning"] && atomic_exchange(&g_stopping, false)) {
         fprintf(stderr, "[cameracaptured_h10] BWFigCaptureSession DidStopRunning -> signalling stop_sem\n");
+        fflush(stderr);
+        dispatch_semaphore_signal(g_stop_sem);
+    }
+}
+
+typedef void (*TakeBackIMP)(id, SEL, id, int, BOOL, BOOL);
+static TakeBackIMP orig_take_back = NULL;
+static void hook_take_back(id self, SEL _cmd, id dev, int clientID, BOOL inform, BOOL prefersInv) {
+    orig_take_back(self, _cmd, dev, clientID, inform, prefersInv);
+    if (atomic_exchange(&g_stopping, false)) {
+        fprintf(stderr, "[cameracaptured_h10] BWFigCaptureDeviceVendor takeBackDevice (client=%d) -> signalling stop_sem\n", clientID);
         fflush(stderr);
         dispatch_semaphore_signal(g_stop_sem);
     }
@@ -514,6 +531,11 @@ int main(void) {
         if (bwSessCls) {
             swizzle_sel(bwSessCls, "postNotification:notificationPayload:",
                         (IMP)hook_bw_post_notif, (IMP *)&orig_bw_post_notif);
+        }
+        Class vendorCls = objc_getClass("BWFigCaptureDeviceVendor");
+        if (vendorCls) {
+            swizzle_sel(vendorCls, "takeBackDevice:forClient:informClientWhenDeviceAvailableAgain:prefersDeviceInvalidatedImmediately:",
+                        (IMP)hook_take_back, (IMP *)&orig_take_back);
         }
         swizzle_sel(streamCls, "initWithType:forDevice:", (IMP)hook_init_stream, (IMP *)&orig_init_stream);
         swizzle_sel(streamCls, "configureStream", (IMP)hook_configure_stream, (IMP *)&orig_configure_stream);

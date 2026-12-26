@@ -106,6 +106,7 @@ extern struct vm_map_switch_ctx vm_map_switch_with_sec_override(void *map, int s
 extern void     vm_map_switch_back(struct vm_map_switch_ctx *ctx);
 extern int      cdevsw_add(int index, const void *csw);
 extern void    *devfs_make_node(uint32_t dev, int chrblk, uint32_t uid, uint32_t gid, int perms, const char *fmt);
+extern void     cave_auditsdev_init(void);
 extern int      dev_add_entry(const char *name, void *parent, int type, void *typeinfo, void *dnp, void *fs, void **dpp);
 extern int      devfs_propogate(void *parent_dnp, void *de, void *vnode_arr);
 extern void    *current_thread(void);
@@ -583,8 +584,10 @@ static void rosetta_init_sysctl_once(void) {
     g_has_hw_4k = (((mmfr0 >> 28) & 0xFu) == 0u) ? 1u : 0u;
     darwin_printf2(k_log_hw4k, mmfr0, (uint64_t)g_has_hw_4k);
 
-    /* Bring up /dev/fd/0..63 + /dev/stdin, /dev/stdout, /dev/stderr (fdesc parity) */
+    /* Bring up /dev/fd/0..63 + /dev/stdin, /dev/stdout, /dev/stderr (fdesc parity)
+     * and /dev/auditsessions (real BSM audit session notification device). */
     init_devfs_fdesc_once();
+    cave_auditsdev_init();
 
     /* 1. sysctl.proc_translated */
     register_one_oid((uint8_t *)g_sysctl_oid_buf, (void *)k_sysctl_sysctl_children,

@@ -9,6 +9,7 @@
  * Preview, Freeform, Notes, Safari, and all AppKit/CoreGraphics apps.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOReturn.h>
 #include <IOKit/hid/IOHIDKeys.h>
@@ -18,6 +19,7 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <notify.h>
 #include <os/log.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -256,6 +258,43 @@ static inline uint64_t ticks_to_ns(uint64_t ticks) {
            ((ticks % g_tb.denom) * g_tb.numer) / g_tb.denom;
 }
 
+static bool g_mirror_active = false;
+static int g_mirror_phys_idx = 0; /* 0=0, 1=90, 2=180, 3=270 */
+static double g_mirror_scale_x = 1.0, g_mirror_off_x = 0.0;
+static double g_mirror_scale_y = 1.0, g_mirror_off_y = 0.0;
+static int g_crop_notify_token = -1;
+
+static void update_mirror_crop_if_needed(uint64_t now_ns) {
+    (void)now_ns;
+    if (g_crop_notify_token < 0) {
+        int tok = -1;
+        if (notify_register_check("com.macosonipad.display_crop", &tok) == NOTIFY_STATUS_OK) {
+            g_crop_notify_token = tok;
+        } else {
+            return;
+        }
+    }
+    uint64_t packed = 0;
+    if (notify_get_state(g_crop_notify_token, &packed) != NOTIFY_STATUS_OK ||
+        ((packed >> 61) & 1ULL) == 0 || ((packed >> 60) & 1ULL) == 0) {
+        g_mirror_active = false;
+        g_mirror_phys_idx = 0;
+        g_mirror_scale_x = g_mirror_scale_y = 1.0;
+        g_mirror_off_x = g_mirror_off_y = 0.0;
+        return;
+    }
+    double sx = (double)((packed >> 0)  & 0x3fffULL) / 2048.0;
+    double sy = (double)((packed >> 14) & 0x3fffULL) / 2048.0;
+    if (sx < 0.25 || sx > 7.99) sx = 1.0;
+    if (sy < 0.25 || sy > 7.99) sy = 1.0;
+    g_mirror_active   = true;
+    g_mirror_phys_idx = (int)((packed >> 56) & 3ULL);
+    g_mirror_scale_x  = sx;
+    g_mirror_off_x    = 0.5 * (1.0 - sx);
+    g_mirror_scale_y  = sy;
+    g_mirror_off_y    = 0.5 * (1.0 - sy);
+}
+
 static double clamp01(double v) {
     if (v < 0.0) return 0.0;
     if (v > 1.0) return 1.0;
@@ -422,9 +461,33 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
         ty = tilt_mag_deg * sin(azi);
     }
 
+    /*
+     * Coordinate transform:
+     *   - Standalone (not mirrored): SkyLight automatically rotates Virtual HID Pen
+     *     coordinates by CGDisplayRotation(builtin), so always emit fixed Landscape-0
+     *     coordinates (g_rotate_deg = 270: raw portrait sensor -> landscapeRight).
+     *   - Mirrored (e.g. AirPlay to Apple TV): main display is the unrotated 16:9
+     *     mirror-primary (rot=0), so rotate raw portrait sensor into physical
+     *     orientation (phys) and apply the physical-panel -> 16:9 desktop crop.
+     */
+    update_mirror_crop_if_needed(now_ns);
     double rx = 0.5, ry = 0.5, rtx = 0.0, rty = 0.0;
-    rotate_xy(clamp01(raw_x), clamp01(raw_y), &rx, &ry);
-    rotate_tilt(tx, ty, &rtx, &rty);
+    if (g_mirror_active) {
+        /* Raw portrait -> physical glass orientation:
+         * phys=0 (LandscapeRight): 270, phys=90 (Portrait): 0,
+         * phys=180 (LandscapeLeft): 90, phys=270 (PortraitDown): 180. */
+        static const int phys_to_pen_deg[4] = { 270, 0, 90, 180 };
+        int saved = g_rotate_deg;
+        g_rotate_deg = phys_to_pen_deg[g_mirror_phys_idx & 3];
+        rotate_xy(clamp01(raw_x), clamp01(raw_y), &rx, &ry);
+        rotate_tilt(tx, ty, &rtx, &rty);
+        g_rotate_deg = saved;
+        rx = clamp01(rx * g_mirror_scale_x + g_mirror_off_x);
+        ry = clamp01(ry * g_mirror_scale_y + g_mirror_off_y);
+    } else {
+        rotate_xy(clamp01(raw_x), clamp01(raw_y), &rx, &ry);
+        rotate_tilt(tx, ty, &rtx, &rty);
+    }
 
     uint16_t ux = g_last_x;
     uint16_t uy = g_last_y;
@@ -941,6 +1004,10 @@ int main(int argc, char **argv) {
 
     IOHIDManagerRef force_mgr = start_ble_force_monitor();
 
+    /* Keep g_rotate_deg fixed at 270 (raw portrait sensor -> Landscape-0) in standalone
+     * mode because SkyLight natively rotates Virtual HID Pen input by CGDisplayRotation.
+     * In mirrored mode (AirPlay), update_mirror_crop_if_needed() reads the true physical
+     * orientation and 16:9 crop lock-free from com.macosonipad.display_crop. */
     CFRunLoopRun();
 
     if (g_pm_root) {
