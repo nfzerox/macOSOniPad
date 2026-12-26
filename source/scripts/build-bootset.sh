@@ -41,6 +41,9 @@ fi
 if [ -d "$REPO/rotation_control" ]; then
     make -C "$REPO/rotation_control" all >/dev/null
 fi
+if [ -d "$REPO/flashlight_control" ]; then
+    make -C "$REPO/flashlight_control" all >/dev/null
+fi
 
 echo "[2/5] Patching iBSS, iBEC, DeviceTree, TrustCache v2, and KernelCache..."
 "$PYTHON" - "$REPO" "$SCRATCH_DIR" "$MAC_FW" "$OUT" "$BOARD" "$BOOT_ARGS" "${SYSTEM_SPEC:-}" "${IBSS_FALLBACK_RAW:-}" "${IBEC_FALLBACK_RAW:-}" "$G9G12_RETAG" "${FILLER_IM4M:-}" "${SYSTEM_UUID:-61706673-7575-6964-0000-766F6C756D07}" <<'PY'
@@ -144,6 +147,8 @@ for opt_bin in (
     repo / "out/shims/WindowServerTransportAllow.feature/Contents/MacOS/WindowServerTransportAllow",
     repo / "out/rotation_control/Rotation Lock.app/Contents/MacOS/RotationLock",
     repo / "out/rotation_control/Rotation Lock.app/Contents/PlugIns/RotationLockControl.appex/Contents/MacOS/RotationLockControl",
+    repo / "out/flashlight_control/Flashlight.app/Contents/MacOS/Flashlight",
+    repo / "out/flashlight_control/Flashlight.app/Contents/PlugIns/FlashlightControl.appex/Contents/MacOS/FlashlightControl",
 ):
     if opt_bin.is_file():
         extras.append(opt_bin)

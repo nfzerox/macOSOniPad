@@ -440,14 +440,17 @@ cmd_setup() {
     info "Extracting firmware components and proven 22G100 iBoot-11881..."
     "$REPO/scripts/fetch-firmware.sh"
 
-    # 8. Build shims + native Keyboard.app + RotationLock.app (incremental make ensures updates are never stale)
-    info "Building arm64e shims, Keyboard.app & RotationLock.app..."
+    # 8. Build shims + native Keyboard.app + Rotation Lock.app + Flashlight.app (incremental make ensures updates are never stale)
+    info "Building arm64e shims, Keyboard.app, Rotation Lock.app & Flashlight.app..."
     make -C "$REPO/shims" all
     if [ -f "$REPO/keyboard/Makefile" ]; then
         make -C "$REPO/keyboard" SCRATCH_DIR="$SCRATCH_DIR" all
     fi
     if [ -f "$REPO/rotation_control/Makefile" ]; then
         make -C "$REPO/rotation_control" all
+    fi
+    if [ -f "$REPO/flashlight_control/Makefile" ]; then
+        make -C "$REPO/flashlight_control" all
     fi
 
     # 9. Stage macOS rootfs tar(s) if missing (skipped when wizard stages after fetch-ticket)

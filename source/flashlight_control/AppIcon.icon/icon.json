@@ -1,0 +1,42 @@
+{
+  "features" : [
+    "specular-location"
+  ],
+  "fill" : "system-light",
+  "groups" : [
+    {
+      "blur-material" : 0.25,
+      "layers" : [
+        {
+          "fill" : {
+            "linear-gradient" : [
+              "extended-srgb:0.00000,0.47843,1.00000,1.00000",
+              "extended-srgb:0.00000,0.34118,0.83922,1.00000"
+            ]
+          },
+          "glass" : true,
+          "image-name" : "flashlight.svg",
+          "name" : "Flashlight Symbol"
+        }
+      ],
+      "name" : "Flashlight",
+      "refractivity" : {
+        "depth" : 0,
+        "enabled" : false,
+        "strength" : 0.5
+      },
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.42
+      },
+      "specular" : "inside",
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.22
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}

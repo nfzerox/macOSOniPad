@@ -437,6 +437,17 @@ if [ -d "$REPO/out/rotation_control/Rotation Lock.app" ]; then
     cp "$REPO/out/rotation_control/Rotation Lock.app/Contents/MacOS/RotationLock" "$TRANSPLANTED_DIR/RotationLock"
     cp "$REPO/out/rotation_control/Rotation Lock.app/Contents/PlugIns/RotationLockControl.appex/Contents/MacOS/RotationLockControl" "$TRANSPLANTED_DIR/RotationLockControl"
 fi
+if [ -d "$REPO/flashlight_control" ]; then
+    make -C "$REPO/flashlight_control" all >/dev/null
+fi
+if [ -d "$REPO/out/flashlight_control/Flashlight.app" ]; then
+    mkdir -p "$TARGET/System/Library/CoreServices"
+    rm -rf "$TARGET/System/Library/CoreServices/Flashlight.app"
+    ditto "$REPO/out/flashlight_control/Flashlight.app" "$TARGET/System/Library/CoreServices/Flashlight.app"
+    maybe_chown -R root:wheel "$TARGET/System/Library/CoreServices/Flashlight.app"
+    cp "$REPO/out/flashlight_control/Flashlight.app/Contents/MacOS/Flashlight" "$TRANSPLANTED_DIR/Flashlight"
+    cp "$REPO/out/flashlight_control/Flashlight.app/Contents/PlugIns/FlashlightControl.appex/Contents/MacOS/FlashlightControl" "$TRANSPLANTED_DIR/FlashlightControl"
+fi
 
 VOLUME_LAYOUT="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
 CRYPTEX_MODE="${MACOSONIPAD_CRYPTEX:-native}"
@@ -1664,6 +1675,32 @@ PLIST
 maybe_chown root:wheel "$BTM_LA_DIR/com.macosonipad.cc-seed.plist"
 chmod 644 "$BTM_LA_DIR/com.macosonipad.cc-seed.plist"
 
+# One-time Control Center Flashlight default-set seeder (adds Flashlight to the
+# default Control Center grid on first login; user can freely edit/remove via Edit Controls).
+cat > "$BTM_LA_DIR/com.macosonipad.cc-seed-flashlight.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.cc-seed-flashlight</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/System/Library/CoreServices/Flashlight.app/Contents/MacOS/Flashlight</string>
+        <string>--seed</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <array>
+        <string>Aqua</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LA_DIR/com.macosonipad.cc-seed-flashlight.plist"
+chmod 644 "$BTM_LA_DIR/com.macosonipad.cc-seed-flashlight.plist"
+
 # Stage Day-1 touch-mode enabler (MultitouchHID.plugin boots in detection mode 255 until an
 # Admin HID client sets InputDetectionMode=0)
 cat > "$BTM_LD_DIR/com.macosonipad.touch-enable.plist" <<'PLIST'
@@ -1999,6 +2036,9 @@ for check in \
     "$TARGET/System/Library/CoreServices/Rotation Lock.app/Contents/MacOS/RotationLock" \
     "$TARGET/System/Library/CoreServices/Rotation Lock.app/Contents/PlugIns/RotationLockControl.appex/Contents/MacOS/RotationLockControl" \
     "$BTM_LA_DIR/com.macosonipad.cc-seed.plist" \
+    "$TARGET/System/Library/CoreServices/Flashlight.app/Contents/MacOS/Flashlight" \
+    "$TARGET/System/Library/CoreServices/Flashlight.app/Contents/PlugIns/FlashlightControl.appex/Contents/MacOS/FlashlightControl" \
+    "$BTM_LA_DIR/com.macosonipad.cc-seed-flashlight.plist" \
     "$TARGET/System/Library/Components/AURotationShading.component/Contents/MacOS/AURotationShading" \
     "$TARGET/System/Library/HIDPlugins/ServiceFilters/TouchRotateServiceFilter.plugin/Contents/MacOS/TouchRotateServiceFilter" \
     "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" \

@@ -28,7 +28,7 @@ As of right now, iPad Pro 11-inch (A12Z) boots to a responsive macOS desktop wit
 - Apps: all built-in apps and macOS features work, and third party apps broadly work (including browsers, pro apps and IDEs)
 - Display and power: Hardware accelerated Metal and OpenGL, Liquid Glass, 120 Hz ProMotion, auto rotation with Rotation Lock in Control Center, brightness, battery status, sleep, and wake
 - Input: multi-touch (matches MacBook Pro with PROLED XDR Display), on screen virtual keyboard, Apple Pencil (2nd generation and USB-C), Magic Keyboard with trackpad, Logitech Combo Touch, and hardware buttons
-- Media: quad speakers with orientation-aware stereo, microphone, front and rear cameras, as well as hardware H.264 and HEVC video encode and decode
+- Media: quad speakers with orientation-aware stereo, microphone, front and rear cameras, flashlight, as well as hardware H.264 and HEVC video encode and decode
 - Connectivity and storage: Wi-Fi, Bluetooth, AirDrop, AirPlay, SMB file sharing, USB-C peripherals, external drives, and external displays up to 5K
 
 ## Technical Overview

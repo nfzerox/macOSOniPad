@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Clean geometric iPadOS-style flashlight vector (head + tapered neck + handle + switch cutout) -->
+  <!-- Flashlight top bezel cap -->
+  <rect x="360" y="214" width="304" height="58" rx="22" fill="white"/>
+  <!-- Flashlight tapered neck + cylindrical handle with pill switch cutout -->
+  <path fill="white" fill-rule="evenodd" d="
+    M 366 292
+    L 658 292
+    L 658 318
+    C 658 360 612 394 604 438
+    L 604 748
+    C 604 782 576 810 542 810
+    L 482 810
+    C 448 810 420 782 420 748
+    L 420 438
+    C 412 394 366 360 366 318
+    Z
+    M 484 484
+    C 484 468 496 456 512 456
+    C 528 456 540 468 540 484
+    L 540 554
+    C 540 570 528 582 512 582
+    C 496 582 484 570 484 554
+    Z
+  "/>
+</svg>

@@ -289,6 +289,18 @@ def verify_stage_rootfs_invariants() -> None:
         "/System/Library/CoreServices/Rotation Lock.app/Contents/MacOS/RotationLock",
         "--seed",
     ], f"com.macosonipad.cc-seed must use native RotationLock --seed (no Python): {cc_plist.get('ProgramArguments')}"
+
+    m_cc_fl = re.search(
+        r'cat > "\$BTM_LA_DIR/com\.macosonipad\.cc-seed-flashlight\.plist" <<\'PLIST\'\n(.*?)\nPLIST',
+        sr,
+        re.S,
+    )
+    assert m_cc_fl, "Could not locate com.macosonipad.cc-seed-flashlight.plist heredoc in stage-rootfs.sh"
+    cc_fl_plist = plistlib.loads(m_cc_fl.group(1).encode("utf-8"))
+    assert cc_fl_plist.get("ProgramArguments") == [
+        "/System/Library/CoreServices/Flashlight.app/Contents/MacOS/Flashlight",
+        "--seed",
+    ], f"com.macosonipad.cc-seed-flashlight must use native Flashlight --seed: {cc_fl_plist.get('ProgramArguments')}"
     assert "os.utime(p, (s, s))" in sr, "stage-rootfs.sh must round Sandbox/Profiles mtimes to integer seconds"
 
     # Verify com.macosonipad.audio polls CoreAudio with --wait instead of a brittle one-shot sleep

@@ -6,7 +6,9 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#include <notify.h>
 #include <os/lock.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 
@@ -24,6 +26,83 @@ static id g_streaming_sink_stream = nil;
 static __unsafe_unretained id g_front_stream = nil;
 static dispatch_semaphore_t g_stop_sem = nil;
 static _Atomic bool g_stopping = false;
+
+/* Rear LED flashlight controller (via CMCapture's FigFlashlightLocal -> H10ISP) */
+static dispatch_queue_t g_flash_q = nil;
+static id g_flash_obj = nil;
+static int g_flash_state_tok = -1;
+static int g_flash_on_tok = -1;
+static int g_flash_off_tok = -1;
+static _Atomic bool g_flash_on = false;
+
+static void flashlight_publish_state(bool on) {
+    atomic_store(&g_flash_on, on);
+    if (g_flash_state_tok != -1) {
+        /* Bit 1 = valid state published; bit 0 = ON/OFF (matches ipad_rotated) */
+        notify_set_state(g_flash_state_tok, 2ULL | (on ? 1ULL : 0ULL));
+        notify_post("com.macosonipad.flashlight");
+    }
+}
+
+static void flashlight_set_on_queue(bool on) {
+    if (on) {
+        if (!g_flash_obj) {
+            Class cls = objc_getClass("FigFlashlightLocal");
+            if (!cls) {
+                fprintf(stderr, "[cameracaptured_h10] FigFlashlightLocal class unavailable\n");
+                fflush(stderr);
+                flashlight_publish_state(false);
+                return;
+            }
+            audit_token_t tok;
+            memset(&tok, 0, sizeof(tok));
+            mach_msg_type_number_t cnt = TASK_AUDIT_TOKEN_COUNT;
+            task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&tok, &cnt);
+            g_flash_obj = ((id (*)(id, SEL, int, audit_token_t, id))objc_msgSend)(
+                ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc")),
+                sel_registerName("initWithClientType:clientAuditToken:clientApplicationID:"),
+                0, tok, @"com.macosonipad.flashlight");
+        }
+        if (!g_flash_obj) {
+            flashlight_publish_state(false);
+            return;
+        }
+        int r1 = ((int (*)(id, SEL))objc_msgSend)(g_flash_obj, sel_registerName("powerOn"));
+        int r2 = (r1 == 0) ? ((int (*)(id, SEL, float))objc_msgSend)(g_flash_obj, sel_registerName("setLevel:"), 1.0f) : r1;
+        fprintf(stderr, "[cameracaptured_h10] flashlight ON -> powerOn=%d setLevel=%d\n", r1, r2);
+        fflush(stderr);
+        if (r1 == 0 && r2 == 0) {
+            flashlight_publish_state(true);
+        } else {
+            ((int (*)(id, SEL))objc_msgSend)(g_flash_obj, sel_registerName("powerOff"));
+            flashlight_publish_state(false);
+        }
+    } else {
+        if (g_flash_obj) {
+            int r1 = ((int (*)(id, SEL, float))objc_msgSend)(g_flash_obj, sel_registerName("setLevel:"), 0.0f);
+            int r2 = ((int (*)(id, SEL))objc_msgSend)(g_flash_obj, sel_registerName("powerOff"));
+            fprintf(stderr, "[cameracaptured_h10] flashlight OFF -> setLevel=%d powerOff=%d\n", r1, r2);
+            fflush(stderr);
+        }
+        flashlight_publish_state(false);
+    }
+}
+
+static void flashlight_init(void) {
+    g_flash_q = dispatch_queue_create("com.macosonipad.flashlight", DISPATCH_QUEUE_SERIAL);
+    if (notify_register_check("com.macosonipad.flashlight", &g_flash_state_tok) != NOTIFY_STATUS_OK) {
+        g_flash_state_tok = -1;
+    }
+    flashlight_publish_state(false);
+    notify_register_dispatch("com.macosonipad.flashlight.on", &g_flash_on_tok, g_flash_q, ^(int tok) {
+        (void)tok;
+        flashlight_set_on_queue(true);
+    });
+    notify_register_dispatch("com.macosonipad.flashlight.off", &g_flash_off_tok, g_flash_q, ^(int tok) {
+        (void)tok;
+        flashlight_set_on_queue(false);
+    });
+}
 
 static os_unfair_lock g_rot_lock = OS_UNFAIR_LOCK_INIT;
 static VTPixelRotationSessionRef g_rot_sess = NULL;
@@ -289,6 +368,11 @@ static void wait_for_stop_idle(void) {
 }
 
 static BOOL hook_sess_start(id self, SEL _cmd, id stream, NSError **err) {
+    if (atomic_load(&g_flash_on) && g_flash_q) {
+        dispatch_sync(g_flash_q, ^{
+            flashlight_set_on_queue(false);
+        });
+    }
     id target = lookup_ctrl(stream) ?: self;
     id prevStream = nil;
     @synchronized(g_obj_to_ctrl) {
@@ -669,6 +753,25 @@ int main(void) {
             }
         }
         (void)q;
+        flashlight_init();
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        static dispatch_source_t sig_term = nil;
+        static dispatch_source_t sig_int = nil;
+        void (^on_exit)(void) = ^{
+            if (g_flash_q) {
+                dispatch_sync(g_flash_q, ^{
+                    flashlight_set_on_queue(false);
+                });
+            }
+            exit(0);
+        };
+        sig_term = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+        dispatch_source_set_event_handler(sig_term, on_exit);
+        dispatch_resume(sig_term);
+        sig_int = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+        dispatch_source_set_event_handler(sig_int, on_exit);
+        dispatch_resume(sig_int);
         fprintf(stderr, "[cameracaptured_h10] entering CFRunLoopRun\n");
         fflush(stderr);
         CFRunLoopRun();
