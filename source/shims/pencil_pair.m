@@ -254,9 +254,33 @@ static NSData *get_local_bt_mac(NSString *overrideMac) {
     }
 }
 
+- (void)unpairOtherPencilsKeeping:(CBPeripheral *)keep {
+    if (!keep) return;
+    id agent = ((id (*)(id, SEL))objc_msgSend)(_central, NSSelectorFromString(@"sharedPairingAgent"));
+    SEL retSel = NSSelectorFromString(@"retrievePairedPeers");
+    SEL unpairSel = NSSelectorFromString(@"unpairPeer:");
+    if (!agent || ![agent respondsToSelector:retSel] || ![agent respondsToSelector:unpairSel]) return;
+    NSArray *peers = ((id (*)(id, SEL))objc_msgSend)(agent, retSel);
+    for (id peer in peers) {
+        if (![peer isKindOfClass:[CBPeripheral class]]) continue;
+        CBPeripheral *p = (CBPeripheral *)peer;
+        if ([p.identifier isEqual:keep.identifier]) continue;
+        NSString *name = p.name ?: @"";
+        if ([name rangeOfString:@"Pencil" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+        NSLog(@"[pencil_pair] unpairing previous Pencil '%@' uuid=%@ state=%ld before using %@",
+              name, p.identifier.UUIDString, (long)p.state, keep.identifier.UUIDString);
+        [_nudgePeers removeObject:p];
+        if (p.state == CBPeripheralStateConnected || p.state == CBPeripheralStateConnecting) {
+            [_central cancelPeripheralConnection:p];
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(agent, unpairSel, p);
+    }
+}
+
 - (void)maybeConnectAndPair {
     if (_paired || _pairingStarted || !_target || !_oobData) return;
     _pairingStarted = YES;
+    [self unpairOtherPencilsKeeping:_target];
     id agent = ((id (*)(id, SEL))objc_msgSend)(_central, NSSelectorFromString(@"sharedPairingAgent"));
     BOOL already = NO;
     if ([agent respondsToSelector:NSSelectorFromString(@"isPeerPaired:")]) {
@@ -362,9 +386,11 @@ static NSData *get_local_bt_mac(NSString *overrideMac) {
             chosenType = has1 ? 1 : (int)tb[0];
         }
         self.pairType = chosenType;
-        self.supports2Way = ([info isKindOfClass:[NSDictionary class]] &&
-                             [info[@"Supports2Way"] respondsToSelector:@selector(boolValue)] &&
-                             [info[@"Supports2Way"] boolValue]);
+        id twoWayObj = [info isKindOfClass:[NSDictionary class]]
+            ? (info[@"IAPAppBTPairingSupports2WayKey"] ?: info[@"Supports2Way"])
+            : nil;
+        self.supports2Way = ([twoWayObj respondsToSelector:@selector(boolValue)] &&
+                             [twoWayObj boolValue]);
         self.paired = NO;
         self.updatesStarted = NO;
         self.pairingStarted = NO;
@@ -536,6 +562,9 @@ static NSData *get_local_bt_mac(NSString *overrideMac) {
 - (void)pairingAgent:(id)agent peerDidCompletePairing:(id)peer {
     NSLog(@"[pencil_pair] *** PAIR_COMPLETE peer=%@ ***", peer);
     _paired = YES;
+    if ([peer isKindOfClass:[CBPeripheral class]]) {
+        [self unpairOtherPencilsKeeping:(CBPeripheral *)peer];
+    }
     if ([agent respondsToSelector:NSSelectorFromString(@"setOOBPairingEnabled:forPeer:")]) {
         ((void (*)(id, SEL, BOOL, id))objc_msgSend)(agent, NSSelectorFromString(@"setOOBPairingEnabled:forPeer:"), NO, peer);
     }
@@ -576,6 +605,10 @@ static NSData *get_local_bt_mac(NSString *overrideMac) {
 
 - (void)pairingAgent:(id)agent peerDidUnpair:(id)peer {
     NSLog(@"[pencil_pair] PAIR_UNPAIR peer=%@", peer);
+    if (_target && [peer isKindOfClass:[CBPeripheral class]] &&
+        ![((CBPeripheral *)peer).identifier isEqual:_target.identifier]) {
+        return;
+    }
     _paired = NO;
     _pairingStarted = NO;
 }

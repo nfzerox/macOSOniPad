@@ -31,6 +31,7 @@
 #include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -171,8 +172,20 @@ static void mount_native_cryptexes(void) {
     );
 }
 
+static void configure_external_storage_sysctls(void) {
+    int one = 1;
+    /* iPadOS apfs.kext blocks external USB APFS container synthesis (Disk Utility -69499)
+     * unless nx_allow_all_external_mounts=1. */
+    (void)sysctlbyname("vfs.generic.apfs.nx_allow_all_external_mounts", NULL, NULL, &one, sizeof(one));
+    /* iPadOS lifs.kext (FSKit FAT32/ExFAT) defaults force_vfs_xattr_emulation=0, returning
+     * ENOTSUP on xattr writes and failing Finder copies to FAT32/ExFAT with error -50. */
+    (void)sysctlbyname("vfs.generic.lifs.force_vfs_xattr_emulation", NULL, NULL, &one, sizeof(one));
+}
+
 int main(int argc, char **argv) {
     int phase = (argc > 1) ? atoi(argv[1]) : 1;
+
+    configure_external_storage_sysctls();
 
     char data_spec[128];
     bool split_mode = dt_read_cstr(

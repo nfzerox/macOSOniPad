@@ -34,7 +34,7 @@ $(STAMP): RotationLockHost.swift RotationLockControl.swift ControlVisibilityFix.
 	cp "$(APP)/Contents/Resources/Assets.car" "$(APPEX)/Contents/Resources/Assets.car"
 	[ -f "$(APP)/Contents/Resources/AppIcon.icns" ] && cp "$(APP)/Contents/Resources/AppIcon.icns" "$(APPEX)/Contents/Resources/AppIcon.icns" || true
 	swiftc -O -parse-as-library -target $(TARGET) -sdk "$(SDK)" \
-		-framework AppKit \
+		-framework AppKit -framework WidgetKit \
 		-o "$(APP)/Contents/MacOS/RotationLock" RotationLockHost.swift
 	printf '["AppIntent","SetValueIntent","AppEntity","AppEnum","AppShortcutsProvider","WidgetConfigurationIntent","ControlConfigurationIntent","ControlWidget"]\n' > "$(BUILD)/protocols.txt"
 	swiftc -O -c -parse-as-library -module-name RotationLockControl -target $(TARGET) -sdk "$(SDK)" \

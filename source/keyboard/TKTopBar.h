@@ -8,7 +8,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)topBarDidTapRedo;
 - (void)topBarDidTapPaste;
 - (void)topBarDidTapLanguage;
-- (void)topBarDidTapRotationLock;
 - (void)topBarDidTapEmoji;
 - (void)topBarDidTapDismiss;
 - (void)topBarDidSelectCandidateAtIndex:(NSUInteger)index;
@@ -23,7 +22,6 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) id<TKTopBarDelegate> delegate;
 @property (nonatomic, assign) BOOL darkMode;
 @property (nonatomic, assign) BOOL emojiActive;
-@property (nonatomic, assign) BOOL rotationLocked;
 @property (nonatomic, assign) BOOL showLanguageButton;
 @property (nonatomic, copy) NSString *languageBadge;
 

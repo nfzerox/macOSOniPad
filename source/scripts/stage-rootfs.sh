@@ -419,6 +419,13 @@ if [ -d "$REPO/out/shims/TouchRotateServiceFilter.plugin" ]; then
     maybe_chown -R root:wheel "$TARGET/System/Library/HIDPlugins/ServiceFilters/TouchRotateServiceFilter.plugin"
     cp "$REPO/out/shims/TouchRotateServiceFilter.plugin/Contents/MacOS/TouchRotateServiceFilter" "$TRANSPLANTED_DIR/TouchRotateServiceFilter"
 fi
+if [ -d "$REPO/out/shims/WindowServerTransportAllow.feature" ]; then
+    mkdir -p "$TARGET/System/Library/CoreAccessories/PlugIns/Features"
+    rm -rf "$TARGET/System/Library/CoreAccessories/PlugIns/Features/WindowServerTransportAllow.feature"
+    ditto "$REPO/out/shims/WindowServerTransportAllow.feature" "$TARGET/System/Library/CoreAccessories/PlugIns/Features/WindowServerTransportAllow.feature"
+    maybe_chown -R root:wheel "$TARGET/System/Library/CoreAccessories/PlugIns/Features/WindowServerTransportAllow.feature"
+    cp "$REPO/out/shims/WindowServerTransportAllow.feature/Contents/MacOS/WindowServerTransportAllow" "$TRANSPLANTED_DIR/WindowServerTransportAllow"
+fi
 if [ -d "$REPO/rotation_control" ]; then
     make -C "$REPO/rotation_control" all >/dev/null
 fi
@@ -1078,6 +1085,11 @@ if [ -f "$WINDOWSERVER_SB" ] && ! grep -q 'AppleEmbeddedBluetoothForce' "$WINDOW
 (with-filter (iokit-registry-entry-class "AppleMultitouchDevice")\
     (allow iokit-set-properties))\
 (with-filter (iokit-registry-entry-class "AppleEmbeddedBluetoothProximity")|' "$WINDOWSERVER_SB"
+fi
+
+if [ -f "$WINDOWSERVER_SB" ] && ! grep -q 'com.apple.accessories.transport-server' "$WINDOWSERVER_SB"; then
+    sed -i '' 's|(global-name "com.apple.GameController.gamecontrollerd.driver")|(global-name "com.apple.GameController.gamecontrollerd.driver")\
+    (global-name "com.apple.accessories.transport-server")|' "$WINDOWSERVER_SB"
 fi
 
 # Note: AppleKeyStoreUserClient denials in linkd/mlhostd/contextstored/deleted are
@@ -2003,6 +2015,10 @@ if ! grep -q '/Library/Audio/Tunings' "$TARGET/System/Library/Sandbox/Profiles/c
 fi
 if ! grep -q 'AppleMultitouchTimestampSyncUC' "$TARGET/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb"; then
     echo "Verification failed: com.apple.WindowServer.sb missing AppleMultitouchTimestampSyncUC sandbox rule." >&2
+    exit 1
+fi
+if ! grep -q 'com.apple.accessories.transport-server' "$TARGET/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb"; then
+    echo "Verification failed: com.apple.WindowServer.sb missing com.apple.accessories.transport-server sandbox rule." >&2
     exit 1
 fi
 if [ -f "$TARGET/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/MacOS/AppleVideoDecoder" ] && \

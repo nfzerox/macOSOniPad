@@ -472,7 +472,6 @@ static CGPoint current_mouse_location_appkit(void) {
 
 - (void)menuToggleKeyboard:(id)sender { (void)sender; [self.delegate floatingButtonDidTapToggle:self]; }
 - (void)menuOpenEmoji:(id)sender      { (void)sender; [self.delegate floatingButtonDidTapEmoji:self]; }
-- (void)menuToggleRotLock:(id)sender  { (void)sender; [self.delegate floatingButtonDidToggleRotationLock]; }
 - (void)menuSelectLang:(id)sender {
     NSString *sid = ((id (*)(id, SEL))objc_msgSend)(sender, sel_registerName("representedObject"));
     if (sid.length) [self.delegate floatingButtonDidSelectInputSourceID:sid];
@@ -525,14 +524,12 @@ static id make_submenu_item(NSString *title, NSArray *children) {
     TKReturnDismissMode retMode  = [self.delegate currentReturnDismissMode];
     TKFloatingButtonMode btnMode = [self.delegate currentFloatingButtonMode];
     BOOL fullW                   = [self.delegate currentFullWidth];
-    BOOL rotLocked               = [self.delegate currentRotationLocked];
 
     void (^add)(id) = ^(id it) { ((void (*)(id, SEL, id))objc_msgSend)(menu, sel_registerName("addItem:"), it); };
     id (^sep)(void) = ^{ return ((id (*)(id, SEL))objc_msgSend)(miCls, sel_registerName("separatorItem")); };
 
     add(make_menu_item(_keyboardVisible ? @"Hide Keyboard" : @"Show Keyboard", @selector(menuToggleKeyboard:), self, NO, nil));
     add(make_menu_item(@"Emoji & Symbols", @selector(menuOpenEmoji:), self, NO, nil));
-    add(make_menu_item(@"Lock Screen Rotation", @selector(menuToggleRotLock:), self, rotLocked, nil));
     add(sep());
 
     // Input Source submenu (only shown when more than one keyboard input method is configured)

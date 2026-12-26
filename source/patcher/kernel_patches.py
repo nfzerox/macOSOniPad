@@ -9827,14 +9827,20 @@ def patch_usb_interface_userclient_macos(fk: FilesetKernel) -> None:
 
 
 def patch_sep_xart_no_timeout(fk: FilesetKernel) -> None:
-    """Make AppleSEPManager::xartSEPSlaveEP ('xars') and xartSEPMasterEP ('xarm') non-blocking.
+    """Make AppleSEPManager::xartSEPSlaveEP ('xars') and xartSEPMasterEP ('xarm') fast-fail (1 ms).
 
     When /arm-io/sep/iop-sep-nub/xART is pruned from the DeviceTree, callers such as
-    AppleSEPUserClient::DispatchUserClientLynxGetCPSN (triggered synchronously by
-    About This Mac / System Information -> AppleDeviceQueryService), _setPowerState,
+    AppleSEPUserClient::DispatchUserClientLynxGetCPSN (triggered synchronously on the
+    main thread by About This Mac / System Information -> AppleDeviceQueryService ->
+    libFDR -> MGCopyAnswerWithError, as well as corerepaird/mobilerepaird), _setPowerState,
     and _xartShutdownForVolumeUnmount sleep 15,000 ms waiting for an xART SEP endpoint
-    that will never attach. Switching `mov x2, x1` -> `mov w2, #0` (0 ms timeout)
-    returns immediately when absent while still returning the endpoint if xART is present.
+    that will never attach.
+
+    IMPORTANT: AppleSEPManager's waitForEndpoint treats timeout_ms == 0 as WAIT_FOREVER
+    (`cbz w21 -> mov x22, #-1`), which permanently deadlocks callers in uninterruptible
+    sleep (`U`). Switching `mov x2, x1` -> `mov w2, #1` (matching Apple's own 'log '
+    endpoint lookup) bounds the wait to 1 ms when xART is absent while still returning
+    immediately (0 ms) if xART is present.
     """
     sep = fk.entries.get("com.apple.driver.AppleSEPManager")
     if sep is None or "__TEXT_EXEC" not in sep.segments:
@@ -9854,9 +9860,9 @@ def patch_sep_xart_no_timeout(fk: FilesetKernel) -> None:
                 fk.patch_u32(
                     f"sep.xart_{tag_name}_no_timeout",
                     va - 8,
-                    0x52800002,  # mov w2, #0
+                    0x52800022,  # mov w2, #1 (1 ms; 0 means WAIT_FOREVER/-1 in waitForEndpoint!)
                     expected_insn=0xAA0103E2,
-                    note=f"Non-blocking 0ms timeout in AppleSEPManager::xartSEP*EP ('{tag_name}') when xART is absent",
+                    note=f"Fast 1ms timeout in AppleSEPManager::xartSEP*EP ('{tag_name}') when xART is absent",
                 )
                 patched += 1
     if patched != 2:

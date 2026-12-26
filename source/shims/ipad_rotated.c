@@ -150,7 +150,9 @@ static void publish_lock_state(void) {
         }
     }
     if (g_lock_pub_valid) {
-        notify_set_state(g_lock_pub_token, locked ? 1ULL : 0ULL);
+        /* Bit 1 marks published/valid state so readers can distinguish "unlocked (2)"
+         * from "not yet published (0)" and fall back to kRotationLockPath if needed. */
+        notify_set_state(g_lock_pub_token, 2ULL | (locked ? 1ULL : 0ULL));
         notify_post(kNotifyNameRotLock);
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import WidgetKit
 
 private let kAppPath = "/System/Library/CoreServices/Rotation Lock.app"
 private let kAppexPath = "/System/Library/CoreServices/Rotation Lock.app/Contents/PlugIns/RotationLockControl.appex"
@@ -246,13 +247,33 @@ private func seedControlCenter(force: Bool) -> Bool {
     return ccChanged || bentoChanged
 }
 
+private func reloadControlCenter(alsoDelayed: Bool) {
+    if #available(macOS 26.0, *) {
+        ControlCenter.shared.reloadControls(ofKind: kControlKind)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        if alsoDelayed {
+            // Early login may precede chronod readiness; send a second reload once chronod settles.
+            RunLoop.main.run(until: Date().addingTimeInterval(2.5))
+            ControlCenter.shared.reloadControls(ofKind: kControlKind)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        }
+    }
+}
+
 @main
 final class RotationLockHostApp: NSObject, NSApplicationDelegate {
     static func main() {
         let args = CommandLine.arguments
+        if args.contains("--reload") {
+            reloadControlCenter(alsoDelayed: false)
+            exit(0)
+        }
         if args.contains("--seed") {
             let changed = seedControlCenter(force: args.contains("--force"))
             print("RotationLock --seed: changed=\(changed)")
+            // Always refresh Control Center's cached control archive on login so the tile
+            // reflects the persisted rotation-lock state rather than a stale pre-reboot cache.
+            reloadControlCenter(alsoDelayed: true)
             exit(0)
         }
         let app = NSApplication.shared

@@ -141,6 +141,7 @@ for opt_bin in (
     repo / "out/keyboard/Keyboard.app/Contents/MacOS/Keyboard",
     repo / "out/shims/AURotationShading.component/Contents/MacOS/AURotationShading",
     repo / "out/shims/TouchRotateServiceFilter.plugin/Contents/MacOS/TouchRotateServiceFilter",
+    repo / "out/shims/WindowServerTransportAllow.feature/Contents/MacOS/WindowServerTransportAllow",
     repo / "out/rotation_control/Rotation Lock.app/Contents/MacOS/RotationLock",
     repo / "out/rotation_control/Rotation Lock.app/Contents/PlugIns/RotationLockControl.appex/Contents/MacOS/RotationLockControl",
 ):

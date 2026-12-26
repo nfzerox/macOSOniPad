@@ -18,14 +18,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <notify.h>
 #import <stdio.h>
-#import <sys/stat.h>
-
-#define kTKNotifyRotLock    "com.macosonipad.rotation_lock"
-#define kTKNotifyRotLockOn  "com.macosonipad.rotation_lock.on"
-#define kTKNotifyRotLockOff "com.macosonipad.rotation_lock.off"
-#define kTKRotLockFilePath  "/var/db/.macosonipad_rotation_lock"
 
 #import "TKInjector.h"
 #import "TKInputSources.h"
@@ -126,8 +119,6 @@ static Class get_or_register_keyboard_panel_class(void) {
 @property (nonatomic, assign) BOOL emojiShown;
 @property (nonatomic, assign) BOOL manuallyPinned;
 @property (nonatomic, assign) BOOL fullWidth;
-@property (nonatomic, assign) BOOL rotationLocked;
-@property (nonatomic, assign) int rotLockNotifyToken;
 @property (nonatomic, assign) BOOL panelReady;
 @property (nonatomic, assign) uint64_t animGeneration;
 @property (nonatomic, assign) CGRect currentKeyboardRect;
@@ -200,25 +191,7 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
     self.topBar.darkMode = _darkMode;
     self.topBar.showLanguageButton = multiLang;
     self.topBar.languageBadge = self.activeInputSource.shortBadge;
-    self.rotLockNotifyToken = -1;
-    self.rotationLocked = [self readRotationLockedState];
-    self.topBar.rotationLocked = self.rotationLocked;
     [self.view addSubview:self.topBar];
-
-    if (!g_dumpPngPath.length) {
-        __weak typeof(self) weakSelf = self;
-        int tok = -1;
-        if (notify_register_dispatch(kTKNotifyRotLock, &tok, dispatch_get_main_queue(), ^(int t) {
-            (void)t;
-            TKKeyboardHostVC *ss = weakSelf;
-            if (!ss) return;
-            BOOL locked = [ss readRotationLockedState];
-            ss.rotationLocked = locked;
-            ss.topBar.rotationLocked = locked;
-        }) == NOTIFY_STATUS_OK) {
-            self.rotLockNotifyToken = tok;
-        }
-    }
 
     // Unified native multi-touch keyboard view
     self.keyboardView = [[TKKeyboardView alloc] initWithFrame:CGRectZero];
@@ -979,38 +952,10 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
 // TKTopBarDelegate
 // ---------------------------------------------------------------------------
 
-- (BOOL)readRotationLockedState {
-    if (self.rotLockNotifyToken >= 0) {
-        uint64_t state = 0;
-        if (notify_get_state(self.rotLockNotifyToken, &state) == NOTIFY_STATUS_OK) {
-            return (state & 1ULL) != 0;
-        }
-    }
-    int tok = -1;
-    if (notify_register_check(kTKNotifyRotLock, &tok) == NOTIFY_STATUS_OK) {
-        uint64_t state = 0;
-        uint32_t ok = notify_get_state(tok, &state);
-        notify_cancel(tok);
-        if (ok == NOTIFY_STATUS_OK) {
-            return (state & 1ULL) != 0;
-        }
-    }
-    struct stat st;
-    return (stat(kTKRotLockFilePath, &st) == 0);
-}
-
-- (void)toggleRotationLock {
-    BOOL nextLocked = ![self readRotationLockedState];
-    self.rotationLocked = nextLocked;
-    self.topBar.rotationLocked = nextLocked;
-    notify_post(nextLocked ? kTKNotifyRotLockOn : kTKNotifyRotLockOff);
-}
-
 - (void)topBarDidTapUndo        { [TKInjector sendUndo]; }
 - (void)topBarDidTapRedo        { [TKInjector sendRedo]; }
 - (void)topBarDidTapPaste       { [TKInjector sendPaste]; }
 - (void)topBarDidTapLanguage    { [self cycleLanguageSafely]; }
-- (void)topBarDidTapRotationLock{ [self toggleRotationLock]; }
 - (void)topBarDidTapEmoji       { [self toggleEmojiPicker]; }
 - (void)topBarDidTapDismiss     { [self hideKeyboardAnimated:YES]; }
 
@@ -1152,10 +1097,6 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
     [self setEmojiDrawerVisible:YES];
 }
 
-- (void)floatingButtonDidToggleRotationLock {
-    [self toggleRotationLock];
-}
-
 - (void)floatingButtonDidSelectInputSourceID:(NSString *)sourceID {
     for (TKInputSource *s in [[TKInputSources shared] enabledSources]) {
         if ([s.sourceID isEqualToString:sourceID]) {
@@ -1213,7 +1154,6 @@ static __weak TKKeyboardHostVC *g_sharedHostVC = nil;
 - (TKReturnDismissMode)currentReturnDismissMode     { return self.returnDismissMode; }
 - (TKFloatingButtonMode)currentFloatingButtonMode   { return self.floatingButtonMode; }
 - (BOOL)currentFullWidth                            { return self.fullWidth; }
-- (BOOL)currentRotationLocked                       { return [self readRotationLockedState]; }
 - (nullable NSString *)currentInputSourceID         { return self.activeInputSource.sourceID; }
 
 @end

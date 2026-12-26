@@ -854,13 +854,23 @@ def _emit_stub_cave(
     add_fn("_trigger_free", [0xD65F03C0])
     add_fn("_SMBRemountServer", ret_enotsup)
 
-    # CONFIG_QUOTA=0 stubs for HFS.kext (all quota ops cleanly report disabled / ENOTSUP)
+    # CONFIG_QUOTA=0 stubs for HFS.kext:
+    # Real XNU dqget(id, qfp, type, dqp) sets *dqp = NODQUOT (NULL) and returns
+    # EINVAL (22) when quotas are not active; hfs_getinoquota/hfs_makenode/hfs_chkdq
+    # explicitly check `error != 0 && error != EINVAL`, so returning ENOTSUP (45)
+    # breaks HFS+ unlink and symlink with errno 45 (Finder -1426).
     for nm in (
         "_dqisinitialized", "_dqhashinit", "_dqfileinit", "_dqfileclose", "_dqflush",
         "_dqlock", "_dqreclaim", "_dqrele", "_dqsync", "_dqsync_orphans", "_dqunlock", "_qf_put",
     ):
         add_fn(nm, ret_zero)
-    for nm in ("_dqfileopen", "_dqget", "_qf_get", "_fifo_advlock"):
+    add_fn("_dqget", [
+        0xB4000043,  # cbz x3, #8
+        0xF900007F,  # str xzr, [x3]  (*dqp = NULL)
+        0x528002C0,  # mov w0, #22    (EINVAL)
+        0xD65F03C0,  # ret
+    ])
+    for nm in ("_dqfileopen", "_qf_get", "_fifo_advlock"):
         add_fn(nm, ret_enotsup)
 
     # Exact macOS _buf_bread(vp, blkno, size, cred, bpp) wrapper for cd9660.kext ->

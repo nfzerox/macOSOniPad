@@ -16,8 +16,11 @@ private func readRotationLocked() -> Bool {
         var state: UInt64 = 0
         let ok = notify_get_state(tok, &state) == NOTIFY_STATUS_OK
         notify_cancel(tok)
-        if ok {
+        if ok && (state & 2) != 0 {
             return (state & 1) != 0
+        }
+        if ok && (state & 1) != 0 {
+            return true
         }
     }
     return FileManager.default.fileExists(atPath: kLockFilePath)
@@ -75,7 +78,7 @@ struct RotationLockControl: ControlWidget {
                     systemImage: locked ? "lock.rotation" : "lock.open.rotation"
                 )
             }
-            .tint(.orange)
+            .tint(Color(red: 1.0, green: 0.378, blue: 0.3914))
         }
         .displayName("Rotation Lock")
         .description("Toggle automatic screen rotation lock.")
