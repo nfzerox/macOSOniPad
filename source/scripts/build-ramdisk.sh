@@ -146,6 +146,14 @@ cp "$RW_DMG" "$OUT/ramdisk.raw.dmg"
 
 echo "[4/5] Building rd=md0 iBSS/iBEC/DeviceTree/TrustCache/KernelCache for $BOARD..."
 RD_BOOTARGS="rd=md0 -v serial=3 debug=0x14e cs_enforcement_disable=1 amfi_enforce_launch_constraints=0"
+case "$BOARD" in
+    j317|j317x|j318|j318x|j320|j320x|j321|j321x)
+        # On 2018 A12X (HPM,11), SMC:ace can fail USB-C PD negotiation after usbliter8
+        # re-entry; forcing USB 2.0 High-Speed device mode ensures reliable 05ac:12ac
+        # RestoreRamDisk enumeration (~39 MiB/s) without hanging on HPM retries.
+        RD_BOOTARGS="$RD_BOOTARGS force-usb-device=1 force-usb2-device=1 force-usb-highspeed=1 hpmI2CRetries=1"
+        ;;
+esac
 "$PYTHON" - "$REPO" "$SCRATCH_DIR" "$RD_WORK" "$OUT" "$BOARD" "$RD_BOOTARGS" "${IBSS_FALLBACK_RAW:-}" "${IBEC_FALLBACK_RAW:-}" "$RD_TC_BASE" <<'PY'
 import sys
 from pathlib import Path

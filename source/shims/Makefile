@@ -7,7 +7,14 @@ ARCH     := -arch arm64e
 MINVER   := -mmacosx-version-min=15.0
 CFLAGS   := $(ARCH) $(MINVER) -O2 -Wall -Wextra
 IOS_SDK  := $(shell xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)
-IOS_CC   := xcrun --sdk iphoneos clang
+ifeq ($(strip $(IOS_SDK)),)
+IOS_SDK   := $(firstword $(wildcard $(MACOSONIPAD_IOS_SDK) $(HOME)/.cache/macosonipad/sdks/iPhoneOS.sdk ../out/sdks/iPhoneOS.sdk))
+IOS_CC    := clang
+IOS_FLAGS := -target arm64e-apple-ios17.0 -isysroot $(IOS_SDK)
+else
+IOS_CC    := xcrun --sdk iphoneos clang
+IOS_FLAGS := -arch arm64e -isysroot $(IOS_SDK) -miphoneos-version-min=17.0
+endif
 OUTDIR   := ../out/shims
 TOOLSDIR := ../out/tools
 
@@ -72,12 +79,12 @@ $(OUTDIR)/smc_dump: smc_dump.c smc_dump.entitlements | $(OUTDIR)
 	codesign -f -s - --timestamp=none --entitlements smc_dump.entitlements $@
 
 $(OUTDIR)/ipad_ramdiskd: ipad_ramdiskd.c ipad_ramdiskd.entitlements | $(OUTDIR)
-	$(IOS_CC) -arch arm64e -isysroot $(IOS_SDK) -miphoneos-version-min=17.0 -O2 -Wall -Wextra \
+	$(IOS_CC) $(IOS_FLAGS) -O2 -Wall -Wextra \
 		-o $@ $<
 	codesign -f -s - --timestamp=none --entitlements ipad_ramdiskd.entitlements $@
 
 $(OUTDIR)/ipad_buttond: ipad_buttond.c ipad_buttond.entitlements | $(OUTDIR)
-	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -o $@ $<
+	$(CC) $(CFLAGS) -framework CoreFoundation -framework CoreGraphics -framework IOKit -o $@ $<
 	codesign -f -s - --timestamp=none --entitlements ipad_buttond.entitlements $@
 
 $(OUTDIR)/ipad_rotated: ipad_rotated.c | $(OUTDIR)
@@ -168,7 +175,7 @@ $(OUTDIR)/AURotationShading.component: au_rotation_shading.c au_rotation_shading
 	$(CC) -arch arm64 -arch arm64e $(MINVER) -O2 -Wall -Wextra -bundle \
 		-framework AudioToolbox -framework CoreFoundation \
 		-o $@/Contents/MacOS/AURotationShading au_rotation_shading.c
-	codesign -f -s - --timestamp=none -i com.apple.audio.units.AURotationShading $@
+	xattr -cr $@ 2>/dev/null || true; codesign -f -s - --timestamp=none -i com.apple.audio.units.AURotationShading $@
 
 $(OUTDIR)/TouchRotateServiceFilter.plugin: touch_rotate_filter.m touch_rotate_filter.plist | $(OUTDIR)
 	rm -rf $@
@@ -177,7 +184,7 @@ $(OUTDIR)/TouchRotateServiceFilter.plugin: touch_rotate_filter.m touch_rotate_fi
 	$(CC) -arch arm64 -arch arm64e $(MINVER) -O2 -Wall -Wextra -fobjc-arc -bundle \
 		-framework Foundation \
 		-o $@/Contents/MacOS/TouchRotateServiceFilter touch_rotate_filter.m
-	codesign -f -s - --timestamp=none -i com.apple.hid.TouchRotateServiceFilter $@
+	xattr -cr $@ 2>/dev/null || true; codesign -f -s - --timestamp=none -i com.apple.hid.TouchRotateServiceFilter $@
 
 $(OUTDIR)/WindowServerTransportAllow.feature: acc_ws_allow.m acc_ws_allow.plist | $(OUTDIR)
 	rm -rf $@
@@ -186,7 +193,7 @@ $(OUTDIR)/WindowServerTransportAllow.feature: acc_ws_allow.m acc_ws_allow.plist 
 	$(CC) $(CFLAGS) -fobjc-arc -bundle \
 		-framework Foundation \
 		-o $@/Contents/MacOS/WindowServerTransportAllow acc_ws_allow.m
-	codesign -f -s - --timestamp=none -i com.macosonipad.accessories.features.wsallow $@
+	xattr -cr $@ 2>/dev/null || true; codesign -f -s - --timestamp=none -i com.macosonipad.accessories.features.wsallow $@
 
 $(TOOLSDIR)/da_block_mount: ../tools/da_block_mount.c | $(TOOLSDIR)
 	$(CC) -O2 -Wall -Wextra -framework DiskArbitration -framework CoreFoundation \

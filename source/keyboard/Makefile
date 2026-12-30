@@ -24,10 +24,16 @@ LDFLAGS := -framework UIKit \
            -framework QuartzCore \
            -framework IOKit
 
+ACTOOL := $(shell xcrun -f actool 2>/dev/null)
+ALL_DEPS := $(BIN) Keyboard.entitlements
+ifneq ($(strip $(ACTOOL)),)
+ALL_DEPS += $(ICON)
+endif
+
 .PHONY: all clean run
 
-all: $(BIN) $(ICON) Keyboard.entitlements
-	codesign -f -s - --timestamp=none --entitlements Keyboard.entitlements "$(APP)"
+all: $(ALL_DEPS)
+	xattr -cr "$(APP)" 2>/dev/null || true; codesign -f -s - --timestamp=none --entitlements Keyboard.entitlements "$(APP)"
 	@echo "[OK] Built $(APP)"
 
 $(ICON): $(ICON_SRC)

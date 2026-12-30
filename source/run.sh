@@ -151,14 +151,24 @@ banner() {
     printf '====================================================================\n\n'
 }
 
+unblock_stdin() {
+    [ -t 0 ] || return 0
+    local py="${PYTHON:-}"
+    [ -x "$py" ] || py="/usr/bin/python3"
+    [ -x "$py" ] || return 0
+    "$py" -c 'import fcntl, os; f = fcntl.fcntl(0, fcntl.F_GETFL); f & os.O_NONBLOCK and fcntl.fcntl(0, fcntl.F_SETFL, f & ~os.O_NONBLOCK)' 2>/dev/null || true
+}
+
 pause_enter() {
     local msg="${1:-Press Return to continue...}"
+    unblock_stdin
     printf '\n%s ' "$msg"
     read -r _
 }
 
 ask_yes_no() {
     local prompt="$1" default="${2:-Y}" ans
+    unblock_stdin
     if [ "$default" = "Y" ]; then
         printf '%s [Y/n]: ' "$prompt"
     else
@@ -357,9 +367,14 @@ check_host_prereqs() {
         die "Finish installing Xcode Command Line Tools (and Xcode.app for iPhoneOS SDK), then re-run ./start.sh."
     fi
     if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
-        warn "Full Xcode.app (with iPhoneOS SDK) is required to build ipad_ramdiskd & Keyboard.app."
-        printf 'Install Xcode from the Mac App Store (or select it with: sudo xcode-select -s /Applications/Xcode.app).\n'
-        die "Xcode iPhoneOS SDK not found."
+        local local_ios_sdk="${MACOSONIPAD_IOS_SDK:-$HOME/.cache/macosonipad/sdks/iPhoneOS.sdk}"
+        if [ -d "$local_ios_sdk" ]; then
+            info "Using local iPhoneOS SDK at $local_ios_sdk (full Xcode.app not required)."
+        else
+            warn "Full Xcode.app (with iPhoneOS SDK) or local iPhoneOS.sdk (MACOSONIPAD_IOS_SDK) is required to build ipad_ramdiskd."
+            printf 'Install Xcode from the Mac App Store (or select it with: sudo xcode-select -s /Applications/Xcode.app), or set MACOSONIPAD_IOS_SDK.\n'
+            die "Xcode iPhoneOS SDK not found."
+        fi
     fi
     if ! command -v brew >/dev/null 2>&1; then
         info "Homebrew not found on PATH — installing Homebrew automatically (NONINTERACTIVE=1)..."
@@ -467,8 +482,10 @@ cmd_setup() {
     reload_config
     mkdir -p "$SCRATCH_DIR/ipsw" "$SCRATCH_DIR/src" "$LOG_DIR" "$PERSONAL_DIR" "$REPO/out/tools"
 
-    # 4. Build macvdmtool if missing
-    if [ ! -x "$MACVDMTOOL" ]; then
+    # 4. Build macvdmtool if missing (Apple Silicon only; skip on x86_64)
+    if [ "$(uname -m)" != "arm64" ]; then
+        warn "Skipping macvdmtool build on $(uname -m) (Apple Silicon only; use hardware button-DFU)."
+    elif [ ! -x "$MACVDMTOOL" ]; then
         local vdm_src="$SCRATCH_DIR/src/macvdmtool"
         if [ ! -d "$vdm_src/.git" ]; then
             info "Cloning AsahiLinux/macvdmtool into $vdm_src..."
@@ -510,10 +527,10 @@ cmd_setup() {
         make -C "$REPO/keyboard" SCRATCH_DIR="$SCRATCH_DIR" all
     fi
     if [ -f "$REPO/rotation_control/Makefile" ]; then
-        make -C "$REPO/rotation_control" all
+        make -C "$REPO/rotation_control" all || warn "Optional RotationLock.app build failed (continuing without it)."
     fi
     if [ -f "$REPO/flashlight_control/Makefile" ]; then
-        make -C "$REPO/flashlight_control" all
+        make -C "$REPO/flashlight_control" all || warn "Optional Flashlight.app build failed (continuing without it)."
     fi
 
     # 9. Stage macOS rootfs tar(s) if missing (skipped when wizard stages after fetch-ticket)
@@ -746,6 +763,13 @@ cmd_fetch_ticket() {
         local mode
         mode="$("$IRECOVERY" -q 2>/dev/null | sed -n 's/^MODE: *//p' | head -1 || true)"
         if [ "$mode" != "DFU" ] && [ "$mode" != "Recovery" ]; then
+            if [ "$(uname -m)" != "arm64" ] || [ ! -x "$MACVDMTOOL" ]; then
+                warn "iPad not in DFU/Recovery and macvdmtool is unavailable on $(uname -m). Put iPad into DFU/Recovery manually (see ./start.sh dfu-help) and retry."
+                if ! ask_yes_no "Retry?" "Y"; then
+                    return 1
+                fi
+                continue
+            fi
             info "Putting iPad into DFU via macvdmtool..."
             local vdm_out=""
             if ! vdm_out="$(run_sudo "$MACVDMTOOL" dfu 2>&1)" || \
@@ -1103,11 +1127,14 @@ cmd_rebuild() {
     "$REPO/scripts/build-bootset.sh" "$mac_set"
     verify_bootset "$rd_set"
     verify_bootset "$mac_set"
-    PYTHONPATH="$REPO" "$PYTHON" -m patcher.verify_static
+    PYTHONPATH="$REPO" "$PYTHON" -m patcher.verify_static --board "${BOARD:-j417}"
     info "All bootsets built and strictly verified."
 }
 
 cmd_dfu() {
+    if [ "$(uname -m)" != "arm64" ]; then
+        die "macvdmtool VDM DFU requires Apple Silicon (detected $(uname -m)). Put iPad into DFU using hardware buttons (see ./start.sh dfu-help)."
+    fi
     [ -x "$MACVDMTOOL" ] || die "Missing $MACVDMTOOL — run ./run.sh setup first."
     info "Triggering clean USB-PD VDM DFU on Mac DFU port (zero USB probing afterwards)..."
     local out
@@ -1388,9 +1415,12 @@ overlay_multitouch_if_needed() {
 
     local mt_im4p="" mt_tag=""
     for mt_tag in "${BOARD:-j417}" "${IBOOT_TAG:-j417}"; do
-        mt_im4p="$(find "$SCRATCH_DIR/fw/ipad_${IPAD_BUILD}" \
-            -iname "${mt_tag}_Multitouch.im4p" ! -name '._*' -size +100k 2>/dev/null | head -n 1 || true)"
-        [ -n "$mt_im4p" ] && break
+        for _fw_dir in "$SCRATCH_DIR/fw/ipad_${IPAD_BUILD}" "$SCRATCH_DIR/fw"; do
+            [ -d "$_fw_dir" ] || continue
+            mt_im4p="$(find "$_fw_dir" \
+                -iname "${mt_tag}_Multitouch.im4p" ! -name '._*' -size +100k 2>/dev/null | head -n 1 || true)"
+            [ -n "$mt_im4p" ] && break 2
+        done
     done
     [ -n "$mt_im4p" ] && [ -s "$mt_im4p" ] || return 0
 
@@ -1983,7 +2013,7 @@ wizard_print_status() {
     local rd_set="${RAMDISK_NAME:-ramdisk${IPAD_VERSION:-27.3.1}-${BOARD}}"
     local layout="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
     local m_tools="[ ]" m_uf2="[ ]" m_tar="[ ]" m_tkt="[ ]" m_boot="[ ]" m_inst="[ ]" m_nvme="[ ]" m_stick="[ ]"
-    [ -x "$REPO/.venv/bin/python" ] && [ -x "$MACVDMTOOL" ] && m_tools="[x]"
+    [ -x "$REPO/.venv/bin/python" ] && { [ "$(uname -m)" != "arm64" ] || [ -x "$MACVDMTOOL" ]; } && m_tools="[x]"
     [ -s "$RP2350_UF2" ] && m_uf2="[x]"
     if [ "$layout" = "split" ]; then
         [ -s "${base_tar%.tar}.system.tar" ] && [ -s "${base_tar%.tar}.data.tar" ] && [ -s "${base_tar%.tar}.preboot.tar" ] && m_tar="[x]"

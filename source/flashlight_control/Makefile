@@ -65,9 +65,9 @@ $(STAMP): FlashlightHost.swift FlashlightControl.swift $(VIS_SRC) $(ICON_SRC) Ho
 		--source-file-list "$(BUILD)/sources.txt" \
 		--swift-const-vals-list "$(BUILD)/constvals.txt" \
 		--force
-	codesign -f -s - --timestamp=none --entitlements Control.entitlements "$(APPEX)"
+	xattr -cr "$(APPEX)" 2>/dev/null || true; codesign -f -s - --timestamp=none --entitlements Control.entitlements "$(APPEX)"
 	python3 "$(TEAMID_PY)" "$(APPEX)/Contents/MacOS/FlashlightControl" MACOSONIPD
-	codesign -f -s - --timestamp=none "$(APP)"
+	xattr -cr "$(APP)" 2>/dev/null || true; codesign -f -s - --timestamp=none "$(APP)"
 	python3 "$(TEAMID_PY)" "$(APP)/Contents/MacOS/Flashlight" MACOSONIPD
 	touch "$(STAMP)"
 

@@ -20,7 +20,7 @@ If you run into issues or need help with setup, point [Codex](https://chatgpt.co
 
 ### Which iPad model does this support?
 
-As of right now, this project supports running macOS Golden Gate 27.3.1 on iPad Pro (A12Z). With a frontier coding agent and some patience, this project can be ported to any other iPad with A12, [A12X](https://github.com/nfzerox/macOSOniPad/pull/32), or A13 chip. If you've successfully ported macOS to another iPad, please [open a pull request](https://github.com/nfzerox/macOSOniPad/pulls). Contributions are welcome!
+As of right now, this project supports running macOS Golden Gate 27.3.1 on iPad Pro (A12Z, A12X). With a frontier coding agent and some patience, this project can be ported to any other iPad with A12 and A13 chip. If you've successfully ported macOS to another iPad, please [open a pull request](https://github.com/nfzerox/macOSOniPad/pulls). Contributions are welcome!
 
 ### How well do apps and peripherals work?
 

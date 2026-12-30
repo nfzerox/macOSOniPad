@@ -28,6 +28,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#ifndef SBC_SKIP_AUTH
+#define SBC_SKIP_AUTH 0x0040  /* macOS 27/XNU 26C91 _graftdmg bit 6 (com.apple.private.vfs.graftdmg-skip-auth) */
+#endif
 #include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>

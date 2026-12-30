@@ -39,10 +39,10 @@ if [ -d "$REPO/keyboard" ]; then
     make -C "$REPO/keyboard" SCRATCH_DIR="$SCRATCH_DIR" all >/dev/null
 fi
 if [ -d "$REPO/rotation_control" ]; then
-    make -C "$REPO/rotation_control" all >/dev/null
+    make -C "$REPO/rotation_control" all >/dev/null || echo "  [!] Warning: optional rotation_control build failed (continuing without RotationLock.app)" >&2
 fi
 if [ -d "$REPO/flashlight_control" ]; then
-    make -C "$REPO/flashlight_control" all >/dev/null
+    make -C "$REPO/flashlight_control" all >/dev/null || echo "  [!] Warning: optional flashlight_control build failed (continuing without Flashlight.app)" >&2
 fi
 
 echo "[2/5] Patching iBSS, iBEC, DeviceTree, TrustCache v2, and KernelCache..."

@@ -11,6 +11,7 @@
 # Usage:
 #   tools/uncache_g9g12.sh <ipad_dsc> <dsc_image_path> <output_macho> [--add-dylib ...]
 set -euo pipefail
+ulimit -n 10240 2>/dev/null || true
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 if [ $# -lt 3 ]; then
