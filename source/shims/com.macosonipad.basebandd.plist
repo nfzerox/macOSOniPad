@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.macosonipad.basebandd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/private/var/db/j418-cellular/j418-cellular-bootstrap.sh</string>
+		<string>run</string>
+		<string>--power-on</string>
+		<string>--libs</string>
+		<string>/private/var/db/j418-cellular/libs</string>
+		<string>--firmware</string>
+		<string>/private/var/db/j418-cellular/firmware</string>
+		<string>--nvm</string>
+		<string>/private/var/db/j418-cellular/nvm</string>
+		<string>--system-root</string>
+		<string>/private/var/db/j418-cellular/root</string>
+	</array>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.commcenter.ari.rt.xpc</key>
+		<true/>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/private/var/db/j418-cellular/run.log</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/db/j418-cellular/run.log</string>
+</dict>
+</plist>

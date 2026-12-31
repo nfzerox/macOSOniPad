@@ -6,6 +6,7 @@
 #   ./start.sh setup                          Fresh-Mac bootstrap: Homebrew deps, venv, macvdmtool, KDK, RP2350 UF2, IPSWs, staging
 #   ./start.sh flash-rp2350 [--board B]       Flash RP2350 passthrough firmware (default: waveshare_rp2350_usb_a)
 #   ./start.sh fetch-ticket                   Guided per-device Apple TSS APTicket fetch (no extra IPSW download)
+#   ./start.sh fetch-cellular-ticket          Guided per-device Apple baseband activation ticket fetch (cellular iPads)
 #   ./start.sh dfu-menu                       Build, pre-auth (scoped sudoers), install & launch one-click iPadDFU.app menu extra
 #   ./start.sh detect-board [--save]          Auto-detect connected iPad board (j417/j418/j420/j421/etc.) passively
 #   ./start.sh rebuild                        Rebuild & strictly verify ramdisk + macOS bootsets (incl. NVMe fsboot & iBSS-stick)
@@ -79,7 +80,7 @@ reload_config() {
         unset DEVICE_MODEL IBOOT_TAG IPAD_VERSION IPAD_BUILD BOARD_IPAD_BUILD \
               MAC_VERSION MAC_BUILD IPAD_IPSW_URL BOARD_IPSW_URL MAC_IPSW_URL \
               KDK_URL IPAD_IPSW MAC_IPSW BOOTSET_NAME RAMDISK_NAME ROOTFS_TAR \
-              IBSS_FALLBACK_RAW IBEC_FALLBACK_RAW PERSONAL_DIR APTICKET FILLER_IM4M
+              IBSS_FALLBACK_RAW IBEC_FALLBACK_RAW PERSONAL_DIR APTICKET FILLER_IM4M CELLULAR_TICKET
     fi
     if [ -f "$REPO/config.env" ]; then
         # shellcheck disable=SC1091
@@ -160,6 +161,7 @@ else
     SCRATCH_DIR="${SCRATCH_DIR:-$REPO/scratch}"
     PERSONAL_DIR="${PERSONAL_DIR:-$SCRATCH_DIR/personal}"
     APTICKET="${APTICKET:-$PERSONAL_DIR/apticket.im4m}"
+    CELLULAR_TICKET="${CELLULAR_TICKET:-$PERSONAL_DIR/activation_ticket}"
     MACVDMTOOL="$REPO/out/tools/macvdmtool"
     LOG_DIR="$SCRATCH_DIR/logs"
     mkdir -p "$LOG_DIR" "$PERSONAL_DIR"
@@ -349,6 +351,17 @@ detect_rp2350_mode() {
 
 is_macos_installed() {
     [ -f "$PERSONAL_DIR/.macos_installed" ] || [ -f "$PERSONAL_DIR/.nvme_stick_staged" ]
+}
+
+is_cellular_board() {
+    case "${MACOSONIPAD_CELLULAR:-}" in
+        1) return 0 ;;
+        0) return 1 ;;
+    esac
+    case "${BOARD:-}" in
+        j418|j421) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 query_iboot_version() {
@@ -856,6 +869,70 @@ cmd_fetch_ticket() {
 
         warn "Failed to fetch APTicket. Make sure your Mac is online and the iPad is detected in DFU/Recovery."
         if ! ask_yes_no "Retry fetching APTicket?" "Y"; then
+            return 1
+        fi
+    done
+}
+
+cmd_fetch_cellular_ticket() {
+    banner "Fetch Per-Device Apple Baseband Activation Ticket (Cellular iPads)"
+
+    local force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force) force=1; shift ;;
+            *) die "Unknown fetch-cellular-ticket option: $1" ;;
+        esac
+    done
+
+    local dst="${CELLULAR_TICKET:-$PERSONAL_DIR/activation_ticket}"
+    if [ "$force" -eq 0 ] && [ -s "$dst" ]; then
+        info "Cellular activation ticket already present at $dst ($(stat -f%z "$dst") bytes) — skipping fetch."
+        return 0
+    fi
+
+    printf 'Built-in LTE modems (Intel ICE19 on j418/j421) require your iPad'\''s own Apple activation\n'
+    printf 'ticket on every macOS boot (without it, the modem caps cellular traffic at ~8 KB).\n'
+    printf 'This step runs a ~3-second official Apple activation handshake while the iPad is booted\n'
+    printf 'in stock iPadOS, extracts WildcardTicket to %s (mode 0600),\n' "$dst"
+    printf 'and immediately restores iPadOS to Activated with zero data loss.\n\n'
+    printf 'Before continuing:\n'
+    printf '  1. Make sure this Mac has internet access (to reach albert.apple.com) and your iPad\n'
+    printf '     has a SIM card inserted.\n'
+    printf '  2. Boot the iPad into stock iPadOS, unlock the screen, and connect to this Mac via USB.\n'
+    printf '     Tap "Trust This Computer" if prompted.\n'
+    printf '  3. Temporarily turn OFF Find My iPad (required by Apple Activation Lock during\n'
+    printf '     the 3-second re-activation handshake):\n'
+    printf '       Settings -> [Your Name] -> Find My -> Find My iPad -> Off\n'
+    printf '     (No data is erased; you can turn Find My iPad right back ON afterward.\n'
+    printf '     If interrupted mid-step, simply connect to Wi-Fi on the iPad to re-activate.)\n'
+
+    if ! "$PYTHON" -c "import pymobiledevice3" >/dev/null 2>&1; then
+        info "Installing pymobiledevice3 into $REPO/.venv (first-time cellular setup)..."
+        if [ -x "$REPO/.venv/bin/pip" ]; then
+            "$REPO/.venv/bin/pip" install -q pymobiledevice3 || warn "Failed to install pymobiledevice3 — check internet access and retry."
+        else
+            "$PYTHON" -m pip install -q pymobiledevice3 || warn "Failed to install pymobiledevice3 — check internet access and retry."
+        fi
+    fi
+
+    while true; do
+        pause_enter "Press Return once your iPad is unlocked in iPadOS with Find My iPad temporarily OFF..."
+        local rc=0
+        local extra=()
+        [ "$force" -eq 1 ] && extra+=(--force)
+        "$PYTHON" "$REPO/tools/fetch_cellular_ticket.py" --out "$dst" "${extra[@]+"${extra[@]}"}" || rc=$?
+        if [ "$rc" -eq 0 ] && [ -s "$dst" ]; then
+            info "Cellular activation ticket saved to $dst (mode 0600)."
+            printf '\n[+] You can now turn Find My iPad back ON in iPadOS Settings if desired.\n'
+            return 0
+        elif [ "$rc" -eq 2 ]; then
+            warn "Find My iPad is still enabled — please turn it OFF temporarily in iPadOS Settings, then retry."
+        else
+            warn "Could not fetch cellular activation ticket (exit $rc)."
+        fi
+        if ! ask_yes_no "Retry fetching cellular activation ticket?" "Y"; then
+            warn "Skipped cellular activation ticket. You can run './start.sh fetch-cellular-ticket' anytime later."
             return 1
         fi
     done
@@ -2031,6 +2108,25 @@ wizard_configure_env() {
         reload_config
     fi
 
+    # Optional built-in LTE cellular support on cellular A12Z iPads (j418 / j421)
+    case "${BOARD:-}" in
+        j418|j421)
+            printf '\nBuilt-in LTE Cellular Data (%s / Intel ICE19 modem):\n' "$BOARD"
+            local cell_default="Y"
+            if [ -f "$REPO/config.env" ] && grep -Eq '^(export[[:space:]]+)?MACOSONIPAD_CELLULAR="?0"?' "$REPO/config.env"; then
+                cell_default="N"
+            fi
+            printf '  Enables native ICE19 LTE data, Network pane integration, and Cellular Data menu bar app.\n'
+            if ask_yes_no "Enable built-in LTE cellular support?" "$cell_default"; then
+                set_config_var "MACOSONIPAD_CELLULAR" "1"
+                info "Enabled built-in LTE cellular support (MACOSONIPAD_CELLULAR=1)."
+            else
+                set_config_var "MACOSONIPAD_CELLULAR" "0"
+                info "Disabled built-in LTE cellular support (MACOSONIPAD_CELLULAR=0)."
+            fi
+            ;;
+    esac
+
     # Optional Rosetta 2 (Intel x86_64 app support — saves ~16.5 GB on the iPad when skipped)
     printf '\nRosetta 2 (Intel x86_64 app support — requires ~16.5 GB on the iPad):\n'
     local ros_default="N"
@@ -2117,6 +2213,11 @@ wizard_print_status() {
     printf '  %s 2. RP2350 (%s) passthrough firmware (.uf2) built\n' "$m_uf2" "$RP2350_BOARD"
     printf '  %s 3. IPSWs & KDK downloaded, firmware extracted, & macOS rootfs staged\n' "$m_tar"
     printf '  %s 4. Per-device Apple APTicket fetched\n' "$m_tkt"
+    if is_cellular_board; then
+        local m_cell="[ ]"
+        [ -s "${CELLULAR_TICKET:-$PERSONAL_DIR/activation_ticket}" ] && m_cell="[x]"
+        printf '  %s 4b. Per-device Apple cellular activation ticket fetched (full LTE speed)\n' "$m_cell"
+    fi
     printf '  %s 5. Ramdisk, macOS, & NVMe fsboot bootsets built and verified\n' "$m_boot"
     printf '  %s 6. macOS installed onto split APFS volumes (Macintosh HD / Data / Preboot / VM)\n' "$m_inst"
     printf '  %s 7. NVMe boot files staged onto iPad Preboot (fast boot & experimental USB stick)\n' "$m_nvme"
@@ -2179,6 +2280,21 @@ cmd_wizard_full() {
     printf 'firmware), and builds the staged split-volume macOS archives (already-completed parts\n'
     printf 'are skipped automatically).\n'
     cmd_setup --no-rootfs
+
+    if is_cellular_board; then
+        local cell_tkt="${CELLULAR_TICKET:-$PERSONAL_DIR/activation_ticket}"
+        if [ ! -s "$cell_tkt" ]; then
+            printf '\nCellular iPad detected (%s): fetch your baseband activation ticket now while the\n' "$BOARD"
+            printf 'iPad is still in stock iPadOS (before entering DFU for APTicket).\n'
+            if ask_yes_no "Fetch per-device cellular activation ticket now?" "Y"; then
+                cmd_fetch_cellular_ticket || true
+            else
+                info "Skipped for now — you can run ./start.sh fetch-cellular-ticket anytime later."
+            fi
+        else
+            info "Using existing cellular activation ticket at $cell_tkt"
+        fi
+    fi
 
     if [ ! -s "$APTICKET" ]; then
         cmd_fetch_ticket
@@ -2274,6 +2390,9 @@ cmd_wizard() {
     printf '  9) Install iPadDFU.app menu bar helper on this Mac\n'
     printf ' 10) Install (or remove) Rosetta 2 on iPad (Intel x86_64 apps, ~16.5 GB)\n'
     printf ' 11) Delete existing macOS install from iPad (keeps stock iPadOS intact)\n'
+    if is_cellular_board; then
+        printf ' 12) Fetch per-device Apple cellular activation ticket (for full-speed LTE)\n'
+    fi
     printf '  q) Quit\n\n'
 
     local mac_set="${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}"
@@ -2319,6 +2438,7 @@ cmd_wizard() {
         9) cmd_dfu_menu ;;
         10) cmd_install_rosetta ;;
         11) cmd_delete_install ;;
+        12) cmd_fetch_cellular_ticket ;;
         q|Q) exit 0 ;;
         *) die "Unknown choice: $choice" ;;
     esac
@@ -2342,6 +2462,7 @@ case "$SUB" in
     setup)              cmd_setup "$@" ;;
     flash-rp2350)       cmd_flash_rp2350 "$@" ;;
     fetch-ticket)       cmd_fetch_ticket "$@" ;;
+    fetch-cellular-ticket) cmd_fetch_cellular_ticket "$@" ;;
     dfu-menu)           cmd_dfu_menu "$@" ;;
     detect-board)       cmd_detect_board "$@" ;;
     rebuild)            cmd_rebuild "$@" ;;

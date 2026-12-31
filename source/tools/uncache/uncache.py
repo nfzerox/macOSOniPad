@@ -337,6 +337,35 @@ def _section_segment(buf, sectname):
     return None
 
 
+def _fallback_pool_section(buf):
+    """Pick a home for the rebuilt pool in an image that has none of the usual sections.
+
+    Small C++ dylibs can consist of __TEXT plus a single authenticated data segment with no
+    __got or __data at all. Any section with content in a writable data segment can carry the
+    pool, as the gap opens after it. Pointer sections are preferred over plain data.
+    Returns (segment name, section name) or (None, None)."""
+    ncmds = struct.unpack_from("<I", buf, 16)[0]; off = 32
+    found = []
+    for _ in range(ncmds):
+        cmd, sz = struct.unpack_from("<II", buf, off)
+        if cmd == LC_SEGMENT_64:
+            seg = buf[off+8:off+24].split(b"\0")[0].decode()
+            if seg in ("__DATA_CONST", "__AUTH_CONST", "__DATA", "__AUTH", "__DATA_DIRTY"):
+                for k in range(struct.unpack_from("<I", buf, off+64)[0]):
+                    so = off+72+k*80
+                    size = struct.unpack_from("<Q", buf, so+40)[0]
+                    kind = struct.unpack_from("<I", buf, so+64)[0] & 0xFF
+                    # 0 regular, 6 non-lazy symbol pointers. Zero-fill and thread-local
+                    # sections have no file content to open a gap after.
+                    if size and kind in (0, 6):
+                        found.append((kind != 6, seg, buf[so:so+16].split(b"\0")[0].decode()))
+        off += sz
+    if not found:
+        return None, None
+    _, seg, sect = min(found, key=lambda item: item[0])
+    return seg, sect
+
+
 def relayout_compact(buf, newbase=0x100000000, insert=None, normalize_empty=False,
                      text_tail=0):
     """COMPACT: relocate segments to small 16KB-page-aligned slots (fileoffset==
@@ -608,6 +637,48 @@ def collect_objc_ivar_type_slots(buf):
     return result
 
 
+def _function_starts(buf, text_va):
+    """Sorted function addresses from LC_FUNCTION_STARTS."""
+    ncmds = struct.unpack_from("<I", buf, 16)[0]; off = 32
+    starts = []
+    for _ in range(ncmds):
+        cmd, sz = struct.unpack_from("<II", buf, off)
+        if cmd == LC_FUNCTION_STARTS:
+            pos, size = struct.unpack_from("<II", buf, off + 8)
+            end, address = pos + size, text_va
+            while pos < end:
+                delta = shift = 0
+                while True:
+                    byte = buf[pos]; pos += 1
+                    delta |= (byte & 0x7F) << shift; shift += 7
+                    if byte < 0x80:
+                        break
+                if not delta:
+                    break
+                address += delta
+                starts.append(address)
+        off += sz
+    return starts
+
+
+def _inside_embedded_data(buf, starts, text_va, text_fo, pc):
+    """True when a word that looks like a branch sits behind bytes that cannot be code.
+
+    Hand-written assembly (the LZ4 decoder, for one) keeps lookup tables in __text without
+    data-in-code marks. A table byte pattern can pass for B/BL. If the enclosing function has
+    a word from the unallocated A64 encoding groups at or before `pc`, the word is table data."""
+    import bisect
+    index = bisect.bisect_right(starts, pc) - 1
+    if index < 0:
+        return False
+    for address in range(starts[index], pc + 4, 4):
+        word = struct.unpack_from("<I", buf, text_fo + address - text_va)[0]
+        group = (word >> 25) & 0xF
+        if group in (1, 3) or (group == 0 and not word >> 31):
+            return True
+    return False
+
+
 def collect_external_branches(buf):
     """Cache branch islands are outside the Mach-O, even after dyldex runs."""
     segments, _, _ = parse_segments(buf)
@@ -634,9 +705,16 @@ def collect_external_branches(buf):
                     calls[pc] = target
     symbols = a2s_batch(set(calls.values()))
     result = {}
+    starts = None
+    text = next(segment for segment in segments if segment[0] == "__TEXT")
     for pc, target in calls.items():
         name = symbols.get(target, (None,))[0]
         if not name or name == "?":
+            if starts is None:
+                starts = _function_starts(buf, text[1])
+            if _inside_embedded_data(buf, starts, text[1], text[3], pc):
+                print(f"left table data at {pc:#x} alone (reads as a branch to {target:#x})")
+                continue
             raise SystemExit(f"Unresolved cache branch island {target:#x} at {pc:#x}")
         result[pc] = name
     return result
@@ -1823,6 +1901,10 @@ def main(dsc, image_substr, dex_out, final_out, mode="compact"):
             if pool_seg:
                 pool_sect = candidate
                 break
+        if not pool_seg:
+            pool_seg, pool_sect = _fallback_pool_section(buf)
+        if not pool_seg:
+            raise SystemExit("No data section can hold the rebuilt GOT pool")
     if mode == "compact":
         branch_space = len(set(branches.values())) * 32 + 15 if branches else 0
         if pool_seg:
@@ -1937,6 +2019,7 @@ def main(dsc, image_substr, dex_out, final_out, mode="compact"):
         "_OBJC_CLASS_$_OS_xpc_uint64":     "__xpc_type_uint64",
     }
     imports = []; impidx = {}
+    import_addends = {}      # import index -> addend (only for vtable-relative binds)
     entries = {}  # new_loc -> (kind, val, auth, key, div, addrdiv, high8)
 
     def canonical_import_name(name):
@@ -1988,6 +2071,23 @@ def main(dsc, image_substr, dex_out, final_out, mode="compact"):
         open(os.environ["VZ_DUMP_BINDS"], "w").write("\n".join(hex(t) for t in bind_tgts))
     print(f"resolving {len(bind_tgts)} unique bind targets (batch a2sb)...")
     sym_map = a2s_batch(bind_tgts)
+    # A C++ type_info object starts with a pointer two words into the vtable of its __cxxabiv1
+    # class. The symbol helper reads such an address as a GOT slot and names the function
+    # stored in it, a destructor local to libc++abi that no library exports. Bound weakly by
+    # name, the type_info would get a null vtable pointer. An address 16 bytes past an exported
+    # vtable symbol is kept as that symbol plus 16 instead.
+    slot_named = [rt for rt in bind_tgts
+                  if (sym_map.get(rt, (None,))[0] or "?").startswith(("__got.", "_ptr.", "?"))]
+    vtable_binds = {}
+    if slot_named:
+        below = a2s_batch([rt - 16 for rt in slot_named])
+        for rt in slot_named:
+            name = below.get(rt - 16, (None,))[0]
+            if name and name.startswith("__ZTV"):
+                vtable_binds[rt] = name
+        if vtable_binds:
+            print(f"kept {len(vtable_binds)} bind target(s) as vtable symbol + 16: "
+                  f"{sorted(set(vtable_binds.values()))}")
     # objc selref/string localization: the cache uniques selector & class-name strings
     # into libobjc's shared __OBJC_RO pool, so a2sb can't name them ("?"). DyldExtractor
     # already copied the strings into our local CstringLiterals sections, so repoint these
@@ -2032,6 +2132,11 @@ def main(dsc, image_substr, dex_out, final_out, mode="compact"):
             entries[nloc] = ("rebase", amap(rt)-nbase, auth, key, div, ad, high8); nreb += 1
         elif rt in localize:
             entries[nloc] = ("rebase", localize[rt]-nbase, auth, key, div, ad, high8); nreb += 1
+        elif rt in vtable_binds:
+            k = (0xFE, vtable_binds[rt], 16)
+            if k not in impidx:
+                impidx[k] = len(imports); imports.append(k[:2]); import_addends[impidx[k]] = 16
+            entries[nloc] = ("bind", impidx[k], auth, key, div, ad, high8); nbind += 1
         else:
             name = sym_map.get(rt, (None, None))[0]
             name = canonical_import_name(name)
@@ -2146,9 +2251,14 @@ def main(dsc, image_substr, dex_out, final_out, mode="compact"):
     # APIs absent from the iOS cache (e.g. AppKit's NSBitmapImageRep). Weak makes dyld bind
     # them to NULL instead of failing the load; present symbols still resolve normally.
     weak = 0 if os.environ.get("VZ_NO_WEAK_IMPORTS") else 1
+    # With any addend present the table uses DYLD_CHAINED_IMPORT_ADDEND: the same word followed
+    # by a signed 32-bit addend. An authenticated bind has no addend field of its own.
+    import_format = 2 if import_addends else 1
     imp_blob = bytearray()
-    for lo, n in imports:
+    for index, (lo, n) in enumerate(imports):
         imp_blob += struct.pack("<I", (lo & 0xFF) | (weak << 8) | ((symoff[n] & 0x7FFFFF) << 9))
+        if import_format == 2:
+            imp_blob += struct.pack("<i", import_addends.get(index, 0))
     # starts_in_image + per-seg starts_in_segment
     seg_count = len(osegs)
     sii = bytearray(struct.pack("<I", seg_count))           # seg_count
@@ -2168,11 +2278,11 @@ def main(dsc, image_substr, dex_out, final_out, mode="compact"):
         struct.pack_into("<I", sii, 4 + i*4, cur)           # seg_info_offset[i]
         sii += seg_seg_blobs[i]; cur = len(sii)
 
-    blob = bytearray(struct.pack("<IIIIIII", 0, 0, 0, 0, len(imports), 1, 0))  # header (fill offsets)
+    blob = bytearray(struct.pack("<IIIIIII", 0, 0, 0, 0, len(imports), import_format, 0))  # header (fill offsets)
     blob = align(blob, 4); starts_off = len(blob); blob += sii
     blob = align(blob, 4); imports_off = len(blob); blob += imp_blob
     symbols_off = len(blob); blob += sympool
-    struct.pack_into("<IIIIIII", blob, 0, 0, starts_off, imports_off, symbols_off, len(imports), 1, 0)
+    struct.pack_into("<IIIIIII", blob, 0, 0, starts_off, imports_off, symbols_off, len(imports), import_format, 0)
     blob = align(blob, 8)
 
     # ---- splice: place blob at the file end, point LC at it, extend last seg ----

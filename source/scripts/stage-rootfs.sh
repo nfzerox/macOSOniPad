@@ -506,6 +506,54 @@ if [ -d "$REPO/out/flashlight_control/Flashlight.app" ]; then
     cp "$REPO/out/flashlight_control/Flashlight.app/Contents/PlugIns/FlashlightControl.appex/Contents/MacOS/FlashlightControl" "$TRANSPLANTED_DIR/FlashlightControl"
 fi
 
+BTM_LD_DIR="$TARGET/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices/LaunchDaemons"
+BTM_LA_DIR="$TARGET/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices/LaunchAgents"
+mkdir -p "$BTM_LD_DIR" "$BTM_LA_DIR"
+
+# Resolve built-in LTE cellular enablement consistently with build-bootset.sh and run.sh:
+# explicit MACOSONIPAD_CELLULAR=0 disables even on cellular boards; unset defaults to 1 on j418/j421.
+if [ -z "${MACOSONIPAD_CELLULAR:-}" ]; then
+    case "${BOARD:-}" in
+        j418|j421) MACOSONIPAD_CELLULAR="1" ;;
+        *) MACOSONIPAD_CELLULAR="0" ;;
+    esac
+fi
+
+# Optional J418/J421 built-in ICE19 LTE cellular stack (daemon + bootstrap + gestalt shim + Control Center app)
+if [ "$MACOSONIPAD_CELLULAR" = "1" ]; then
+    make -C "$REPO/shims" j418-cellular >/dev/null
+    mkdir -p "$TARGET/private/var/db/j418-cellular" "$TARGET/Applications"
+    chmod 700 "$TARGET/private/var/db/j418-cellular"
+    install -m 755 "$REPO/out/shims/basebandd" "$TARGET/private/var/db/j418-cellular/basebandd"
+    install -m 755 "$REPO/out/shims/j418_gestalt_shim.dylib" "$TARGET/private/var/db/j418-cellular/j418_gestalt_shim.dylib"
+    install -m 755 "$REPO/shims/j418-cellular-bootstrap.sh" "$TARGET/private/var/db/j418-cellular/j418-cellular-bootstrap.sh"
+    cp "$REPO/out/shims/basebandd" "$TRANSPLANTED_DIR/basebandd"
+    cp "$REPO/out/shims/j418_gestalt_shim.dylib" "$TRANSPLANTED_DIR/j418_gestalt_shim.dylib"
+    rm -f "$TARGET/Library/LaunchDaemons/com.macosonipad.basebandd.plist"
+    install -m 644 "$REPO/shims/com.macosonipad.basebandd.plist" "$BTM_LD_DIR/com.macosonipad.basebandd.plist"
+    maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.basebandd.plist"
+    CELL_TKT="${CELLULAR_TICKET:-${PERSONAL_DIR:-$SCRATCH_DIR/personal}/activation_ticket}"
+    if [ -s "$CELL_TKT" ]; then
+        echo "  [*] Staging per-device cellular activation ticket (mode 0600)..."
+        install -m 600 "$CELL_TKT" "$TARGET/private/var/db/j418-cellular/activation_ticket"
+        maybe_chown root:wheel "$TARGET/private/var/db/j418-cellular/activation_ticket"
+    else
+        echo "  [!] Cellular activation ticket not found at $CELL_TKT (run ./start.sh fetch-cellular-ticket to unlock full LTE throughput)."
+    fi
+    maybe_chown -R root:wheel "$TARGET/private/var/db/j418-cellular"
+    if [ -d "$REPO/out/shims/Cellular Data.app" ]; then
+        rm -rf "$TARGET/Applications/CellularControl.app" "$TARGET/Applications/Cellular Data.app"
+        ditto "$REPO/out/shims/Cellular Data.app" "$TARGET/Applications/Cellular Data.app"
+        maybe_chown -R root:wheel "$TARGET/Applications/Cellular Data.app"
+        cp "$REPO/out/shims/Cellular Data.app/Contents/MacOS/CellularControl" "$TRANSPLANTED_DIR/CellularControl"
+        cp "$REPO/out/shims/Cellular Data.app/Contents/PlugIns/CellularControlWidget.appex/Contents/MacOS/CellularControlWidget" "$TRANSPLANTED_DIR/CellularControlWidget"
+        rm -f "$TARGET/Library/LaunchAgents/com.macosonipad.CellularControl.plist"
+        install -m 644 "$REPO/shims/CellularControl/com.macosonipad.CellularControl.plist" \
+                "$BTM_LA_DIR/com.macosonipad.CellularControl.plist"
+        maybe_chown root:wheel "$BTM_LA_DIR/com.macosonipad.CellularControl.plist"
+    fi
+fi
+
 VOLUME_LAYOUT="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
 CRYPTEX_MODE="${MACOSONIPAD_CRYPTEX:-native}"
 
@@ -836,6 +884,44 @@ cat > "$PBT_DST/Contents/Info.plist" <<PLIST
 PLIST
 /usr/bin/codesign -f -s - --timestamp=none "$PBT_DST/Contents/MacOS/Platform-Bluetooth" >/dev/null 2>&1
 cp "$PBT_DST/Contents/MacOS/Platform-Bluetooth" "$TRANSPLANTED_DIR/Platform-Bluetooth"
+
+# 6f. J418/J421 ICE19 cellular telephony libraries (26 iPadOS DSC images for basebandd)
+if [ "$MACOSONIPAD_CELLULAR" = "1" ]; then
+    echo "[6f] Uncaching & retagging 26 iPadOS telephony libraries for built-in LTE cellular..."
+    CELL_LIBS_DST="$TARGET/private/var/db/j418-cellular/libs"
+    mkdir -p "$CELL_LIBS_DST"
+    for cell_img in \
+        /System/Library/PrivateFrameworks/AppleBasebandLink.framework/AppleBasebandLink \
+        /System/Library/PrivateFrameworks/AppleMipcRouter.framework/AppleMipcRouter \
+        /System/Library/PrivateFrameworks/ApplePDPHelper.framework/ApplePDPHelper \
+        /usr/lib/libARI.dylib \
+        /usr/lib/libARIServer.dylib \
+        /usr/lib/libBasebandSharedServices.dylib \
+        /usr/lib/libBBUpdaterDynamic.dylib \
+        /usr/lib/libETLDLOADDynamic.dylib \
+        /usr/lib/libETLDynamic.dylib \
+        /usr/lib/libETLEFSDumpDynamic.dylib \
+        /usr/lib/libETLSAHDynamic.dylib \
+        /usr/lib/libFDR.dylib \
+        /usr/lib/libFDRDecode.dylib \
+        /usr/lib/libHDLCDynamic.dylib \
+        /usr/lib/libHSFilerDynamic.dylib \
+        /usr/lib/libICEClient.dylib \
+        /usr/lib/libIOABP.dylib \
+        /usr/lib/libIOACIPC.dylib \
+        /usr/lib/libIOACIPCBB.dylib \
+        /usr/lib/libKTLDynamic.dylib \
+        /usr/lib/libMIPCSdk.dylib \
+        /usr/lib/libPCITransport.dylib \
+        /usr/lib/libRemoteTelephonyTransport.dylib \
+        /usr/lib/libTelephonyBasebandDynamic.dylib \
+        /usr/lib/libTelephonyCapabilities.dylib \
+        /usr/lib/libTelephonyUtilDynamic.dylib; do
+        cell_base="$(basename "$cell_img")"
+        extract_and_retag "$cell_img" "j418_cell_${cell_base}" "$CELL_LIBS_DST${cell_img}"
+    done
+    maybe_chown -R root:wheel "$CELL_LIBS_DST"
+fi
 
 OOBP_DST="$TARGET/System/Library/CoreAccessories/PlugIns/Features/OOBBTPairing-iOS.feature"
 rm -rf "$OOBP_DST"
@@ -2409,6 +2495,19 @@ for check in \
     "$TARGET/private/var/run"; do
     [ -e "$check" ] || { echo "Verification failed: missing $check" >&2; exit 1; }
 done
+if [ "$MACOSONIPAD_CELLULAR" = "1" ]; then
+    for check in \
+        "$TARGET/private/var/db/j418-cellular/basebandd" \
+        "$TARGET/private/var/db/j418-cellular/j418_gestalt_shim.dylib" \
+        "$TARGET/private/var/db/j418-cellular/j418-cellular-bootstrap.sh" \
+        "$TARGET/private/var/db/j418-cellular/libs/usr/lib/libARI.dylib" \
+        "$BTM_LD_DIR/com.macosonipad.basebandd.plist" \
+        "$TARGET/Applications/Cellular Data.app/Contents/MacOS/CellularControl" \
+        "$TARGET/Applications/Cellular Data.app/Contents/PlugIns/CellularControlWidget.appex/Contents/MacOS/CellularControlWidget" \
+        "$BTM_LA_DIR/com.macosonipad.CellularControl.plist"; do
+        [ -e "$check" ] || { echo "Verification failed: missing cellular artifact $check" >&2; exit 1; }
+    done
+fi
 if ! grep -q '/Library/Audio/Tunings' "$TARGET/System/Library/Sandbox/Profiles/com.apple.audio.coreaudiod.sb"; then
     echo "Verification failed: com.apple.audio.coreaudiod.sb missing /Library/Audio/Tunings sandbox rule." >&2
     exit 1

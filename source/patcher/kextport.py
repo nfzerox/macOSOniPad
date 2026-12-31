@@ -1431,6 +1431,81 @@ def _rewrite_chained_fixups_segment(
     return new_cf_sz
 
 
+def plan_kext_placement(
+    fk: FilesetKernel, prepared: list[PreparedKext], reclaim_bids: list[str],
+    *, reserved: list[tuple[int, int]] | None = None,
+) -> tuple[dict[str, tuple[int, int]] | None, list[list], list[list]]:
+    """Plan without mutating the kernel, its allocations or prepared extensions."""
+    s_pi = fk.segments_by_name["__PRELINK_INFO"]
+    stub_exec_va, stub_exec_sz = s_pi.vmaddr, ADRP_ALIGN
+    exclusions = [*getattr(fk, "_allocated_caves", ()), *(reserved or ())]
+
+    def _align_down(val: int, align: int = ADRP_ALIGN) -> int:
+        return val & ~(align - 1)
+
+    def _build_pools(reclaim_bids: list[str]) -> tuple[list[list], list[list]]:
+        ro_p: list[list] = []
+        rox_p: list[list] = [["__PRELINK_INFO_tail", stub_exec_va + stub_exec_sz, s_pi.vmsize - stub_exec_sz]]
+        for bid in reclaim_bids:
+            ent = fk.entries.get(bid)
+            if ent is None:
+                continue
+            tseg = ent.segments.get("__TEXT")
+            eseg = ent.segments.get("__TEXT_EXEC")
+            if tseg is not None:
+                lo, hi = _align_up(tseg.vmaddr, ADRP_ALIGN), _align_down(tseg.vmaddr + tseg.vmsize, ADRP_ALIGN)
+                if hi > lo:
+                    ro_p.append([f"{bid}.__TEXT", lo, hi - lo])
+            if eseg is not None:
+                lo, hi = _align_up(eseg.vmaddr, ADRP_ALIGN), _align_down(eseg.vmaddr + eseg.vmsize, ADRP_ALIGN)
+                # Exclude any range already claimed by earlier kernel caves (e.g. rosetta_cave,
+                # sysv_shm_cave, arm64_emu_fhm_cave). Sort by start VA so multiple interior
+                # exclusions in the same reclaimed kext pool never overlap.
+                for alo, ahi in sorted(exclusions):
+                    if not (ahi <= lo or alo >= hi):
+                        alo_a = _align_down(alo, ADRP_ALIGN)
+                        ahi_a = _align_up(ahi, ADRP_ALIGN)
+                        if alo_a <= lo:
+                            lo = max(lo, ahi_a)
+                        elif ahi_a >= hi:
+                            hi = min(hi, alo_a)
+                        else:
+                            if alo_a > lo:
+                                rox_p.append([f"{bid}.__TEXT_EXEC", lo, alo_a - lo])
+                            lo = ahi_a
+                if hi > lo:
+                    rox_p.append([f"{bid}.__TEXT_EXEC", lo, hi - lo])
+        return ro_p, rox_p
+
+    ro_p, rox_p = _build_pools(reclaim_bids)
+    ro_rem = [list(p) for p in ro_p]
+    rox_rem = [list(p) for p in rox_p]
+    placed_t: dict[str, int] = {}
+    placed_e: dict[str, int] = {}
+    # First-Fit Decreasing for __TEXT_EXEC across ROX pools (tightest resource)
+    for pk in sorted(prepared, key=lambda p: -p.exec_alloc_size):
+        for pool in rox_rem:
+            if pool[2] >= pk.exec_alloc_size:
+                placed_e[pk.name] = pool[1]
+                pool[1] += pk.exec_alloc_size
+                pool[2] -= pk.exec_alloc_size
+                break
+        else:
+            return None, ro_p, rox_p
+    # First-Fit Decreasing for __TEXT across RO pools (fallback to spare ROX pools if no RO pool)
+    for pk in sorted(prepared, key=lambda p: -p.text_alloc_size):
+        for pool in ro_rem + rox_rem:
+            if pool[2] >= pk.text_alloc_size:
+                placed_t[pk.name] = pool[1]
+                pool[1] += pk.text_alloc_size
+                pool[2] -= pk.text_alloc_size
+                break
+        else:
+            return None, ro_p, rox_p
+    return {pk.name: (placed_t[pk.name], placed_e[pk.name]) for pk in prepared}, ro_p, rox_p
+
+
+
 def port_kexts(
     fk: FilesetKernel,
     kext_names: list[str],
@@ -1438,10 +1513,13 @@ def port_kexts(
     kdk_root: Path | None = None,
     verbose: bool = True,
     donor_kc: str | Path | None = None,
+    *,
+    preserve_bids: frozenset[str] = frozenset(),
 ) -> dict:
     """Relocate and link `kext_names` into `fk` in-place.
 
     `donor_kc` is an older iPadOS kernelcache with drivers that `fk` lacks (see kext_donor).
+    `preserve_bids` are stock kexts that this must neither overwrite nor remove.
     """
     if not kext_names:
         return {"ported": []}
@@ -1770,78 +1848,17 @@ def port_kexts(
     stub_data_va = s_link.vmaddr  # start of expanded __DATA
     stub_data_sz = PAGE_SIZE
 
-    def _align_down(val: int, align: int = ADRP_ALIGN) -> int:
-        return val & ~(align - 1)
-
-    def _build_pools(reclaim_bids: list[str]) -> tuple[list[list], list[list]]:
-        ro_p: list[list] = []
-        rox_p: list[list] = [["__PRELINK_INFO_tail", stub_exec_va + stub_exec_sz, s_pi.vmsize - stub_exec_sz]]
-        for bid in reclaim_bids:
-            ent = fk.entries.get(bid)
-            if ent is None:
-                continue
-            tseg = ent.segments.get("__TEXT")
-            eseg = ent.segments.get("__TEXT_EXEC")
-            if tseg is not None:
-                lo, hi = _align_up(tseg.vmaddr, ADRP_ALIGN), _align_down(tseg.vmaddr + tseg.vmsize, ADRP_ALIGN)
-                if hi > lo:
-                    ro_p.append([f"{bid}.__TEXT", lo, hi - lo])
-            if eseg is not None:
-                lo, hi = _align_up(eseg.vmaddr, ADRP_ALIGN), _align_down(eseg.vmaddr + eseg.vmsize, ADRP_ALIGN)
-                # Exclude any range already claimed by earlier kernel caves (e.g. rosetta_cave,
-                # sysv_shm_cave, arm64_emu_fhm_cave). Sort by start VA so multiple interior
-                # exclusions in the same reclaimed kext pool never overlap.
-                for alo, ahi in sorted(getattr(fk, "_allocated_caves", ())):
-                    if not (ahi <= lo or alo >= hi):
-                        alo_a = _align_down(alo, ADRP_ALIGN)
-                        ahi_a = _align_up(ahi, ADRP_ALIGN)
-                        if alo_a <= lo:
-                            lo = max(lo, ahi_a)
-                        elif ahi_a >= hi:
-                            hi = min(hi, alo_a)
-                        else:
-                            if alo_a > lo:
-                                rox_p.append([f"{bid}.__TEXT_EXEC", lo, alo_a - lo])
-                            lo = ahi_a
-                if hi > lo:
-                    rox_p.append([f"{bid}.__TEXT_EXEC", lo, hi - lo])
-        return ro_p, rox_p
-
-    def _try_pack(reclaim_bids: list[str]) -> tuple[dict[str, tuple[int, int]] | None, list[list], list[list]]:
-        ro_p, rox_p = _build_pools(reclaim_bids)
-        ro_rem = [list(p) for p in ro_p]
-        rox_rem = [list(p) for p in rox_p]
-        placed_t: dict[str, int] = {}
-        placed_e: dict[str, int] = {}
-        # First-Fit Decreasing for __TEXT_EXEC across ROX pools (tightest resource)
-        for pk in sorted(prepared, key=lambda p: -p.exec_alloc_size):
-            for pool in rox_rem:
-                if pool[2] >= pk.exec_alloc_size:
-                    placed_e[pk.name] = pool[1]
-                    pool[1] += pk.exec_alloc_size
-                    pool[2] -= pk.exec_alloc_size
-                    break
-            else:
-                return None, ro_p, rox_p
-        # First-Fit Decreasing for __TEXT across RO pools (fallback to spare ROX pools if no RO pool)
-        for pk in sorted(prepared, key=lambda p: -p.text_alloc_size):
-            for pool in ro_rem + rox_rem:
-                if pool[2] >= pk.text_alloc_size:
-                    placed_t[pk.name] = pool[1]
-                    pool[1] += pk.text_alloc_size
-                    pool[2] -= pk.text_alloc_size
-                    break
-            else:
-                return None, ro_p, rox_p
-        return {pk.name: (placed_t[pk.name], placed_e[pk.name]) for pk in prepared}, ro_p, rox_p
-
     reclaim_bids: list[str] = sorted({KEXT_REPLACEMENTS[pk.name] for pk in prepared if pk.name in KEXT_REPLACEMENTS and KEXT_REPLACEMENTS[pk.name] in fk.entries})
-    packed, ro_pools, rox_pools = _try_pack(reclaim_bids)
+    if preserve_bids.intersection(reclaim_bids):
+        raise ValueError("Cannot preserve an extension selected for replacement")
+    if preserve_bids.difference(fk.entries):
+        raise ValueError("Requested extension to preserve is missing")
+    packed, ro_pools, rox_pools = plan_kext_placement(fk, prepared, reclaim_bids)
     if packed is None:
         for extra_bid in EXTRA_RECLAIM_BIDS:
-            if extra_bid in fk.entries and extra_bid not in reclaim_bids:
+            if extra_bid in fk.entries and extra_bid not in reclaim_bids and extra_bid not in preserve_bids:
                 reclaim_bids.append(extra_bid)
-                packed, ro_pools, rox_pools = _try_pack(reclaim_bids)
+                packed, ro_pools, rox_pools = plan_kext_placement(fk, prepared, reclaim_bids)
                 if packed is not None:
                     break
     if packed is None:
@@ -1941,7 +1958,7 @@ def port_kexts(
     # Drop replaced & reclaimed stock kexts from _PrelinkInfoDictionary (and LC_FILESET_ENTRY below).
     # On iPadOS (!XNU_TARGET_OS_OSX), OSMetaClass::postModLoad panics on duplicate class names
     # (e.g. AppleSEPKeyStore vs AppleVPKeyStore) and duplicate MAC policies (stock vs macOS Sandbox).
-    neuter_bids = set(reclaim_bids) | set(EXTRA_RECLAIM_BIDS)
+    neuter_bids = set(reclaim_bids) | (set(EXTRA_RECLAIM_BIDS) - preserve_bids)
     if neuter_bids:
         kept = []
         for d in pl_list:
@@ -2598,6 +2615,7 @@ def port_kexts(
     return {
         "ported": [pk.name for pk in prepared],
         "reclaimed": reclaim_bids,
+        "removed": sorted(neuter_bids),
         "text_used": text_used,
         "exec_used": exec_used,
         "data_grow": data_grow,

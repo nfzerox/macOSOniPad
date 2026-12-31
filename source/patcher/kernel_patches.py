@@ -1247,9 +1247,9 @@ def patch_plugin_hosts(fk: FilesetKernel, cave_dir: Path) -> None:
 
     src = cave_dir / "plugin_host_cave.c"
     code_budget, data_budget = 0x600, 0x70
-    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    bb = _cave_donor(fk)
     if bb is None or "__TEXT_EXEC" not in bb.segments:
-        raise LookupError("no AppleConvergedIPCBBControl to take the code")
+        raise LookupError("no kext to take the code")
     # Behind fdesc_cave, registered in _allocated_caves so that kextport skips these pages
     code_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x16000 + 15) & ~15
     fk._allocated_caves.append((code_va, code_va + code_budget))
@@ -1681,6 +1681,46 @@ def _find_kalloc_kfree_data(fk: FilesetKernel) -> tuple[int, int]:
     return kalloc_data_va, kf_hits[0]
 
 
+# Stock iPadOS kexts that drive the built-in cellular modem (Intel ICE19 on J418 and the other
+# A12Z cellular boards). AppleBasebandI19 matches the `baseband,i19` platform node and
+# AppleConvergedIPCBBControl carries the PCIe transport, the ICE control service, the PDP manager
+# and the cellular data plane.
+CELLULAR_KEXT_BIDS: tuple[str, str] = (
+    "com.apple.driver.AppleBasebandI19",
+    "com.apple.driver.AppleConvergedIPCBBControl",
+)
+# Stock kext whose __TEXT_EXEC hosts the fixed-offset caves. The default build never loads the
+# cellular control kext, so the caves live there. A cellular build keeps both modem kexts intact
+# and moves the caves into the Face ID SEP driver, which cannot start on an AP-only boot and is
+# removed by kextport.
+_DEFAULT_CAVE_DONOR_BID = "com.apple.driver.AppleConvergedIPCBBControl"
+_CELLULAR_CAVE_DONOR_BID = "com.apple.driver.ApplePearlSEPDriver"
+
+
+def cellular_enabled() -> bool:
+    """Opt-in (`MACOSONIPAD_CELLULAR=1`): keep the stock cellular modem kexts byte-identical."""
+    import os
+
+    return os.environ.get("MACOSONIPAD_CELLULAR", "0") == "1"
+
+
+def cave_donor_bid() -> str | None:
+    """Bundle ID of the kext that hosts the fixed-offset caves, or None for kernel slack only."""
+    import os
+
+    if not cellular_enabled():
+        return _DEFAULT_CAVE_DONOR_BID
+    # The Face ID driver is only dead code once kextport has removed it from the fileset.
+    if os.environ.get("MACOSONIPAD_KEXTPORT", "").strip() in ("", "0"):
+        return None
+    return _CELLULAR_CAVE_DONOR_BID
+
+
+def _cave_donor(fk: FilesetKernel):
+    bid = cave_donor_bid()
+    return fk.entries.get(bid) if bid else None
+
+
 def patch_amfi_xml_entitlements_cave(fk: FilesetKernel, cave_dir: Path) -> None:
     """Parse actual XML-only entitlements into CoreEntitlements DER in AMFI (1:1 macOS parity).
 
@@ -1789,7 +1829,7 @@ def patch_amfi_xml_entitlements_cave(fk: FilesetKernel, cave_dir: Path) -> None:
 
     xml_src = cave_dir / "xml_ent_cave.c"
     xml_budget = 0x1C00
-    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    bb = _cave_donor(fk)
     if bb is not None and "__TEXT_EXEC" in bb.segments:
         # Place at +0x5000 of zero-rdep AppleConvergedIPCBBControl (after +0x4000 arm64_emu_ext)
         # and register in _allocated_caves so kextport skips these pages cleanly.
@@ -2843,7 +2883,7 @@ def _install_fdesc_cave(
     src = cave_dir / "fdesc_cave.c"
     code_budget = 0x1000
     data_budget = 0x10
-    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    bb = _cave_donor(fk)
     if bb is not None and "__TEXT_EXEC" in bb.segments:
         # Place at +0x15000 of zero-rdep AppleConvergedIPCBBControl (behind arm64_emu_fhm_cave)
         # and register in _allocated_caves so kextport skips these pages cleanly.
@@ -3582,7 +3622,7 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         # In non-kextport mode (when legacy sandbox_ext_cave occupies 0xa20c5b0),
         # reclaim a 4 KiB-aligned exec slot from zero-rdep cellular baseband kext
         # AppleConvergedIPCBBControl (already reclaimed in kextport mode).
-        bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+        bb = _cave_donor(fk)
         if bb is None or "__TEXT_EXEC" not in bb.segments:
             raise
         bb_seg = bb.segments["__TEXT_EXEC"]
@@ -3593,7 +3633,7 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
                 code_va = cand
                 break
         if code_va is None:
-            raise RuntimeError(f"No free {code_budget:#x}-byte slot in AppleConvergedIPCBBControl for rosetta_cave")
+            raise RuntimeError(f"No free {code_budget:#x}-byte slot in the cave donor kext for rosetta_cave")
         fk._allocated_caves.append((code_va, code_va + code_budget))
         expected_code = None
     data_va = fk.allocate_data_cave(data_budget, align=16)
@@ -6584,7 +6624,7 @@ def patch_audit_and_csrctl_cave(
         sdev_va = fk.allocate_exec_cave(sdev_code_budget, align=16, near_va=code_va)
         sdev_expected_zero = True
     except RuntimeError:
-        bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+        bb = _cave_donor(fk)
         if bb is None or "__TEXT_EXEC" not in bb.segments:
             raise
         bb_seg = bb.segments["__TEXT_EXEC"]
@@ -6595,7 +6635,7 @@ def patch_audit_and_csrctl_cave(
                 sdev_va = cand
                 break
         if sdev_va is None:
-            raise RuntimeError(f"No free {sdev_code_budget:#x}-byte slot in AppleConvergedIPCBBControl for auditsessions_cave")
+            raise RuntimeError(f"No free {sdev_code_budget:#x}-byte slot in the cave donor kext for auditsessions_cave")
         fk._allocated_caves.append((sdev_va, sdev_va + sdev_code_budget))
         sdev_expected_zero = False
     sdev_data_va = fk.allocate_data_cave(sdev_data_budget, align=16)
@@ -7019,7 +7059,7 @@ def patch_audit_and_csrctl_cave(
     #    + companion caves (FEAT_FRINTTS, FEAT_SHA512, FEAT_FHM) + rate-limited UART logger
     ext_src = cave_src.parent / "arm64_emu_ext_cave.c"
     ext_budget = 0x1000
-    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    bb = _cave_donor(fk)
     if bb is not None and "__TEXT_EXEC" in bb.segments:
         # Place at +0x4000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
         # (416 KiB ROX; +0x100 rosetta, +0x1000 sysv_shm, +0x2000 arm64_emu_fhm + DotProd,
@@ -12575,7 +12615,7 @@ def patch_nullfs_and_nvram_boot_args(fk: FilesetKernel, cave_dir: Path) -> None:
 
     # 6. Allocate cave slot (at +0xA000 of zero-rdep AppleConvergedIPCBBControl, or kernel slack).
     cave_budget = 0x1000
-    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    bb = _cave_donor(fk)
     if bb is not None and "__TEXT_EXEC" in bb.segments:
         cave_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0xA000 + 15) & ~15
         fk._allocated_caves.append((cave_va, cave_va + cave_budget))
@@ -13547,7 +13587,7 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
     if (apfs_ioctl_sub & 0xFFC003FF) != 0xD10003FF:
         raise RuntimeError(f"Expected sub sp, sp, #imm at {apfs_ioctl_hook_va + 4:#x}, got {apfs_ioctl_sub:#x}")
     apfs_ioctl_stack_imm = (apfs_ioctl_sub >> 10) & 0xFFF
-    bb_volfs = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    bb_volfs = _cave_donor(fk)
     if bb_volfs is not None and "__TEXT_EXEC" in bb_volfs.segments:
         # Place at +0x3000 of zero-rdep AppleConvergedIPCBBControl (after
         # arm64_emu_fhm_cave at +0x2000..+0x2b00), freeing com.apple.kernel slack
@@ -14303,7 +14343,7 @@ def patch_sysv_sem(
     sem_src = cave_dir / "sysv_sem_cave.c"
     code_budget = 0xD00
     data_budget = 0x20
-    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    bb = _cave_donor(fk)
     if bb is not None and "__TEXT_EXEC" in bb.segments:
         # Place at +0x2000 of zero-rdep AppleConvergedIPCBBControl (between sysv_shm_cave and volfs_cave)
         # and register in _allocated_caves so kextport skips these pages cleanly.
@@ -14400,7 +14440,7 @@ def patch_sysv_shm(fk: FilesetKernel, tbl_va: int, sc_map: dict[int, int], cave_
         # Place at +0x2000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
         # (416 KiB ROX; +0x100..+0x1fff holds rosetta_cave) and register in _allocated_caves
         # so kextport skips these pages cleanly.
-        bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+        bb = _cave_donor(fk)
         if bb is None or "__TEXT_EXEC" not in bb.segments:
             raise
         bb_seg = bb.segments["__TEXT_EXEC"]
@@ -14411,7 +14451,7 @@ def patch_sysv_shm(fk: FilesetKernel, tbl_va: int, sc_map: dict[int, int], cave_
                 code_va = cand
                 break
         if code_va is None:
-            raise RuntimeError(f"No free {code_budget:#x}-byte slot in AppleConvergedIPCBBControl for sysv_shm_cave")
+            raise RuntimeError(f"No free {code_budget:#x}-byte slot in the cave donor kext for sysv_shm_cave")
         fk._allocated_caves.append((code_va, code_va + code_budget))
         expected_code = None
 
@@ -14919,8 +14959,12 @@ def patch_debug_hotreload(
     #    in unused cellular baseband kexts (skipped by kextport.py via fk._allocated_caves),
     #    plus 64 B in __DATA for cached PPL-PTE window state + spinlock.
     def _alloc_reclaim_exec(size: int, align: int) -> int:
-        for bid in ("com.apple.driver.AppleBasebandI19", "com.apple.driver.AppleConvergedIPCBBControl"):
-            ent = fk.entries.get(bid)
+        donors = (
+            (_cave_donor(fk),)
+            if cellular_enabled()
+            else (fk.entries.get(CELLULAR_KEXT_BIDS[0]), _cave_donor(fk))
+        )
+        for ent in donors:
             if ent is None or "__TEXT_EXEC" not in ent.segments:
                 continue
             seg = ent.segments["__TEXT_EXEC"]
@@ -15468,6 +15512,10 @@ def _apply_all_kernel_patches_inner(
             if kextport_env == "1"
             else [n.strip() for n in kextport_env.split(",") if n.strip()]
         )
+        if cellular_enabled() and kextport_env == "1":
+            # Both modem kexts stay in place, so the default pack is 316 KiB short of executable
+            # space. The SMB client is the single kext that covers the gap.
+            kp_names.remove("smbfs")
     port_sandbox = "Sandbox" in kp_names
     port_quarantine = "Quarantine" in kp_names
     port_vpks = "AppleVPKeyStore" in kp_names
@@ -15547,7 +15595,14 @@ def _apply_all_kernel_patches_inner(
         sym_p = resolve_symmap_path(fk.source_path)
         if os.environ.get("MACOSONIPAD_SPEAKER_AMPS", "1") != "1":
             donor_kc = None
-        kp_res = port_kexts(fk, kp_names, symmap_path=sym_p, verbose=True, donor_kc=donor_kc)
+        donor_bid = cave_donor_bid()
+        keep_bids = frozenset(CELLULAR_KEXT_BIDS) if cellular_enabled() else frozenset()
+        kp_res = port_kexts(
+            fk, kp_names, symmap_path=sym_p, verbose=True, donor_kc=donor_kc, preserve_bids=keep_bids
+        )
+        if keep_bids and donor_bid not in kp_res["removed"]:
+            # The caves above were written over this kext's code, so it must not stay registered.
+            raise RuntimeError(f"Cellular build left the cave donor {donor_bid} in the fileset")
         kp_ver = verify_kextport(fk, kp_res["ported"])
         print(
             f"  kextport: {kp_res['ported']} "

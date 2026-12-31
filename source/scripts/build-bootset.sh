@@ -23,6 +23,14 @@ fi
 [ -n "$_ENV_BOOT_ARGS" ] && BOOT_ARGS="$_ENV_BOOT_ARGS"
 export SYSTEM_SPEC DATA_SPEC PREBOOT_SPEC VM_SPEC
 
+if [ -z "${MACOSONIPAD_CELLULAR:-}" ]; then
+    case "${BOARD:-}" in
+        j418|j421) MACOSONIPAD_CELLULAR="1" ;;
+        *) MACOSONIPAD_CELLULAR="0" ;;
+    esac
+fi
+export MACOSONIPAD_CELLULAR
+
 NAME="${1:-${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}}"
 OUT="$REPO/out/boot/$NAME"
 mkdir -p "$OUT"
@@ -43,6 +51,9 @@ if [ -d "$REPO/rotation_control" ]; then
 fi
 if [ -d "$REPO/flashlight_control" ]; then
     make -C "$REPO/flashlight_control" all >/dev/null
+fi
+if [ "$MACOSONIPAD_CELLULAR" = "1" ]; then
+    make -C "$REPO/shims" j418-cellular >/dev/null
 fi
 
 echo "[2/5] Patching iBSS, iBEC, DeviceTree, TrustCache v2, and KernelCache..."
@@ -153,6 +164,15 @@ for opt_bin in (
 ):
     if opt_bin.is_file():
         extras.append(opt_bin)
+if os.environ.get("MACOSONIPAD_CELLULAR", "0") == "1":
+    for cell_bin in (
+        repo / "out/shims/basebandd",
+        repo / "out/shims/j418_gestalt_shim.dylib",
+        repo / "out/shims/Cellular Data.app/Contents/MacOS/CellularControl",
+        repo / "out/shims/Cellular Data.app/Contents/PlugIns/CellularControlWidget.appex/Contents/MacOS/CellularControlWidget",
+    ):
+        if cell_bin.is_file():
+            extras.append(cell_bin)
 transplanted_dir = scratch_dir / "transplanted"
 if transplanted_dir.is_dir():
     for p in sorted(transplanted_dir.iterdir()):

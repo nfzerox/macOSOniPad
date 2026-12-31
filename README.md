@@ -29,7 +29,7 @@ As of right now, iPad Pro (A12Z, A12X) boots to a responsive macOS desktop with 
 - Display and power: Hardware accelerated Metal and OpenGL, Liquid Glass, 120 Hz ProMotion, auto rotation with Rotation Lock in Control Center, brightness, battery status, sleep, and wake
 - Input: multi-touch (matches MacBook Pro with PROLED XDR Display), on screen virtual keyboard, Apple Pencil (2nd generation and USB-C), Magic Keyboard with trackpad, Logitech Combo Touch, and hardware buttons
 - Media: quad speakers with orientation-aware stereo, microphone, front and rear cameras, flashlight, as well as hardware H.264 and HEVC video encode and decode
-- Connectivity and storage: Wi-Fi, Bluetooth, AirDrop, AirPlay, SMB file sharing, USB-C peripherals, external drives, and external displays up to 5K
+- Connectivity and storage: Wi-Fi, built-in LTE cellular data (on A12Z cellular models with Network pane, Control Center toggle, and menu bar signal indicator), Bluetooth, AirDrop, AirPlay, SMB file sharing (not in cellular builds), USB-C peripherals, external drives, and external displays up to 5K
 
 ### Can I use another RP2350 board instead of Waveshare RP2350-USB-A?
 
