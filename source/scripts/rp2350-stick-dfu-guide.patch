@@ -346,7 +346,7 @@
  
  // A failed attempt: with PD, start over with a fresh DFU. Without, or when
  // out of tries, show the phone to the computer like the plain passthrough.
-@@ -349,17 +395,58 @@
+@@ -349,17 +395,90 @@
              extern volatile uint16_t stick_last_vid, stick_last_pid;
              extern volatile bool stick_last_pwnd;
              if (stick_last_vid == 0x05AC && stick_last_pid == 0x1227 && stick_last_pwnd) {
@@ -371,11 +371,11 @@
 +             * BUG 4: a booted non-DFU, non-Recovery OS (iPadOS/macOS, or any
 +             * foreign device) is on the bus. Never hammer a live OS USB stack
 +             * with a bus reset every 500 ms (it wedges iPadOS/macOS USB). Drop
-+             * the guide, then wait passively -- SOF only, ZERO Core 1 parks, ZERO
-+             * bus resets -- until the iPad powers down for button-DFU or is
-+             * unplugged, then cold-reboot so PIO-USB comes up 100% cold & pristine
-+             * when SecureROM DFU enumerates (the ~2 s startup delay finishes well
-+             * before manual button-DFU attaches).
++             * the guide, then probe liveness passively -- SOF only, ZERO Core 1
++             * parks, ZERO bus resets -- until the iPad powers down for button-DFU
++             * or is unplugged, then cold-reboot so PIO-USB comes up 100% cold &
++             * pristine when SecureROM DFU enumerates (the ~2 s startup delay
++             * finishes well before manual button-DFU attaches).
 +             */
 +            bool recovery = stick_last_vid == 0x05AC &&
 +                (stick_last_pid & 0xfff0) == 0x1280;
@@ -383,8 +383,28 @@
 +                !(stick_last_vid == 0x05AC && stick_last_pid == 0x1227) && !recovery;
 +            if (booted_os) {
 +                led_guide_failed();                 // in case the guide was running
-+                while (usb_bus_is_connected())
-+                    sleep_ms(200);                  // passive: no reset, no Core 1 park
++                /*
++                 * R13 hardening: on a stock Waveshare RP2350-USB-A the onboard
++                 * 1.5 kOhm D+ pull-up (R13) holds the bus at PORT_PIN_FS_IDLE, so
++                 * usb_bus_is_connected() never drops even after the iPad is
++                 * unplugged or powered down -- the old `while (connected)` wait
++                 * would then loop forever. Probe liveness with a harmless, non-
++                 * destructive device_identify() (GET_DESCRIPTOR(DEVICE) on EP0,
++                 * 100 ms, ZERO bus resets) every 500 ms: SOF keeps a live OS awake
++                 * (no suspend) and address 0 stays valid (no SET_ADDRESS was sent).
++                 * Reboot the moment the bus truly drops, or after 2 consecutive
++                 * no-answer misses (~1.0 s -- the cold reboot finishes before
++                 * button-DFU attaches at ~5-8 s).
++                 */
++                int misses = 0;
++                while (usb_bus_is_connected() && misses < 2) {
++                    uint16_t cpid;
++                    bool pwnd;
++                    device_identify(&cpid, &pwnd);  // no bus reset; sets stick_last_vid
++                    misses = stick_last_vid == 0 ? misses + 1 : 0;
++                    if (misses < 2)
++                        sleep_ms(500);
++                }
 +                watchdog_reboot(0, SRAM_END, 1);
 +                while (1) {}
              }
@@ -394,24 +414,36 @@
 +                led_guide_rebooted(boot_reboot_recovery());
 +            /*
 +             * BOOT held 3 s toggles Stick <-> Dev mode. Sampling BOOTSEL parks
-+             * Core 1, so only do it when that is safe: a Recovery-mode iPad (PR
-+             * #44 guide), or nothing attached -- re-checked right before each
-+             * sample so a cable plugged in mid-wait never parks Core 1. Coarse
-+             * 2x250 ms when idle, finer 3x50 ms while the guide runs.
++             * Core 1, so keep parks rare. While the guide runs, sample finely
++             * (3x50 ms). Otherwise sample just once per 500 ms loop: for a
++             * Recovery-mode iPad (PR #44 guide, green blip), or when nothing
++             * answered EP0 (stick_last_vid == 0). Do NOT gate the idle sample on
++             * !usb_bus_is_connected(): R13 pins the bus "connected" on a stock
++             * board, so that gate would never let an unplugged board toggle mode.
++             * One ~30 us park per 500 ms is 10x fewer parks than the old 10x loop.
 +             */
-+            int slices = led_guide_step() >= 0 ? 3 : 2;
-+            int slice_ms = led_guide_step() >= 0 ? 50 : 250;
-+            for (int sl = 0; sl < slices; sl++) {
-+                if (recovery && sl < 3)
++            if (led_guide_step() >= 0) {
++                for (int sl = 0; sl < 3; sl++) {
 +                    led_seen_blip(sl < 2, true);
-+                if (recovery || (stick_last_vid == 0 && !usb_bus_is_connected()))
 +                    poll_boot_button(true);
-+                sleep_ms(slice_ms);
++                    sleep_ms(50);
++                }
++            } else if (recovery) {
++                led_seen_blip(true, true);
++                sleep_ms(100);
++                led_seen_blip(false, true);
++                poll_boot_button(true);
++                sleep_ms(400);
++            } else if (stick_last_vid == 0) {
++                poll_boot_button(true);
++                sleep_ms(CONNECTION_FAIL_SLEEP_MS);
++            } else {
++                sleep_ms(CONNECTION_FAIL_SLEEP_MS);
 +            }
              usb_bus_reset_open_ep0();
              continue;
          }
-@@ -386,8 +473,12 @@
+@@ -386,8 +505,12 @@
  #endif
  #if USBLITER8_STICK
      if (!dev_passthrough_mode && stick_have_images)
@@ -424,7 +456,7 @@
  #if USBLITER8_PASSTHROUGH
      led_set_state(LED_STATE_SUCCESS);
      go_passthrough();
-@@ -518,6 +609,11 @@
+@@ -518,6 +641,11 @@
          watchdog_hw->scratch[0] = 0;
          bool ours = (st & 0xffffff00u) == STICK_MAGIC;
          stick_try = ours ? (st & 0x0f) : 0;
@@ -436,7 +468,7 @@
          printf("STICK: images %s, attempt %lu, phase %s\n", stick_have_images ? "ok" : "MISSING",
                 (unsigned long)stick_try + 1,
                 ours && (st & STICK_PHASE_EXPLOIT) ? "exploit" : "start");
-@@ -544,10 +640,11 @@
+@@ -544,10 +672,11 @@
  #endif
  
      // this delay being long enough, seems to have
