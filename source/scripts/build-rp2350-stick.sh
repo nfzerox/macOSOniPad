@@ -861,6 +861,10 @@ echo "[*] Added the LED guide for button DFU"
 BOARD="$BOARD" MACOSONIPAD_ACE_WAKE="${MACOSONIPAD_ACE_WAKE:-auto}" \
     "$PYTHON" "$REPO/tools/usbliter8_ace_wake.py" "$WORK_SRC"
 
+# 3f. Waveshare RP2350-USB-A/C: zero-XIP-shift white-LED REPLUG wrapper (VBUS+CC cycle after Stage 1)
+RP2350_BOARD="$RP2350_BOARD" MACOSONIPAD_STICK_REPLUG_WRAP="${MACOSONIPAD_STICK_REPLUG_WRAP:-auto}" \
+    "$PYTHON" "$REPO/tools/rp2350_replug_hook.py" "$WORK_SRC" usbliter8
+
 # 4. Locate Pico SDK 2.2.0, pinned Arm GNU Toolchain 15.2.rel1, and xz
 command -v xz >/dev/null 2>&1 || {
     echo "Error: 'xz' is required to compress iBSS-stick for RP2350 flash (install with: brew install xz)" >&2
