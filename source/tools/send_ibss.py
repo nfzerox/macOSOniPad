@@ -20,7 +20,7 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def is_a12x_serial(serial: str) -> bool:
+def expects_ace_wake(serial: str) -> bool:
     m_cpid = re.search(r"CPID:([0-9A-Fa-f]+)", serial)
     m_bdid = re.search(r"BDID:([0-9A-Fa-f]+)", serial)
     if not (m_cpid and m_bdid):
@@ -31,7 +31,7 @@ def is_a12x_serial(serial: str) -> bool:
     try:
         from patcher.boards import detect_board_by_ids
 
-        return detect_board_by_ids(m_cpid.group(1), m_bdid.group(1)).soc == "A12X"
+        return detect_board_by_ids(m_cpid.group(1), m_bdid.group(1)).soc in ("A12X", "A12Z")
     except Exception:
         return False
 
@@ -73,9 +73,9 @@ def wait_pwned(timeout: float):
                 state = "not woken" if n == "-" else f"answered addr {n}/8, reg {m}/8 (levels={x})"
                 hint = ", the iPad will probably not charge in macOS" if n in "-0" else ""
                 log(f"USB-C controller: {state}{hint}")
-            elif is_a12x_serial(s):
+            elif expects_ace_wake(s):
                 log(
-                    "USB-C controller: RP2350 firmware does not include A12X ace_wake; "
+                    "USB-C controller: RP2350 firmware does not include A12X/A12Z ace_wake; "
                     "the iPad will not charge in macOS (rebuild & reflash via ./start.sh flash-rp2350)"
                 )
             if d.speed == usb.util.SPEED_HIGH:
