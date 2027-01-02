@@ -198,9 +198,31 @@ new_rec = """    bool sent_any = false;
             sleep_ms(300);
     }
     if (!sent_any) {
-        // macOSOniPad NVMe fsboot mode: iBSS-stick redirects Recovery 'bootx' to do_fsboot
-        INFO("triggering NVMe fsboot via bootx");
-        ctrl(b, 0x40, 1, 0, 0, "bootx", 6, 2000);
+        // macOSOniPad NVMe fsboot mode: iBSS-stick redirects Recovery 'bootx' to do_fsboot.
+        //
+        // BUG 1 (XIP "bootx" corruption): the command string MUST live in SRAM (.data,
+        // non-const), never an XIP flash literal. PIO-USB bit-bangs EP0 at 12 Mbps
+        // (83 ns/bit) from inside the host IRQ; an XIP cache miss while fetching a flash
+        // literal stalls the bit-banger and corrupts the DATA1 payload, so iBSS never
+        // sees a clean "bootx".
+        static uint8_t cmd_bootx[6] = {'b', 'o', 'o', 't', 'x', 0};
+        // BUG 2 (nvme0 settle + SET_INTERFACE): Recovery USB enumerates before iBoot has
+        // finished registering nvme0, and libirecovery issues SET_INTERFACE(0, 0) before
+        // the vendor EP0 bootx. Let nvme0 settle, select interface 0 / alt 0, then send
+        // the SRAM bootx with a generous 5 s timeout.
+        INFO("NVMe fsboot: settle nvme0, SET_INTERFACE(0,0), then bootx");
+        sleep_ms(1200);
+        ctrl(b, 0x01, 11, 0, 0, NULL, 0, 500);   // SET_INTERFACE(iface=0, alt=0)
+        ctrl(b, 0x40, 1, 0, 0, cmd_bootx, sizeof(cmd_bootx), 5000);
+        // BUG 3 (bus reset mid-NVMe-load): iBSS-stick now streams ~46 MB off NVMe. Do NOT
+        // let stick_boot() tear PIO-USB down — hold the bus passively (SOF only, ZERO bus
+        // resets) until iBoot drops D+ in quiesce_and_jump -> XNU, or up to 30 s.
+        led_set_state(LED_STATE_SUCCESS);
+        for (int w = 0; w < 300; w++) {
+            sleep_ms(100);
+            if (w >= 25 && !b->root->connected)
+                break;
+        }
     }
     return 0;"""
 assert old_rec in bsrc, "Could not match recovery_boot loop in boot.c"
@@ -236,6 +258,7 @@ typedef struct {
 
 static bool dev_passthrough_mode = false;
 extern void usb_bus_ram_exec(void (*fn)(void *), void *arg);
+extern bool usb_bus_is_connected(void);   /* BUG 4: lock-free root-port attach probe */
 
 static bool read_persisted_passthrough_mode(void) {
     const dual_mode_cfg_t *cfg = (const dual_mode_cfg_t *)(XIP_BASE + DUAL_MODE_FLASH_OFFSET);
@@ -347,6 +370,31 @@ static void go_status(void) {
 }"""
 assert old_status in msrc, "Could not match go_status in main.c"
 msrc = msrc.replace(old_status, new_status, 1)
+
+# 3c-1. BUG 3 (go_passthrough() bus reset mid-NVMe-load): stick_boot() must NOT call
+#       go_passthrough() after boot_run() returns. boot_run() -> recovery_boot() now holds
+#       PIO-USB open with SOF only (zero bus resets) until iBoot drops D+ and jumps to XNU,
+#       so macOS already owns the iPad. Tearing PIO-USB down via go_passthrough() here would
+#       reset the bus mid kernel-load. Cold-reboot the stick back to armed Amber Stick idle.
+#       (stick_boot() only runs in Stick Mode; Dev Passthrough Mode reaches go_passthrough()
+#       on its own paths, left unchanged.)
+old_stick_boot = """    if (rc)
+        stick_failed("boot images", true);
+    led_set_state(LED_STATE_SUCCESS);
+    go_passthrough();
+}"""
+new_stick_boot = """    if (rc)
+        stick_failed("boot images", true);
+    // macOS now owns the iPad: boot_run() held the bus (SOF only) until the hand-over
+    // to XNU, so do NOT go_passthrough() (that resets PIO-USB mid kernel-load). Cold-
+    // reboot cleanly back to armed Amber Stick idle.
+    led_set_state(LED_STATE_SUCCESS);
+    sleep_ms(500);
+    watchdog_reboot(0, SRAM_END, 1);
+    while (1) {}
+}"""
+assert old_stick_boot in msrc, "Could not match stick_boot tail in main.c"
+msrc = msrc.replace(old_stick_boot, new_stick_boot, 1)
 
 # 3c-2. Keep listening in do_auto() for both modes; poll BOOT button while idle to toggle & persist mode.
 old_auto_ret2 = """        if (ret == -2) {
@@ -523,6 +571,14 @@ void usb_bus_ram_exec(void (*fn)(void *), void *arg) {
     restore_interrupts(irq);
     core1_park_req = false;
     (void)multicore_fifo_pop_blocking();
+}
+
+// BUG 4: cheap, lock-free view of the PIO-USB root connection, safe to poll from
+// core0 while core1's usb_task is idle. gBus.root is set once in bus_init() and
+// root->connected is a volatile bool maintained by the PIO-USB host SOF IRQ on
+// core1, so it tracks attach/detach even with no bus reset and no core1 park.
+bool usb_bus_is_connected(void) {
+    return gBus.root && gBus.root->connected;
 }"""
 assert old_usb_end in usrc, "Could not match usb_bus_start in usb.c"
 usb_p.write_text(usrc.replace(old_usb_end, new_usb_end, 1))
@@ -804,6 +860,10 @@ echo "[*] Added the LED guide for button DFU"
 # 3e. A12X: wake the USB-C controller while the ROM starts again, otherwise it hangs and the iPad cannot charge
 BOARD="$BOARD" MACOSONIPAD_ACE_WAKE="${MACOSONIPAD_ACE_WAKE:-auto}" \
     "$PYTHON" "$REPO/tools/usbliter8_ace_wake.py" "$WORK_SRC"
+
+# 3f. Waveshare RP2350-USB-A/C: zero-XIP-shift white-LED REPLUG wrapper (VBUS+CC cycle after Stage 1)
+RP2350_BOARD="$RP2350_BOARD" MACOSONIPAD_STICK_REPLUG_WRAP="${MACOSONIPAD_STICK_REPLUG_WRAP:-auto}" \
+    "$PYTHON" "$REPO/tools/rp2350_replug_hook.py" "$WORK_SRC" usbliter8
 
 # 4. Locate Pico SDK 2.2.0, pinned Arm GNU Toolchain 15.2.rel1, and xz
 command -v xz >/dev/null 2>&1 || {
