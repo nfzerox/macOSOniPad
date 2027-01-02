@@ -67,10 +67,10 @@ def wait_pwned(timeout: float):
         if d is not None:
             speed_name = "HS (USB 2.0)" if d.speed == usb.util.SPEED_HIGH else "FS (USB 1.1)"
             log(f"pwned DFU ({speed_name}): {s.split(' ECID')[0]} ... PWND")
-            ace = re.search(r" ACE:(\S)(\S)", s)  # rp2350/ace_wake.S
+            ace = re.search(r" ACE:(\S)(\S)(\S)", s)  # rp2350/ace_wake.S (n=addr ACK, m=reg ACK, x=GPIO levels)
             if ace:
-                n = ace[2]  # how many of 8 calls were answered, "-" = there was no room for the wake routine
-                state = "not woken" if n == "-" else f"answered {n} of 8 times in the second start of the ROM"
+                n, m, x = ace[1], ace[2], ace[3]
+                state = "not woken" if n == "-" else f"answered addr {n}/8, reg {m}/8 (levels={x})"
                 hint = ", the iPad will probably not charge in macOS" if n in "-0" else ""
                 log(f"USB-C controller: {state}{hint}")
             elif is_a12x_serial(s):
