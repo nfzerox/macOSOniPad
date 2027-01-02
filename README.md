@@ -65,7 +65,7 @@ GPU performance is nearly identical between macOS and iPadOS (Geekbench Metal 16
 
 ### How is the battery life?
 
-Battery life on macOS is similar to iPadOS, only sleep uses a bit more. With a new 11" battery (28.65 Wh), macOS delivers about 15 h of video or almost 3 days of sleep. macOS battery life measured iPad Pro 11-inch [A12Z), iPadOS battery life numbers are from Notebookcheck.
+Battery life on macOS is similar to iPadOS, only sleep uses a bit more. With a new 11" battery (28.65 Wh), macOS delivers about 15 h of video or almost 3 days of sleep. macOS battery life measured iPad Pro 11-inch (A12Z), iPadOS battery life numbers are from Notebookcheck.
 
 | State | macOS | iPadOS |
 | :--- | :--- | :--- |
