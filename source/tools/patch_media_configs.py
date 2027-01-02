@@ -560,7 +560,8 @@ def stage_camera(
             buf = bytearray(thin.read_bytes())
             # Dynamically locate `cmp w0, #0x9; b.gt <target>` following the
             # "FigCapturePlatformIdentifier" dlsym/blraaz call in the arm64e slice.
-            dis = subprocess.check_output(["otool", "-tV", str(thin)], text=True).splitlines()
+            otool_bin = "/usr/bin/otool" if Path("/usr/bin/otool").is_file() else "otool"
+            dis = subprocess.check_output([otool_bin, "-tV", str(thin)], text=True).splitlines()
             patch_va: int | None = None
             seen_fig = False
             for idx, line in enumerate(dis):

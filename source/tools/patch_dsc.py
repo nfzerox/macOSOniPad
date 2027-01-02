@@ -230,6 +230,11 @@ def _locate_va(subcaches, va: int) -> tuple[Path, int]:
     raise LookupError(f"VA {va:#x} not found in any staged subcache")
 
 
+def _otool_bin() -> str:
+    """Prefer Apple's /usr/bin/otool so Conda/older cctools on PATH cannot break arm64e disassembly."""
+    return "/usr/bin/otool" if Path("/usr/bin/otool").is_file() else "otool"
+
+
 def _disasm_dsc_image(ref_dsc: Path, image_path: str, ipsw_bin: str) -> dict[str, list[tuple[int, str]]]:
     tmp = Path(tempfile.mkdtemp(prefix="macosonipad_pdsc_"))
     try:
@@ -240,7 +245,7 @@ def _disasm_dsc_image(ref_dsc: Path, image_path: str, ipsw_bin: str) -> dict[str
             stderr=subprocess.DEVNULL,
         )
         extracted = tmp / Path(image_path).name
-        out = subprocess.check_output(["otool", "-tv", str(extracted)], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output([_otool_bin(), "-tv", str(extracted)], text=True, stderr=subprocess.DEVNULL)
         funcs: dict[str, list[tuple[int, str]]] = {}
         cur: str | None = None
         for line in out.splitlines():
@@ -274,7 +279,7 @@ def _disasm_dsc_func(ref_dsc: Path, image_path: str, symbol: str, ipsw_bin: str)
         )
         extracted = tmp / Path(image_path).name
         proc = subprocess.Popen(
-            ["otool", "-tV", "-p", symbol, str(extracted)],
+            [_otool_bin(), "-tV", "-p", symbol, str(extracted)],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
