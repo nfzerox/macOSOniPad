@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <spawn.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +37,21 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/attr.h>
+#include <sys/xattr.h>
+
+#ifndef UF_COMPRESSED
+#define UF_COMPRESSED 0x00000020u
+#endif
+#define DECMPFS_MAGIC      0x636d7066u
+#define DECMPFS_MAX_INLINE 3802u
+#define PAX_META_MAX_BYTES (4u * 1024u * 1024u)
+
+#define DECMPFS_SEEN_VER   0x01u
+#define DECMPFS_SEEN_MODE  0x02u
+#define DECMPFS_SEEN_HDR   0x04u
+#define DECMPFS_SEEN_LSIZE 0x08u
+#define DECMPFS_SEEN_BAD   0x10u
 #include <unistd.h>
 
 extern char **environ;
@@ -370,7 +386,189 @@ static void untar_failed(uint64_t *failed, char *first, size_t first_len, const 
     if ((*failed)++ == 0) snprintf(first, first_len, "%s: %s", path, strerror(err));
 }
 
-static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static int hex_decode_16(const char *hex, size_t len, uint8_t out[16]) {
+    if (len != 32) return -1;
+    for (size_t i = 0; i < 16; i++) {
+        int hi = hex_nibble(hex[2 * i]);
+        int lo = hex_nibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+static int parse_strict_u64(const char *s, size_t len, uint64_t *out) {
+    if (len == 0 || len > 20) return -1;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return -1;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return 0;
+}
+
+static int decmpfs_check_readback(const char *path, const uint8_t *want, size_t want_len) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    if ((st.st_flags & UF_COMPRESSED) == 0 || (uint64_t)st.st_size != (uint64_t)want_len) {
+        errno = EIO;
+        return -1;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    uint8_t got[128];
+    ssize_t n = read(fd, got, sizeof(got));
+    int rerr = errno;
+    close(fd);
+    if (n != (ssize_t)want_len || memcmp(got, want, want_len) != 0) {
+        errno = (n < 0) ? rerr : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+/* Verify that the active APFS kernel & target mount support both inline (type 7)
+ * and resource-fork (type 8) LZVN decmpfs creation and transparent readback. */
+#define TAR_MAX_ENTRY_SIZE ((uint64_t)INT64_MAX)
+
+static int get_vol_uuid(const char *mnt, uint8_t uuid_out[16]) {
+    if (!mnt || mnt[0] != '/' || mnt[1] == '\0') return -1;
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.volattr = ATTR_VOL_INFO | ATTR_VOL_UUID;
+    struct { uint32_t len; uint8_t uuid[16]; } vbuf;
+    memset(&vbuf, 0, sizeof(vbuf));
+    if (getattrlist(mnt, &al, &vbuf, sizeof(vbuf), 0) != 0 || vbuf.len < sizeof(vbuf)) return -1;
+    static const uint8_t zero_uuid[16] = {0};
+    if (memcmp(vbuf.uuid, zero_uuid, 16) == 0) return -1;
+    memcpy(uuid_out, vbuf.uuid, 16);
+    return 0;
+}
+
+static int check_fchown(int fd, uid_t uid, gid_t gid) {
+    if (fchown(fd, uid, gid) == 0) return 0;
+    int err = errno;
+    if (err == EPERM) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_uid == uid && st.st_gid == gid) return 0;
+    }
+    return err;
+}
+
+static int handle_probe_decmpfs(int cfd, const char *mnt, uint8_t uuid_out[16]) {
+    static unsigned int probe_seq = 0;
+    static const uint8_t lzvn64[13] = {
+        0x68, 0x01, 0x41, 0xf0, 0x27, 0x06, 0, 0, 0, 0, 0, 0, 0
+    };
+    if (!mnt || mnt[0] != '/' || mnt[1] == '\0') {
+        send_str(cfd, "ERR DECMPFS mount path must be a non-root absolute path\n");
+        return -1;
+    }
+    uint8_t want[64];
+    memset(want, 'A', sizeof(want));
+
+    unsigned int seq = ++probe_seq;
+    int pid = (int)getpid();
+    char p7[2560], p8[2560], p8r[2580];
+    int n7 = snprintf(p7, sizeof(p7), "%s/.macosonipad_decmpfs_probe_%d_%u_7", mnt, pid, seq);
+    int n8 = snprintf(p8, sizeof(p8), "%s/.macosonipad_decmpfs_probe_%d_%u_8", mnt, pid, seq);
+    int n8r = snprintf(p8r, sizeof(p8r), "%s/.macosonipad_decmpfs_probe_%d_%u_8/..namedfork/rsrc", mnt, pid, seq);
+    if (n7 <= 0 || (size_t)n7 >= sizeof(p7) || n8 <= 0 || (size_t)n8 >= sizeof(p8) ||
+        n8r <= 0 || (size_t)n8r >= sizeof(p8r)) {
+        send_str(cfd, "ERR DECMPFS mount path too long\n");
+        return -1;
+    }
+
+    uint32_t magic = DECMPFS_MAGIC;
+    uint64_t lsize = sizeof(want);
+    char msg[256];
+
+    /* 1. Inline LZVN type 7 */
+    uint8_t attr7[16 + sizeof(lzvn64)];
+    uint32_t t7 = 7u;
+    memcpy(attr7 + 0, &magic, 4);
+    memcpy(attr7 + 4, &t7, 4);
+    memcpy(attr7 + 8, &lsize, 8);
+    memcpy(attr7 + 16, lzvn64, sizeof(lzvn64));
+
+    int fd = open(p7, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        snprintf(msg, sizeof(msg), "ERR DECMPFS open(t7): %s\n", strerror(errno));
+        send_str(cfd, msg);
+        return -1;
+    }
+    int err = 0;
+    if (fsetxattr(fd, "com.apple.decmpfs", attr7, sizeof(attr7), 0, 0) != 0) err = errno;
+    if (!err && fchflags(fd, UF_COMPRESSED) != 0) err = errno;
+    if (close(fd) != 0 && !err) err = errno;
+    if (!err && decmpfs_check_readback(p7, want, sizeof(want)) != 0) err = errno;
+    if (unlink(p7) != 0 && !err) err = errno;
+    if (err) {
+        snprintf(msg, sizeof(msg), "ERR DECMPFS inline(t7): %s\n", strerror(err));
+        send_str(cfd, msg);
+        return -1;
+    }
+
+    /* 2. Resource-fork LZVN type 8 */
+    uint8_t attr8[16];
+    uint32_t t8 = 8u;
+    memcpy(attr8 + 0, &magic, 4);
+    memcpy(attr8 + 4, &t8, 4);
+    memcpy(attr8 + 8, &lsize, 8);
+
+    uint8_t rf8[8 + sizeof(lzvn64)];
+    uint32_t off0 = 8u, off1 = (uint32_t)(8u + sizeof(lzvn64));
+    memcpy(rf8 + 0, &off0, 4);
+    memcpy(rf8 + 4, &off1, 4);
+    memcpy(rf8 + 8, lzvn64, sizeof(lzvn64));
+
+    fd = open(p8, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        snprintf(msg, sizeof(msg), "ERR DECMPFS open(t8): %s\n", strerror(errno));
+        send_str(cfd, msg);
+        return -1;
+    }
+    int rfd = open(p8r, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (rfd < 0) {
+        err = errno;
+        close(fd);
+        (void)unlink(p8);
+        snprintf(msg, sizeof(msg), "ERR DECMPFS open(rsrc): %s\n", strerror(err));
+        send_str(cfd, msg);
+        return -1;
+    }
+    if (write_all(rfd, rf8, sizeof(rf8)) < 0) err = errno;
+    if (close(rfd) != 0 && !err) err = errno;
+    if (!err && fsetxattr(fd, "com.apple.decmpfs", attr8, sizeof(attr8), 0, 0) != 0) err = errno;
+    if (!err && fchflags(fd, UF_COMPRESSED) != 0) err = errno;
+    if (close(fd) != 0 && !err) err = errno;
+    if (!err && decmpfs_check_readback(p8, want, sizeof(want)) != 0) err = errno;
+    if (unlink(p8) != 0 && !err) err = errno;
+    if (err) {
+        snprintf(msg, sizeof(msg), "ERR DECMPFS rsrc(t8): %s\n", strerror(err));
+        send_str(cfd, msg);
+        return -1;
+    }
+    if (get_vol_uuid(mnt, uuid_out) != 0) {
+        send_str(cfd, "ERR DECMPFS volid unavailable\n");
+        return -1;
+    }
+    send_str(cfd, "OK DECMPFS\n");
+    return 0;
+}
+
+static int handle_untar(int cfd, const char *root, uint64_t expected_bytes, int allow_decmpfs) {
     mkdirs(root, 0755);
     send_str(cfd, "READY\n");
     if (expected_bytes > 0) fb_draw_progress(0);
@@ -379,9 +577,17 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
     uint8_t iobuf[65536];
     char pax_path[2048] = {0};
     char pax_link[2048] = {0};
-    uint64_t pax_size = (uint64_t)-1;
+    int has_pax_size = 0;
+    uint64_t pax_size = 0;
+    uint64_t decmpfs_tmp_seq = 0;
     uint32_t pax_flags = 0;
     int pax_sparse = 0;
+    int pax_malformed = 0;
+    uint32_t pax_decmpfs_seen = 0;
+    uint64_t pax_decmpfs_ver = 0;
+    int pax_decmpfs_mode = 0; /* 0=none, 1=inline, 2=rsrc */
+    uint8_t pax_decmpfs_hdr[16];
+    uint64_t pax_decmpfs_lsize = 0;
     int has_pax_uid = 0, has_pax_gid = 0;
     uid_t pax_uid = 0;
     gid_t pax_gid = 0;
@@ -406,12 +612,34 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
         zero_blocks = 0;
 
         char type = (char)hdr[156];
-        uint64_t size = (pax_size != (uint64_t)-1) ? pax_size : parse_octal(hdr + 124, 12);
+        int is_meta = (type == 'x' || type == 'g' || type == 'L' || type == 'K');
+        uint64_t size = (!is_meta && has_pax_size) ? pax_size : parse_octal(hdr + 124, 12);
+        if (size > TAR_MAX_ENTRY_SIZE) {
+            send_str(cfd, "ERR invalid entry size\n");
+            return -1;
+        }
         mode_t mode = (mode_t)parse_octal(hdr + 100, 8);
         uid_t uid = has_pax_uid ? pax_uid : (uid_t)parse_octal(hdr + 108, 8);
         gid_t gid = has_pax_gid ? pax_gid : (gid_t)parse_octal(hdr + 116, 8);
         time_t mtime = pax_mtime ? pax_mtime : (time_t)parse_octal(hdr + 136, 12);
         uint64_t pad = (512 - (size % 512)) % 512;
+
+        if (is_meta && size > PAX_META_MAX_BYTES) {
+            send_str(cfd, "ERR oversized metadata header\n");
+            return -1;
+        }
+
+        /* Global PAX header ('g'): consume payload without touching filesystem or entry counts */
+        if (type == 'g') {
+            uint64_t rem = size + pad;
+            while (rem > 0) {
+                size_t chunk = rem > sizeof(iobuf) ? sizeof(iobuf) : (size_t)rem;
+                if (read_exact(cfd, iobuf, chunk) != (ssize_t)chunk) return -1;
+                rem -= chunk;
+                bytes_done += chunk;
+            }
+            continue;
+        }
 
         /* PAX extended header ('x') or GNU longname/longlink ('L'/'K') */
         if (type == 'x' || type == 'L' || type == 'K') {
@@ -423,56 +651,115 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
             bytes_done += size + pad;
 
             if (type == 'L') {
-                snprintf(pax_path, sizeof(pax_path), "%s", (char *)ebuf);
+                size_t len = (size_t)size;
+                while (len > 0 && ebuf[len - 1] == '\0') len--;
+                if (len == 0 || len >= sizeof(pax_path) || memchr(ebuf, '\0', len) != NULL) {
+                    pax_malformed = 1;
+                } else {
+                    memcpy(pax_path, ebuf, len);
+                    pax_path[len] = '\0';
+                }
             } else if (type == 'K') {
-                snprintf(pax_link, sizeof(pax_link), "%s", (char *)ebuf);
+                size_t len = (size_t)size;
+                while (len > 0 && ebuf[len - 1] == '\0') len--;
+                if (len == 0 || len >= sizeof(pax_link) || memchr(ebuf, '\0', len) != NULL) {
+                    pax_malformed = 1;
+                } else {
+                    memcpy(pax_link, ebuf, len);
+                    pax_link[len] = '\0';
+                }
             } else {
                 /* Parse PAX key=value lines: "<len> <key>=<val>\n" */
                 char *cur = (char *)ebuf;
                 char *end = cur + size;
                 while (cur < end) {
-                    long rec_len = strtol(cur, NULL, 10);
-                    if (rec_len <= 0 || cur + rec_len > end) break;
-                    char *sp = strchr(cur, ' ');
-                    if (sp && sp < cur + rec_len) {
-                        char *eq = strchr(sp + 1, '=');
-                        if (eq && eq < cur + rec_len) {
-                            size_t klen = (size_t)(eq - (sp + 1));
-                            size_t vlen = (size_t)((cur + rec_len) - (eq + 1));
-                            if (vlen > 0 && eq[vlen] == '\n') vlen--;
-                            if (klen > 11 && memcmp(sp + 1, "GNU.sparse.", 11) == 0) {
-                                pax_sparse = 1;
-                            } else if (klen == 4 && memcmp(sp + 1, "path", 4) == 0 && vlen < sizeof(pax_path)) {
-                                memcpy(pax_path, eq + 1, vlen); pax_path[vlen] = '\0';
-                            } else if (klen == 8 && memcmp(sp + 1, "linkpath", 8) == 0 && vlen < sizeof(pax_link)) {
-                                memcpy(pax_link, eq + 1, vlen); pax_link[vlen] = '\0';
-                            } else if (klen == 4 && memcmp(sp + 1, "size", 4) == 0) {
-                                pax_size = strtoull(eq + 1, NULL, 10);
-                            } else if (klen == 3 && memcmp(sp + 1, "uid", 3) == 0) {
-                                pax_uid = (uid_t)strtoull(eq + 1, NULL, 10);
-                                has_pax_uid = 1;
-                            } else if (klen == 3 && memcmp(sp + 1, "gid", 3) == 0) {
-                                pax_gid = (gid_t)strtoull(eq + 1, NULL, 10);
-                                has_pax_gid = 1;
-                            } else if (klen == 5 && memcmp(sp + 1, "mtime", 5) == 0) {
-                                pax_mtime = (time_t)strtoll(eq + 1, NULL, 10);
-                            } else if (klen == 13 && memcmp(sp + 1, "SCHILY.fflags", 13) == 0 && vlen > 0) {
-                                char fbuf[256];
-                                size_t fl = vlen < sizeof(fbuf) - 1 ? vlen : sizeof(fbuf) - 1;
-                                memcpy(fbuf, eq + 1, fl);
-                                fbuf[fl] = '\0';
-                                char *tok = fbuf;
-                                while (tok && *tok) {
-                                    char *comma = strchr(tok, ',');
-                                    if (comma) *comma = '\0';
-                                    if (strcmp(tok, "hidden") == 0) pax_flags |= UF_HIDDEN;
-                                    else if (strcmp(tok, "opaque") == 0) pax_flags |= UF_OPAQUE;
-                                    tok = comma ? comma + 1 : NULL;
-                                }
-                            }
+                    char *sp = (char *)memchr(cur, ' ', (size_t)(end - cur));
+                    uint64_t rec_len_u64 = 0;
+                    if (!sp || sp == cur ||
+                        parse_strict_u64(cur, (size_t)(sp - cur), &rec_len_u64) != 0 ||
+                        rec_len_u64 < (uint64_t)(sp - cur) + 4u ||
+                        rec_len_u64 > (uint64_t)(end - cur)) {
+                        pax_malformed = 1;
+                        break;
+                    }
+                    char *rec_end = cur + (size_t)rec_len_u64;
+                    char *eq = (char *)memchr(sp + 1, '=', (size_t)(rec_end - (sp + 1)));
+                    if (!eq || eq == sp + 1 || rec_end[-1] != '\n') {
+                        pax_malformed = 1;
+                        break;
+                    }
+                    size_t klen = (size_t)(eq - (sp + 1));
+                    size_t vlen = (size_t)((rec_end - 1) - (eq + 1));
+                    if (klen > 11 && memcmp(sp + 1, "GNU.sparse.", 11) == 0) {
+                        pax_sparse = 1;
+                    } else if (klen == 4 && memcmp(sp + 1, "path", 4) == 0) {
+                        if (vlen == 0 || vlen >= sizeof(pax_path) || memchr(eq + 1, '\0', vlen) != NULL) {
+                            pax_malformed = 1;
+                        } else {
+                            memcpy(pax_path, eq + 1, vlen);
+                            pax_path[vlen] = '\0';
+                        }
+                    } else if (klen == 8 && memcmp(sp + 1, "linkpath", 8) == 0) {
+                        if (vlen == 0 || vlen >= sizeof(pax_link) || memchr(eq + 1, '\0', vlen) != NULL) {
+                            pax_malformed = 1;
+                        } else {
+                            memcpy(pax_link, eq + 1, vlen);
+                            pax_link[vlen] = '\0';
+                        }
+                    } else if (klen == 4 && memcmp(sp + 1, "size", 4) == 0) {
+                        uint64_t sv = 0;
+                        if (parse_strict_u64(eq + 1, vlen, &sv) == 0 && sv <= TAR_MAX_ENTRY_SIZE) {
+                            pax_size = sv;
+                            has_pax_size = 1;
+                        } else {
+                            free(ebuf);
+                            send_str(cfd, "ERR invalid pax size\n");
+                            return -1;
+                        }
+                    } else if (klen == 3 && memcmp(sp + 1, "uid", 3) == 0) {
+                        pax_uid = (uid_t)strtoull(eq + 1, NULL, 10);
+                        has_pax_uid = 1;
+                    } else if (klen == 3 && memcmp(sp + 1, "gid", 3) == 0) {
+                        pax_gid = (gid_t)strtoull(eq + 1, NULL, 10);
+                        has_pax_gid = 1;
+                    } else if (klen == 5 && memcmp(sp + 1, "mtime", 5) == 0) {
+                        pax_mtime = (time_t)strtoll(eq + 1, NULL, 10);
+                    } else if (klen == 13 && memcmp(sp + 1, "SCHILY.fflags", 13) == 0 && vlen > 0) {
+                        char fbuf[256];
+                        size_t fl = vlen < sizeof(fbuf) - 1 ? vlen : sizeof(fbuf) - 1;
+                        memcpy(fbuf, eq + 1, fl);
+                        fbuf[fl] = '\0';
+                        char *tok = fbuf;
+                        while (tok && *tok) {
+                            char *comma = strchr(tok, ',');
+                            if (comma) *comma = '\0';
+                            if (strcmp(tok, "hidden") == 0) pax_flags |= UF_HIDDEN;
+                            else if (strcmp(tok, "opaque") == 0) pax_flags |= UF_OPAQUE;
+                            tok = comma ? comma + 1 : NULL;
+                        }
+                    } else if (klen >= 20 && memcmp(sp + 1, "MACOSONIPAD.decmpfs.", 20) == 0) {
+                        if (klen == 21 && sp[21] == 'v') {
+                            pax_decmpfs_seen |= DECMPFS_SEEN_VER;
+                            if (parse_strict_u64(eq + 1, vlen, &pax_decmpfs_ver) != 0)
+                                pax_decmpfs_seen |= DECMPFS_SEEN_BAD;
+                        } else if (klen == 24 && memcmp(sp + 21, "mode", 4) == 0) {
+                            pax_decmpfs_seen |= DECMPFS_SEEN_MODE;
+                            if (vlen == 6 && memcmp(eq + 1, "inline", 6) == 0) pax_decmpfs_mode = 1;
+                            else if (vlen == 4 && memcmp(eq + 1, "rsrc", 4) == 0) pax_decmpfs_mode = 2;
+                            else pax_decmpfs_seen |= DECMPFS_SEEN_BAD;
+                        } else if (klen == 23 && memcmp(sp + 21, "hdr", 3) == 0) {
+                            pax_decmpfs_seen |= DECMPFS_SEEN_HDR;
+                            if (hex_decode_16(eq + 1, vlen, pax_decmpfs_hdr) != 0)
+                                pax_decmpfs_seen |= DECMPFS_SEEN_BAD;
+                        } else if (klen == 25 && memcmp(sp + 21, "lsize", 5) == 0) {
+                            pax_decmpfs_seen |= DECMPFS_SEEN_LSIZE;
+                            if (parse_strict_u64(eq + 1, vlen, &pax_decmpfs_lsize) != 0)
+                                pax_decmpfs_seen |= DECMPFS_SEEN_BAD;
+                        } else {
+                            pax_decmpfs_seen |= DECMPFS_SEEN_BAD;
                         }
                     }
-                    cur += rec_len;
+                    cur = rec_end;
                 }
             }
             free(ebuf);
@@ -498,10 +785,23 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
         }
         uint32_t entry_flags = pax_flags;
         int entry_sparse = pax_sparse;
+        int entry_pax_malformed = pax_malformed;
+        uint32_t entry_decmpfs_seen = pax_decmpfs_seen;
+        uint64_t entry_decmpfs_ver = pax_decmpfs_ver;
+        int entry_decmpfs_mode = pax_decmpfs_mode;
+        uint8_t entry_decmpfs_hdr[16];
+        memcpy(entry_decmpfs_hdr, pax_decmpfs_hdr, sizeof(entry_decmpfs_hdr));
+        uint64_t entry_decmpfs_lsize = pax_decmpfs_lsize;
         pax_sparse = 0;
+        pax_malformed = 0;
+        pax_decmpfs_seen = 0;
+        pax_decmpfs_ver = 0;
+        pax_decmpfs_mode = 0;
+        pax_decmpfs_lsize = 0;
         pax_path[0] = '\0';
         pax_link[0] = '\0';
-        pax_size = (uint64_t)-1;
+        has_pax_size = 0;
+        pax_size = 0;
         pax_flags = 0;
         has_pax_uid = 0;
         has_pax_gid = 0;
@@ -525,12 +825,28 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
         size_t flen = strlen(full);
         while (flen > 1 && full[flen - 1] == '/') full[--flen] = '\0';
 
-        /* Ensure parent directory exists */
-        char *slash = strrchr(full, '/');
-        if (slash && slash > full) {
-            *slash = '\0';
-            mkdirs(full, 0755);
-            *slash = '/';
+        int is_regular = (type == '0' || type == '\0');
+        int is_supported = (is_regular || type == '5' || type == '2' || type == '1');
+        if (entry_pax_malformed || (!is_regular && entry_decmpfs_seen != 0)) {
+            uint64_t rem = size + pad;
+            while (rem > 0) {
+                size_t chunk = rem > sizeof(iobuf) ? sizeof(iobuf) : (size_t)rem;
+                if (read_exact(cfd, iobuf, chunk) != (ssize_t)chunk) return -1;
+                rem -= chunk;
+                bytes_done += chunk;
+            }
+            untar_failed(&failed, first_failed, sizeof(first_failed), rp, EINVAL);
+            continue;
+        }
+
+        /* Ensure parent directory exists only for supported filesystem entries */
+        if (is_supported) {
+            char *slash = strrchr(full, '/');
+            if (slash && slash > full) {
+                *slash = '\0';
+                mkdirs(full, 0755);
+                *slash = '/';
+            }
         }
 
         if (type == '5') {
@@ -557,8 +873,166 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
                 if (link(lfull, full) != 0) untar_failed(&failed, first_failed, sizeof(first_failed), rp, errno);
             }
         } else if (type == '0' || type == '\0') {
-            unlink(full);
+            if (entry_decmpfs_seen != 0) {
+                if (!allow_decmpfs) {
+                    send_str(cfd, "ERR decmpfs requires PROBE_DECMPFS on target volume\n");
+                    return -1;
+                }
+                int werr = 0;
+                uint32_t req_common = DECMPFS_SEEN_VER | DECMPFS_SEEN_MODE | DECMPFS_SEEN_LSIZE;
+                if (entry_sparse || (entry_decmpfs_seen & DECMPFS_SEEN_BAD) ||
+                    (entry_decmpfs_seen & req_common) != req_common ||
+                    entry_decmpfs_ver != 1 || entry_decmpfs_lsize == 0 ||
+                    (entry_decmpfs_mode != 1 && entry_decmpfs_mode != 2)) {
+                    werr = ENOTSUP;
+                }
+                /* Build a short unique sibling temp path so invalid/failed decmpfs entries never delete an existing file */
+                char tmp_path[2600];
+                if (!werr) {
+                    const char *slash = strrchr(full, '/');
+                    int dir_len = slash ? (int)(slash - full) : 0;
+                    int tn = (dir_len > 0)
+                        ? snprintf(tmp_path, sizeof(tmp_path), "%.*s/.moi.%d.%llx",
+                                   dir_len, full, (int)getpid(), (unsigned long long)(++decmpfs_tmp_seq))
+                        : snprintf(tmp_path, sizeof(tmp_path), ".moi.%d.%llx",
+                                   (int)getpid(), (unsigned long long)(++decmpfs_tmp_seq));
+                    if (tn <= 0 || (size_t)tn + 20 >= sizeof(tmp_path) || (size_t)tn + 20 >= PATH_MAX) {
+                        werr = ENAMETOOLONG;
+                    }
+                }
+                if (entry_decmpfs_mode == 1 && !werr) {
+                    /* Inline LZVN decmpfs (type 7): payload is raw com.apple.decmpfs xattr */
+                    if ((entry_decmpfs_seen & DECMPFS_SEEN_HDR) ||
+                        size <= 16 || size > DECMPFS_MAX_INLINE) {
+                        werr = EINVAL;
+                    }
+                    uint8_t inline_buf[DECMPFS_MAX_INLINE];
+                    uint64_t rem = size;
+                    size_t off = 0;
+                    while (rem > 0) {
+                        size_t chunk = rem > sizeof(iobuf) ? sizeof(iobuf) : (size_t)rem;
+                        if (read_exact(cfd, iobuf, chunk) != (ssize_t)chunk) return -1;
+                        if (!werr && off + chunk <= sizeof(inline_buf)) {
+                            memcpy(inline_buf + off, iobuf, chunk);
+                            off += chunk;
+                        }
+                        rem -= chunk;
+                        bytes_done += chunk;
+                    }
+                    if (!werr) {
+                        uint32_t magic = 0, ctype = 0;
+                        uint64_t hlsize = 0;
+                        memcpy(&magic, inline_buf + 0, 4);
+                        memcpy(&ctype, inline_buf + 4, 4);
+                        memcpy(&hlsize, inline_buf + 8, 8);
+                        if (magic != DECMPFS_MAGIC || ctype != 7u || hlsize != entry_decmpfs_lsize) {
+                            werr = EINVAL;
+                        }
+                    }
+                    int fd = -1;
+                    if (!werr) {
+                        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+                        if (fd < 0) werr = errno;
+                    }
+                    if (fd >= 0) {
+                        if (!werr && fsetxattr(fd, "com.apple.decmpfs", inline_buf, (size_t)size, 0, 0) != 0) werr = errno;
+                        if (!werr) werr = check_fchown(fd, uid, gid);
+                        if (!werr && fchmod(fd, mode & 07777) != 0) werr = errno;
+                        if (!werr && fchflags(fd, entry_flags | UF_COMPRESSED) != 0) werr = errno;
+                        if (!werr && mtime > 0) {
+                            struct timespec ts[2] = {{.tv_nsec = UTIME_OMIT}, {.tv_sec = mtime}};
+                            if (futimens(fd, ts) != 0) werr = errno;
+                        }
+                        if (close(fd) != 0 && !werr) werr = errno;
+                        if (!werr && rename(tmp_path, full) != 0) werr = errno;
+                        if (werr) (void)unlink(tmp_path);
+                    }
+                } else if (entry_decmpfs_mode == 2 && !werr) {
+                    /* Resource-fork LZVN decmpfs (type 8): stream payload into ..namedfork/rsrc */
+                    if (!(entry_decmpfs_seen & DECMPFS_SEEN_HDR) || size == 0) {
+                        werr = EINVAL;
+                    } else {
+                        uint32_t magic = 0, ctype = 0;
+                        uint64_t hlsize = 0;
+                        memcpy(&magic, entry_decmpfs_hdr + 0, 4);
+                        memcpy(&ctype, entry_decmpfs_hdr + 4, 4);
+                        memcpy(&hlsize, entry_decmpfs_hdr + 8, 8);
+                        if (magic != DECMPFS_MAGIC || ctype != 8u || hlsize != entry_decmpfs_lsize) {
+                            werr = EINVAL;
+                        }
+                    }
+                    char rsrc_path[2600];
+                    int rn = snprintf(rsrc_path, sizeof(rsrc_path), "%s/..namedfork/rsrc", tmp_path);
+                    if (!werr && (rn <= 0 || (size_t)rn >= sizeof(rsrc_path) || (size_t)rn >= PATH_MAX)) werr = ENAMETOOLONG;
+                    int fd = -1;
+                    if (!werr) {
+                        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+                        if (fd < 0) werr = errno;
+                    }
+                    int rfd = (fd >= 0 && !werr) ? open(rsrc_path, O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
+                    if (fd >= 0 && !werr && rfd < 0) werr = errno;
+                    if (rfd >= 0) (void)fcntl(rfd, F_NOCACHE, 1);
+
+                    uint64_t rem = size;
+                    uint64_t since_sync = 0;
+                    while (rem > 0) {
+                        size_t chunk = rem > sizeof(iobuf) ? sizeof(iobuf) : (size_t)rem;
+                        if (read_exact(cfd, iobuf, chunk) != (ssize_t)chunk) {
+                            if (rfd >= 0) close(rfd);
+                            if (fd >= 0) {
+                                close(fd);
+                                (void)unlink(tmp_path);
+                            }
+                            return -1;
+                        }
+                        if (!werr && write_all(rfd, iobuf, chunk) < 0) werr = errno;
+                        rem -= chunk;
+                        bytes_done += chunk;
+                        since_sync += chunk;
+                        if (rfd >= 0 && !werr && since_sync >= (16ULL * 1024 * 1024)) {
+                            (void)fsync(rfd);
+                            since_sync = 0;
+                        }
+                        if ((bytes_done & 0x1FFFFFFULL) < chunk) {
+                            sync();
+                        }
+                        if (expected_bytes > 0 && (bytes_done & 0x7FFFFF) < chunk) {
+                            int pm = (int)((bytes_done * 1000ULL) / expected_bytes);
+                            fb_draw_progress(pm);
+                        }
+                    }
+                    if (rfd >= 0 && close(rfd) != 0 && !werr) werr = errno;
+                    if (fd >= 0) {
+                        if (!werr && fsetxattr(fd, "com.apple.decmpfs", entry_decmpfs_hdr, 16, 0, 0) != 0) werr = errno;
+                        if (!werr) werr = check_fchown(fd, uid, gid);
+                        if (!werr && fchmod(fd, mode & 07777) != 0) werr = errno;
+                        if (!werr && fchflags(fd, entry_flags | UF_COMPRESSED) != 0) werr = errno;
+                        if (!werr && mtime > 0) {
+                            struct timespec ts[2] = {{.tv_nsec = UTIME_OMIT}, {.tv_sec = mtime}};
+                            if (futimens(fd, ts) != 0) werr = errno;
+                        }
+                        if (close(fd) != 0 && !werr) werr = errno;
+                        if (!werr && rename(tmp_path, full) != 0) werr = errno;
+                        if (werr) (void)unlink(tmp_path);
+                    }
+                } else {
+                    /* Invalid/unsupported decmpfs metadata: drain payload cleanly to keep stream in sync */
+                    uint64_t rem = size;
+                    while (rem > 0) {
+                        size_t chunk = rem > sizeof(iobuf) ? sizeof(iobuf) : (size_t)rem;
+                        if (read_exact(cfd, iobuf, chunk) != (ssize_t)chunk) return -1;
+                        rem -= chunk;
+                        bytes_done += chunk;
+                    }
+                }
+                if (werr) untar_failed(&failed, first_failed, sizeof(first_failed), rp, werr);
+                if (pad && read_exact(cfd, iobuf, (size_t)pad) != (ssize_t)pad) return -1;
+                bytes_done += pad;
+                files_ok++;
+                continue;
+            }
             /* Path and data of a sparse entry are encoded, written as they are the file is useless */
+            if (!entry_sparse) unlink(full);
             int fd = entry_sparse ? -1 : open(full, O_WRONLY | O_CREAT | O_TRUNC, 0600);
             if (fd >= 0) (void)fcntl(fd, F_NOCACHE, 1);
             int werr = entry_sparse ? ENOTSUP : fd < 0 ? errno : 0;
@@ -662,12 +1136,35 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes) {
 
 static void handle_client(int cfd) {
     char line[2048];
+    int has_probed_vol = 0;
+    uint8_t probed_vol_uuid[16];
+    memset(probed_vol_uuid, 0, sizeof(probed_vol_uuid));
     for (;;) {
         ssize_t n = read_line(cfd, line, sizeof(line));
         if (n <= 0) break;
 
         if (strcmp(line, "PING") == 0) {
-            send_str(cfd, "PONG ipad_ramdiskd v2\n");
+            send_str(cfd, "PONG ipad_ramdiskd v2 decmpfs\n");
+        } else if (strncmp(line, "PROBE_DECMPFS ", 14) == 0) {
+            uint8_t puuid[16];
+            if (handle_probe_decmpfs(cfd, line + 14, puuid) == 0) {
+                memcpy(probed_vol_uuid, puuid, 16);
+                has_probed_vol = 1;
+            }
+        } else if (strncmp(line, "VOLID ", 6) == 0) {
+            uint8_t vuuid[16];
+            if (get_vol_uuid(line + 6, vuuid) == 0) {
+                char out[80];
+                snprintf(out, sizeof(out),
+                         "OK VOLID %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+                         vuuid[0], vuuid[1], vuuid[2], vuuid[3],
+                         vuuid[4], vuuid[5], vuuid[6], vuuid[7],
+                         vuuid[8], vuuid[9], vuuid[10], vuuid[11],
+                         vuuid[12], vuuid[13], vuuid[14], vuuid[15]);
+                send_str(cfd, out);
+            } else {
+                send_str(cfd, "ERR VOLID unavailable\n");
+            }
         } else if (strcmp(line, "QUIT") == 0) {
             send_str(cfd, "BYE\n");
             break;
@@ -921,7 +1418,14 @@ static void handle_client(int cfd) {
                 *sp = '\0';
                 expected_bytes = strtoull(sp + 1, NULL, 10);
             }
-            if (handle_untar(cfd, arg, expected_bytes) != 0) break;
+            int allow_decmpfs = 0;
+            if (has_probed_vol) {
+                uint8_t cur_uuid[16];
+                if (get_vol_uuid(arg, cur_uuid) == 0 && memcmp(cur_uuid, probed_vol_uuid, 16) == 0) {
+                    allow_decmpfs = 1;
+                }
+            }
+            if (handle_untar(cfd, arg, expected_bytes, allow_decmpfs) != 0) break;
         } else if (strncmp(line, "GET ", 4) == 0) {
             int fd = open(line + 4, O_RDONLY);
             if (fd < 0) {
