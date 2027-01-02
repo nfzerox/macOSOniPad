@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Keep the USB-C controller (ACE) of the 2018 iPads alive when usbliter8 starts the ROM a second time.
+"""Keep the USB-C controller (ACE) of A12X/A12Z iPads alive when usbliter8 starts the ROM a second time.
 
 usage: usbliter8_ace_wake.py <usbliter8-t8027 source tree>
 
-usbliter8 ends with a second start of SecureROM. On the A12X iPads the ACE hangs while the ROM brings up
+usbliter8 ends with a second start of SecureROM. On A12X/A12Z iPads the ACE hangs while the ROM brings up
 USB again, and the iPad then cannot charge until it is force restarted. This adds rp2350/ace_wake.S to the
 T8027 payload and writes the result to resources/shellcode_t8027.h. The routine goes into the copy of the
 ROM, behind the trampoline (only if the ROM is empty there), and is called from the hook in which the
@@ -17,7 +17,7 @@ The payload then ends the serial number string of the iPad with " ACE:nmx":
 The payload is compiled from the sources in the tree. The unmodified sources are built first: only if they
 give exactly the published payload, this compiler is trusted with the modified one.
 
-MACOSONIPAD_ACE_WAKE: auto (default) = only for A12X boards ($BOARD), 1 = always, 0 = never
+MACOSONIPAD_ACE_WAKE: auto (default) = only for A12X/A12Z boards ($BOARD), 1 = always, 0 = never
 """
 import os
 import re
