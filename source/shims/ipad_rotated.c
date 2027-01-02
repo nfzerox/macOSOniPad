@@ -589,12 +589,8 @@ static void on_accel_report(void *ctx, IOReturn res, void *sender,
         }
     }
 
-    if (cand < 0 || !is_auto_rotate_enabled()) {
-        g_candidate_deg = -1;
-        return;
-    }
-
-    if (cand == g_current_deg) {
+    /* Avoid checking the rotation lock on every stable accelerometer sample. */
+    if (cand < 0 || cand == g_current_deg || !is_auto_rotate_enabled()) {
         g_candidate_deg = -1;
         return;
     }
