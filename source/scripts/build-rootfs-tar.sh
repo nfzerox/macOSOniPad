@@ -19,11 +19,25 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# Preserve explicit caller env overrides (e.g. run_sudo env from run.sh) even if config.env uses literal assignments.
+_OV_HAS_BOARD=0; [ "${BOARD+x}" = "x" ] && { _OV_HAS_BOARD=1; _OV_BOARD="$BOARD"; }
+_OV_HAS_LAYOUT=0; [ "${MACOSONIPAD_VOLUME_LAYOUT+x}" = "x" ] && { _OV_HAS_LAYOUT=1; _OV_LAYOUT="$MACOSONIPAD_VOLUME_LAYOUT"; }
+_OV_HAS_CRYPTEX=0; [ "${MACOSONIPAD_CRYPTEX+x}" = "x" ] && { _OV_HAS_CRYPTEX=1; _OV_CRYPTEX="$MACOSONIPAD_CRYPTEX"; }
+_OV_HAS_ROSETTA=0; [ "${MACOSONIPAD_STAGE_ROSETTA_CRYPTEX+x}" = "x" ] && { _OV_HAS_ROSETTA=1; _OV_ROSETTA="$MACOSONIPAD_STAGE_ROSETTA_CRYPTEX"; }
+_OV_HAS_APFS_COMPRESS=0; [ "${MACOSONIPAD_APFS_COMPRESS+x}" = "x" ] && { _OV_HAS_APFS_COMPRESS=1; _OV_APFS_COMPRESS="$MACOSONIPAD_APFS_COMPRESS"; }
+
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$REPO/config.env" ] && source "$REPO/config.env" || source "$REPO/config.env.example"
 
+[ "$_OV_HAS_BOARD" -eq 1 ] && export BOARD="$_OV_BOARD"
+[ "$_OV_HAS_LAYOUT" -eq 1 ] && export MACOSONIPAD_VOLUME_LAYOUT="$_OV_LAYOUT"
+[ "$_OV_HAS_CRYPTEX" -eq 1 ] && export MACOSONIPAD_CRYPTEX="$_OV_CRYPTEX"
+[ "$_OV_HAS_ROSETTA" -eq 1 ] && export MACOSONIPAD_STAGE_ROSETTA_CRYPTEX="$_OV_ROSETTA"
+[ "$_OV_HAS_APFS_COMPRESS" -eq 1 ] && export MACOSONIPAD_APFS_COMPRESS="$_OV_APFS_COMPRESS"
+
 VOLUME_LAYOUT="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
 CRYPTEX_MODE="${MACOSONIPAD_CRYPTEX:-native}"
+APFS_COMPRESS="${MACOSONIPAD_APFS_COMPRESS:-0}"
 OUT_TAR="${1:-${ROOTFS_TAR:-$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.tar}}"
 IMG="${STAGE_IMG_DIR:-$SCRATCH_DIR}/.tmp_full_stage_$$.sparseimage"
 MNT="/tmp/macosonipad_full_stage_mnt_$$"
@@ -204,7 +218,12 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
     DATA_TAR="${OUT_BASE}.data.tar"
     PREBOOT_TAR="${OUT_BASE}.preboot.tar"
     rm -f "${SYS_TAR}.tmp" "${DATA_TAR}.tmp" "${PREBOOT_TAR}.tmp"
-    COPYFILE_DISABLE=1 /usr/bin/tar --format pax --no-read-sparse -cf "${SYS_TAR}.tmp" -C "$STAGE_DIR" .
+    if [ "$APFS_COMPRESS" = "1" ]; then
+        echo "  [*] Packing Macintosh HD with host-side APFS decmpfs compression (MACOSONIPAD_APFS_COMPRESS=1)..."
+        "$PYTHON" "$REPO/tools/pack_decmpfs_tar.py" --tmp-root "$MNT" "$STAGE_DIR" "${SYS_TAR}.tmp"
+    else
+        COPYFILE_DISABLE=1 /usr/bin/tar --format pax --no-read-sparse -cf "${SYS_TAR}.tmp" -C "$STAGE_DIR" .
+    fi
     COPYFILE_DISABLE=1 /usr/bin/tar --format pax --no-read-sparse -cf "${DATA_TAR}.tmp" -C "$SPLIT_DATA" .
     COPYFILE_DISABLE=1 /usr/bin/tar --format pax --no-read-sparse -cf "${PREBOOT_TAR}.tmp" -C "$SPLIT_PREBOOT" .
     mv "${SYS_TAR}.tmp" "$SYS_TAR"
@@ -216,6 +235,9 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
     echo "Stream onto iPad in ramdisk mode with:"
     echo "  scripts/install-ramdisk.sh install-split \"$SYS_TAR\" \"$DATA_TAR\" \"$PREBOOT_TAR\""
 else
+    if [ "$APFS_COMPRESS" = "1" ]; then
+        echo "  [!] Warning: MACOSONIPAD_APFS_COMPRESS=1 only applies to split layout; packing single-volume uncompressed." >&2
+    fi
     echo "[3/3] Packing single-volume PAX tarball -> $OUT_TAR ..."
     TMP_TAR="${OUT_TAR}.tmp"
     rm -f "$TMP_TAR"

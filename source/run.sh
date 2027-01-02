@@ -39,6 +39,14 @@ REPO="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
 source "$REPO/scripts/rp2350-board.sh"
 
+# Preserve explicit caller CLI override across reload_config (e.g. MACOSONIPAD_APFS_COMPRESS=0 ./start.sh setup)
+_CLI_HAS_APFS_COMPRESS=0
+_CLI_APFS_COMPRESS=""
+if [ "${MACOSONIPAD_APFS_COMPRESS+x}" = "x" ]; then
+    _CLI_HAS_APFS_COMPRESS=1
+    _CLI_APFS_COMPRESS="$MACOSONIPAD_APFS_COMPRESS"
+fi
+
 refresh_rp2350_paths() {
     RP2350_BOARD="${RP2350_BOARD:-waveshare_rp2350_usb_a}"
     RP2350_UF2="$REPO/out/rp2350/usbliter8.${RP2350_BOARD}.pt264.vdm.uf2"
@@ -87,6 +95,9 @@ reload_config() {
     else
         # shellcheck disable=SC1091
         source "$REPO/config.env.example"
+    fi
+    if [ "$_CLI_HAS_APFS_COMPRESS" -eq 1 ]; then
+        export MACOSONIPAD_APFS_COMPRESS="$_CLI_APFS_COMPRESS"
     fi
     refresh_rp2350_paths
     MACVDMTOOL="$REPO/out/tools/macvdmtool"
@@ -464,17 +475,43 @@ stage_rootfs_tars() {
     if [ ! -s "${APTICKET:-}" ]; then
         info "Note: APTicket not fetched yet; touchscreen FUD/Multitouch.img4 will be personalized automatically during ./start.sh install after ./start.sh fetch-ticket."
     fi
+    local apfs_comp="${MACOSONIPAD_APFS_COMPRESS:-0}"
     if [ "$layout" = "split" ]; then
         local sys_tar="${base_tar%.tar}.system.tar"
         local data_tar="${base_tar%.tar}.data.tar"
         local preboot_tar="${base_tar%.tar}.preboot.tar"
+        local need_stage=0
         if [ ! -s "$sys_tar" ] || [ ! -s "$data_tar" ] || [ ! -s "$preboot_tar" ]; then
+            need_stage=1
+        else
+            local cur_mode=""
+            cur_mode="$("$PYTHON" "$REPO/tools/pack_decmpfs_tar.py" --check-archive "$sys_tar" 2>/dev/null || echo "invalid")"
+            if [ "$apfs_comp" = "1" ] && [ "$cur_mode" != "compressed" ]; then
+                info "Existing $sys_tar is $cur_mode, rebuilding with MACOSONIPAD_APFS_COMPRESS=1..."
+                need_stage=1
+            elif [ "$apfs_comp" != "1" ] && [ "$cur_mode" != "plain" ]; then
+                info "Existing $sys_tar is $cur_mode, rebuilding uncompressed (MACOSONIPAD_APFS_COMPRESS=0)..."
+                need_stage=1
+            fi
+        fi
+        if [ "$need_stage" -eq 1 ]; then
             info "Staging macOS $MAC_BUILD split-volume archives (Macintosh HD / Data / Preboot) (requires sudo to preserve exact daemon ownership)..."
-            run_sudo env "PATH=$PATH" "BOARD=$BOARD" "MACOSONIPAD_VOLUME_LAYOUT=split" "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
+            run_sudo env "PATH=$PATH" "BOARD=$BOARD" "MACOSONIPAD_VOLUME_LAYOUT=split" \
+                "MACOSONIPAD_CRYPTEX=${MACOSONIPAD_CRYPTEX:-native}" \
+                "MACOSONIPAD_STAGE_ROSETTA_CRYPTEX=${MACOSONIPAD_STAGE_ROSETTA_CRYPTEX:-1}" \
+                "MACOSONIPAD_APFS_COMPRESS=$apfs_comp" \
+                "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
         fi
     elif [ ! -s "$base_tar" ]; then
+        if [ "$apfs_comp" = "1" ]; then
+            warn "MACOSONIPAD_APFS_COMPRESS=1 only applies to split volume layout; single layout builds uncompressed."
+        fi
         info "Staging macOS $MAC_BUILD rootfs archive -> $base_tar (requires sudo to preserve exact daemon ownership)..."
-        run_sudo env "PATH=$PATH" "BOARD=$BOARD" "MACOSONIPAD_VOLUME_LAYOUT=single" "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
+        run_sudo env "PATH=$PATH" "BOARD=$BOARD" "MACOSONIPAD_VOLUME_LAYOUT=single" \
+            "MACOSONIPAD_CRYPTEX=${MACOSONIPAD_CRYPTEX:-native}" \
+            "MACOSONIPAD_STAGE_ROSETTA_CRYPTEX=${MACOSONIPAD_STAGE_ROSETTA_CRYPTEX:-1}" \
+            "MACOSONIPAD_APFS_COMPRESS=$apfs_comp" \
+            "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
     fi
 }
 
