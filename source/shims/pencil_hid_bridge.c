@@ -178,8 +178,13 @@ static io_connect_t g_pm_root = 0;
 static os_log_t g_log = NULL;
 static int g_rotate_deg = 270; /* default landscapeRight (270 deg) */
 static bool g_verbose = false;
+static bool g_use_cgevent = false; /* Opt-in --cgevent (must run in Aqua GUI session) */
 static uint16_t g_last_x = 16384;
 static uint16_t g_last_y = 16384;
+static CGPoint g_last_pt = { 0.0, 0.0 };
+static uint64_t g_last_tap_ns = 0;
+static CGPoint g_last_tap_pt = { 0.0, 0.0 };
+static int64_t g_click_state = 1;
 static uint16_t g_last_sent_x = 0xFFFFu;
 static uint16_t g_last_sent_y = 0xFFFFu;
 static bool g_in_range = false;
@@ -192,6 +197,8 @@ static uint64_t g_diag_hover_logs = 0;
 static uint64_t g_max_ts = 0;
 static uint64_t g_last_send_ns = 0;
 static uint64_t g_tip_watchdog_gen = 0;
+static double g_stroke_max_ble = 0.0;
+static uint16_t g_stroke_max_up = 0;
 static mach_timebase_info_data_t g_tb = {1, 1};
 
 /* Palm rejection: suppress finger touch (0x0D:0x04) via InputDetectionMode=255 while Pencil is active. */
@@ -250,8 +257,31 @@ static void schedule_finger_touch_restore(void) {
 
 /* Latest real-time BLE force sample from AppleEmbeddedBluetoothForce (0xFF00:0x11) */
 static double g_ble_force_grams = -1.0;
+static double g_ble_force_baseline = 0.0;
+static bool g_ble_force_baseline_valid = false;
 static uint64_t g_ble_force_ns = 0;
 static uint64_t g_ble_force_count = 0;
+
+static void record_ble_force_sample(double raw_grams, uint64_t now_ns) {
+    /*
+     * Apple Pencil BLE force reports carry a per-session resting offset
+     * (typically -30g..-60g when unpressed). Track the resting baseline while
+     * the tip is lifted so light/medium strokes aren't clamped to 0.
+     */
+    if (!g_tip_down && raw_grams > -200.0 && raw_grams < 10.0) {
+        if (!g_ble_force_baseline_valid) {
+            g_ble_force_baseline = raw_grams;
+            g_ble_force_baseline_valid = true;
+        } else {
+            g_ble_force_baseline = 0.75 * g_ble_force_baseline + 0.25 * raw_grams;
+        }
+    }
+    double tared = g_ble_force_baseline_valid ? (raw_grams - g_ble_force_baseline) : raw_grams;
+    if (tared < 0.0) tared = 0.0;
+    if (tared > 500.0) tared = 500.0;
+    g_ble_force_grams = tared;
+    g_ble_force_ns = now_ns;
+}
 
 static inline uint64_t ticks_to_ns(uint64_t ticks) {
     return (ticks / g_tb.denom) * g_tb.numer +
@@ -349,6 +379,49 @@ static void rotate_tilt(double tx, double ty, double *out_tx, double *out_ty) {
     }
 }
 
+static void post_tablet_proximity(bool entering, CGPoint pt) {
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return;
+    CGEventSetType(ev, kCGEventTabletProximity);
+    CGEventSetLocation(ev, pt);
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventVendorID, kVirtualPenVendorID);
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventTabletID, 1);
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventPointerID, 1);
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventDeviceID, 1);
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventSystemTabletID, 1);
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventVendorPointerType, 1);
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventPointerType, 1); /* NSPointingDeviceTypePen */
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventEnterProximity, entering ? 1 : 0);
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventCapabilityMask, 0x0FFF);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
+static void post_tablet_mouse(CGEventType type, CGPoint pt, double norm_p,
+                              double tilt_x_deg, double tilt_y_deg,
+                              bool tip_down, int64_t click_state) {
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, type, pt, kCGMouseButtonLeft);
+    if (!ev) return;
+    double tx = tilt_x_deg / 60.0;
+    double ty = tilt_y_deg / 60.0;
+    if (tx < -1.0) tx = -1.0; else if (tx > 1.0) tx = 1.0;
+    if (ty < -1.0) ty = -1.0; else if (ty > 1.0) ty = 1.0;
+    double p = tip_down ? norm_p : 0.0;
+    if (tip_down && p < 0.02) p = 0.02;
+    if (p > 1.0) p = 1.0;
+
+    CGEventSetIntegerValueField(ev, kCGMouseEventClickState, click_state);
+    CGEventSetIntegerValueField(ev, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
+    CGEventSetDoubleValueField(ev, kCGMouseEventPressure, p);
+    CGEventSetDoubleValueField(ev, kCGTabletEventPointPressure, p);
+    CGEventSetDoubleValueField(ev, kCGTabletEventTiltX, tx);
+    CGEventSetDoubleValueField(ev, kCGTabletEventTiltY, ty);
+    CGEventSetIntegerValueField(ev, kCGTabletEventPointButtons, tip_down ? 1 : 0);
+    CGEventSetIntegerValueField(ev, kCGTabletEventDeviceID, 1);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
 static void send_pen_report(bool in_range, bool tip, bool barrel,
                             uint16_t x, uint16_t y, uint16_t pressure,
                             int8_t tx, int8_t ty, uint64_t ts) {
@@ -413,14 +486,21 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     if (!tip) {
         if (g_tip_down || g_in_range) {
             if (g_diag_stroke_logs < 12) {
-                fprintf(stderr, "[pencil_bridge] stroke UP #%llu x=%u y=%u (rng=%ld tch=%ld p=%.3f)\n",
+                fprintf(stderr, "[pencil_bridge] stroke UP #%llu x=%u y=%u (rng=%ld tch=%ld p=%.3f max_ble=%.2f max_up=%u)\n",
                         (unsigned long long)g_event_count, g_last_x, g_last_y,
-                        (long)range, (long)touching, pressure);
+                        (long)range, (long)touching, pressure, g_stroke_max_ble, g_stroke_max_up);
                 fflush(stderr);
                 g_diag_stroke_logs++;
             }
-            send_pen_report(true, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks);
-            send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks + 1);
+            g_stroke_max_ble = 0.0;
+            g_stroke_max_up = 0;
+            if (g_use_cgevent) {
+                post_tablet_mouse(kCGEventLeftMouseUp, g_last_pt, 0.0, 0.0, 0.0, false, g_click_state);
+                post_tablet_proximity(false, g_last_pt);
+            } else {
+                send_pen_report(true, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks);
+                send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks + 1);
+            }
             g_tip_down = false;
             g_in_range = false;
             g_barrel_down = false;
@@ -447,8 +527,9 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     }
 
     /* Prefer live BLE force from AppleEmbeddedBluetoothForce when fresh. */
-    if (g_ble_force_grams >= 0.0 && g_ble_force_ns != 0 &&
-        now_ns >= g_ble_force_ns && (now_ns - g_ble_force_ns) <= kBleForceFreshNs) {
+    bool has_ble_force = (g_ble_force_grams >= 0.0 && g_ble_force_ns != 0 &&
+                          now_ns >= g_ble_force_ns && (now_ns - g_ble_force_ns) <= kBleForceFreshNs);
+    if (has_ble_force) {
         pressure = g_ble_force_grams;
     }
 
@@ -484,9 +565,27 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
         g_rotate_deg = saved;
         rx = clamp01(rx * g_mirror_scale_x + g_mirror_off_x);
         ry = clamp01(ry * g_mirror_scale_y + g_mirror_off_y);
+    } else if (g_use_cgevent) {
+        /* CGEventPost takes logical screen coordinates in current display rotation. */
+        static const int phys_to_pen_deg[4] = { 270, 0, 90, 180 };
+        int disp_rot = (int)llround(CGDisplayRotation(CGMainDisplayID()));
+        int rot_idx = ((disp_rot / 90) % 4 + 4) % 4;
+        int saved = g_rotate_deg;
+        g_rotate_deg = phys_to_pen_deg[rot_idx];
+        rotate_xy(clamp01(raw_x), clamp01(raw_y), &rx, &ry);
+        rotate_tilt(tx, ty, &rtx, &rty);
+        g_rotate_deg = saved;
     } else {
         rotate_xy(clamp01(raw_x), clamp01(raw_y), &rx, &ry);
         rotate_tilt(tx, ty, &rtx, &rty);
+    }
+
+    CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+    CGPoint pt = g_last_pt;
+    if (!(raw_x == 0.0 && raw_y == 0.0)) {
+        pt = CGPointMake(bounds.origin.x + clamp01(rx) * bounds.size.width,
+                         bounds.origin.y + clamp01(ry) * bounds.size.height);
+        g_last_pt = pt;
     }
 
     uint16_t ux = g_last_x;
@@ -506,8 +605,10 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
      * drag registers LeftMouseDown immediately while preserving pressure range.
      */
     double norm = 0.25;
-    if (pressure > 1.0) {
-        norm = clamp01(pressure / 500.0);
+    if (has_ble_force) {
+        norm = clamp01(pressure / 350.0);
+    } else if (pressure > 1.0) {
+        norm = clamp01(pressure / 350.0);
     } else if (pressure > 0.001) {
         norm = clamp01(pressure);
     }
@@ -540,15 +641,36 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
             send_x ^= 1u;
         }
         if (g_diag_stroke_logs < 12) {
-            fprintf(stderr, "[pencil_bridge] stroke DOWN #%llu (%u,%u)->(%u,%u) p=%.3f->%u ble=%.2f\n",
+            fprintf(stderr, "[pencil_bridge] stroke DOWN #%llu (%u,%u)->(%u,%u) p=%.3f->%u ble=%.2f base=%.2f\n",
                     (unsigned long long)g_event_count, ux, uy, send_x, uy,
-                    pressure, up, g_ble_force_grams);
+                    pressure, up, g_ble_force_grams, g_ble_force_baseline);
             fflush(stderr);
             g_diag_stroke_logs++;
         }
-        send_pen_report(true, true, barrel, send_x, uy, up, itx, ity, now_ticks);
+        if (g_use_cgevent) {
+            if (g_last_tap_ns != 0 && (now_ns - g_last_tap_ns) < 350000000ULL &&
+                hypot(pt.x - g_last_tap_pt.x, pt.y - g_last_tap_pt.y) < 24.0) {
+                g_click_state = (g_click_state < 3) ? (g_click_state + 1) : 1;
+            } else {
+                g_click_state = 1;
+            }
+            g_last_tap_ns = now_ns;
+            g_last_tap_pt = pt;
+            post_tablet_proximity(true, pt);
+            post_tablet_mouse(kCGEventLeftMouseDown, pt, norm, rtx, rty, true, g_click_state);
+        } else {
+            send_pen_report(true, true, barrel, send_x, uy, up, itx, ity, now_ticks);
+        }
+        g_stroke_max_ble = has_ble_force ? g_ble_force_grams : 0.0;
+        g_stroke_max_up = up;
     } else {
-        send_pen_report(true, true, barrel, ux, uy, up, itx, ity, now_ticks);
+        if (g_use_cgevent) {
+            post_tablet_mouse(kCGEventLeftMouseDragged, pt, norm, rtx, rty, true, g_click_state);
+        } else {
+            send_pen_report(true, true, barrel, ux, uy, up, itx, ity, now_ticks);
+        }
+        if (has_ble_force && g_ble_force_grams > g_stroke_max_ble) g_stroke_max_ble = g_ble_force_grams;
+        if (up > g_stroke_max_up) g_stroke_max_up = up;
     }
     g_event_count++;
     g_in_range = true;
@@ -563,9 +685,14 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
                        if (g_tip_watchdog_gen == wgen && (g_tip_down || g_in_range)) {
-                           uint64_t t = mach_absolute_time();
-                           send_pen_report(true, false, false, g_last_x, g_last_y, 0, 0, 0, t);
-                           send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, t + 100);
+                           if (g_use_cgevent) {
+                               post_tablet_mouse(kCGEventLeftMouseUp, g_last_pt, 0.0, 0.0, 0.0, false, g_click_state);
+                               post_tablet_proximity(false, g_last_pt);
+                           } else {
+                               uint64_t t = mach_absolute_time();
+                               send_pen_report(true, false, false, g_last_x, g_last_y, 0, 0, 0, t);
+                               send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, t + 100);
+                           }
                            g_tip_down = false;
                            g_in_range = false;
                            g_barrel_down = false;
@@ -640,10 +767,8 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
                 fflush(stderr);
             }
             g_ble_force_count++;
-            if (grams >= 0.0) {
-                if (grams > 500.0) grams = 500.0;
-                g_ble_force_grams = grams;
-                g_ble_force_ns = ticks_to_ns(mach_absolute_time());
+            if (vlen == 17 || vlen == 14) {
+                record_ble_force_sample(grams, ticks_to_ns(mach_absolute_time()));
             }
         }
         return;
@@ -758,10 +883,7 @@ static void on_ble_force_report(void *ctx, IOReturn res, void *sender,
     }
     g_ble_force_count++;
     if (len == 17 || len == 14) {
-        if (grams < 0.0) grams = 0.0;
-        if (grams > 500.0) grams = 500.0;
-        g_ble_force_grams = grams;
-        g_ble_force_ns = ticks_to_ns(mach_absolute_time());
+        record_ble_force_sample(grams, ticks_to_ns(mach_absolute_time()));
     }
 }
 
@@ -823,7 +945,14 @@ static IOHIDUserDeviceRef create_virtual_pen(void) {
 
 static void handle_graceful_shutdown(void) {
     if (g_in_range) {
-        send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, 0);
+        if (g_use_cgevent) {
+            if (g_tip_down) {
+                post_tablet_mouse(kCGEventLeftMouseUp, g_last_pt, 0.0, 0.0, 0.0, false, g_click_state);
+            }
+            post_tablet_proximity(false, g_last_pt);
+        } else {
+            send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, 0);
+        }
         g_in_range = false;
         g_tip_down = false;
     }
@@ -860,7 +989,7 @@ static void on_stylus_device_match(void *target, void *refcon, IOHIDServiceClien
     (void)refcon;
     (void)service;
     g_cached_svc_count = 0;
-    if (!g_low_threshold_ok) {
+    if (!g_use_cgevent && !g_low_threshold_ok) {
         g_low_threshold_ok = configure_virtual_pen_threshold(1);
     }
 }
@@ -874,12 +1003,20 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
         break;
     case kIOMessageSystemWillSleep:
         if (g_tip_down || g_in_range) {
-            send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, 0);
+            if (g_use_cgevent) {
+                if (g_tip_down) {
+                    post_tablet_mouse(kCGEventLeftMouseUp, g_last_pt, 0.0, 0.0, 0.0, false, g_click_state);
+                }
+                post_tablet_proximity(false, g_last_pt);
+            } else {
+                send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, 0);
+            }
         }
         g_tip_down = false;
         g_in_range = false;
         g_barrel_down = false;
         g_ble_force_grams = -1.0;
+        g_ble_force_baseline_valid = false;
         g_ble_force_ns = 0;
         set_finger_touch_suppressed(false);
         IOAllowPowerChange(g_pm_root, (long)msg_arg);
@@ -889,6 +1026,7 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
         g_in_range = false;
         g_barrel_down = false;
         g_ble_force_grams = -1.0;
+        g_ble_force_baseline_valid = false;
         g_ble_force_ns = 0;
         g_cached_svc_count = 0;
         g_palm_suppressed = true;
@@ -909,6 +1047,10 @@ int main(int argc, char **argv) {
             g_rotate_deg = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--verbose") == 0 || strcmp(argv[i], "-v") == 0) {
             g_verbose = true;
+        } else if (strcmp(argv[i], "--hid") == 0) {
+            g_use_cgevent = false;
+        } else if (strcmp(argv[i], "--cgevent") == 0) {
+            g_use_cgevent = true;
         }
     }
 
@@ -965,16 +1107,17 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    g_dev = create_virtual_pen();
-    if (!g_dev) {
-        fprintf(stderr, "[pencil_bridge] Error: IOHIDUserDeviceCreateWithProperties failed (check entitlements)\n");
-        CFRelease(client);
-        return 1;
+    if (!g_use_cgevent) {
+        g_dev = create_virtual_pen();
+        if (!g_dev) {
+            fprintf(stderr, "[pencil_bridge] Error: IOHIDUserDeviceCreateWithProperties failed (check entitlements)\n");
+            CFRelease(client);
+            return 1;
+        }
+        IOHIDUserDeviceSetDispatchQueue(g_dev, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+        IOHIDUserDeviceActivate(g_dev);
+        g_low_threshold_ok = configure_virtual_pen_threshold(20);
     }
-    IOHIDUserDeviceSetDispatchQueue(g_dev, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
-    IOHIDUserDeviceActivate(g_dev);
-
-    g_low_threshold_ok = configure_virtual_pen_threshold(20);
     init_finger_touch_admin();
     /* Ensure finger touch is enabled at startup (recovers cleanly after any crash or WindowServer reset). */
     g_palm_suppressed = true;

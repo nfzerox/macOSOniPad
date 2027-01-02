@@ -2434,8 +2434,12 @@ PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.pencil-pair.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.pencil-pair.plist"
 
-# Stage Apple Pencil 2 virtual HID Pen bridge (Z2 0x0D:0x20 + BLE Force 0xFF00:0x11 -> standard HID Pen)
-cat > "$BTM_LD_DIR/com.macosonipad.pencil-bridge.plist" <<'PLIST'
+# Stage Apple Pencil 2 bridge as Aqua + LoginWindow LaunchAgent so CGEventPost
+# delivers full 0..1 pressure and tilt directly to AppKit/CoreGraphics apps
+# (AppleUserHIDEventDriver leaves collection-parent pressure/tilt at 0).
+rm -f "$BTM_LD_DIR/com.macosonipad.pencil-bridge.plist"
+mkdir -p "$BTM_LA_DIR"
+cat > "$BTM_LA_DIR/com.macosonipad.pencil-bridge.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -2445,18 +2449,24 @@ cat > "$BTM_LD_DIR/com.macosonipad.pencil-bridge.plist" <<'PLIST'
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/pencil_hid_bridge</string>
+        <string>--cgevent</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <array>
+        <string>Aqua</string>
+        <string>LoginWindow</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
     <key>StandardErrorPath</key>
-    <string>/var/log/pencil_hid_bridge.log</string>
+    <string>/tmp/pencil_hid_bridge.log</string>
 </dict>
 </plist>
 PLIST
-maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.pencil-bridge.plist"
-chmod 644 "$BTM_LD_DIR/com.macosonipad.pencil-bridge.plist"
+maybe_chown root:wheel "$BTM_LA_DIR/com.macosonipad.pencil-bridge.plist"
+chmod 644 "$BTM_LA_DIR/com.macosonipad.pencil-bridge.plist"
 
 # Expose /usr/standalone/firmware under /System/Volumes/iSCPreboot/<UUID>/boot/<SHA384(IM4M)>
 # and personalize board Multitouch.im4p -> /usr/standalone/firmware/FUD/Multitouch.img4
