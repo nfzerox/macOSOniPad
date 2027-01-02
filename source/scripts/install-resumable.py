@@ -54,7 +54,9 @@ def run_until_exit(sock: socket.socket, cmd: str) -> tuple[int, str]:
 
 
 MAX_TAR_ENTRY_SIZE = (1 << 63) - 1
-_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_VOLID_RE = re.compile(
+    r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9]+)\.([0-9]{9})$"
+)
 _ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 
 
@@ -84,8 +86,11 @@ def lookup_volume_id(sock: socket.socket, mnt_dir: str) -> str | None:
         raise ConnectionError("EOF while waiting for VOLID")
     if resp.startswith("OK VOLID "):
         vid = resp[len("OK VOLID "):].strip().lower()
-        if _UUID_RE.match(vid) and vid != _ZERO_UUID:
-            return vid
+        m = _VOLID_RE.match(vid)
+        if m:
+            u_str, sec_s, nsec_s = m.groups()
+            if u_str != _ZERO_UUID and (int(sec_s) > 0 or int(nsec_s) > 0):
+                return vid
     return None
 
 
@@ -313,7 +318,6 @@ def main() -> None:
 
     overall_t0 = time.monotonic()
     initial_off: int | None = None
-    mem_off = 0
     warned_no_volid = False
 
     max_bps = args.mbps * 1024 * 1024 if args.mbps > 0 else 0.0
@@ -363,8 +367,14 @@ def main() -> None:
                             flush=True,
                         )
                         warned_no_volid = True
+                    try:
+                        ckpt.unlink(missing_ok=True)
+                    except OSError as e:
+                        raise SystemExit(
+                            f"Could not invalidate stale checkpoint {ckpt} before unverified replay: {e}"
+                        )
                     expected_sig = None
-                    start_off = mem_off
+                    start_off = 0
                 else:
                     expected_sig = f"{base_sig}:{vol_id}"
                     start_off = read_checkpoint(ckpt, expected_sig)
@@ -531,7 +541,6 @@ def main() -> None:
                         raise ConnectionError(f"Device SYNC failed after batch {batch_num}: {sync_out}")
 
                     cur_pos = f.tell()
-                    mem_off = cur_pos
                     if expected_sig is not None:
                         ckpt.write_text(f"{cur_pos} {expected_sig}\n")
                     print(

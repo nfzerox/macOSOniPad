@@ -441,8 +441,23 @@ static int decmpfs_check_readback(const char *path, const uint8_t *want, size_t 
  * and resource-fork (type 8) LZVN decmpfs creation and transparent readback. */
 #define TAR_MAX_ENTRY_SIZE ((uint64_t)INT64_MAX)
 
-static int get_vol_uuid(const char *mnt, uint8_t uuid_out[16]) {
-    if (!mnt || mnt[0] != '/' || mnt[1] == '\0') return -1;
+typedef struct {
+    uint8_t uuid[16];
+    int64_t crtime_sec;
+    int64_t crtime_nsec;
+} vol_id_t;
+
+/* Return a persistent per-volume-instance identity combining ATTR_VOL_UUID with the
+ * mounted root directory's nanosecond creation timestamp (st_birthtimespec).
+ * On iPadOS RestoreRamDisk, newfs_apfs -A -i assigns a deterministic slot-based UUID
+ * ("apfsuuid\0\0volum<idx>") that repeats when a slice is deleted and recreated;
+ * pairing it with st_birthtimespec makes recreated volumes distinct while staying
+ * stable across remounts and reboots. */
+static int get_vol_id(const char *mnt, vol_id_t *out) {
+    if (!mnt || mnt[0] != '/' || mnt[1] == '\0' || !out) return -1;
+    struct statfs sfs;
+    if (statfs(mnt, &sfs) != 0 || strcmp(sfs.f_mntonname, "/") == 0) return -1;
+
     struct attrlist al;
     memset(&al, 0, sizeof(al));
     al.bitmapcount = ATTR_BIT_MAP_COUNT;
@@ -452,7 +467,19 @@ static int get_vol_uuid(const char *mnt, uint8_t uuid_out[16]) {
     if (getattrlist(mnt, &al, &vbuf, sizeof(vbuf), 0) != 0 || vbuf.len < sizeof(vbuf)) return -1;
     static const uint8_t zero_uuid[16] = {0};
     if (memcmp(vbuf.uuid, zero_uuid, 16) == 0) return -1;
-    memcpy(uuid_out, vbuf.uuid, 16);
+
+    struct stat st;
+    if (stat(mnt, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    if (st.st_birthtimespec.tv_sec < 0 ||
+        st.st_birthtimespec.tv_nsec < 0 ||
+        st.st_birthtimespec.tv_nsec >= 1000000000L ||
+        (st.st_birthtimespec.tv_sec == 0 && st.st_birthtimespec.tv_nsec == 0)) {
+        return -1;
+    }
+
+    memcpy(out->uuid, vbuf.uuid, 16);
+    out->crtime_sec = (int64_t)st.st_birthtimespec.tv_sec;
+    out->crtime_nsec = (int64_t)st.st_birthtimespec.tv_nsec;
     return 0;
 }
 
@@ -466,7 +493,7 @@ static int check_fchown(int fd, uid_t uid, gid_t gid) {
     return err;
 }
 
-static int handle_probe_decmpfs(int cfd, const char *mnt, uint8_t uuid_out[16]) {
+static int handle_probe_decmpfs(int cfd, const char *mnt, vol_id_t *vid_out) {
     static unsigned int probe_seq = 0;
     static const uint8_t lzvn64[13] = {
         0x68, 0x01, 0x41, 0xf0, 0x27, 0x06, 0, 0, 0, 0, 0, 0, 0
@@ -560,7 +587,7 @@ static int handle_probe_decmpfs(int cfd, const char *mnt, uint8_t uuid_out[16]) 
         send_str(cfd, msg);
         return -1;
     }
-    if (get_vol_uuid(mnt, uuid_out) != 0) {
+    if (get_vol_id(mnt, vid_out) != 0) {
         send_str(cfd, "ERR DECMPFS volid unavailable\n");
         return -1;
     }
@@ -1137,8 +1164,8 @@ static int handle_untar(int cfd, const char *root, uint64_t expected_bytes, int 
 static void handle_client(int cfd) {
     char line[2048];
     int has_probed_vol = 0;
-    uint8_t probed_vol_uuid[16];
-    memset(probed_vol_uuid, 0, sizeof(probed_vol_uuid));
+    vol_id_t probed_vol_id;
+    memset(&probed_vol_id, 0, sizeof(probed_vol_id));
     for (;;) {
         ssize_t n = read_line(cfd, line, sizeof(line));
         if (n <= 0) break;
@@ -1146,21 +1173,22 @@ static void handle_client(int cfd) {
         if (strcmp(line, "PING") == 0) {
             send_str(cfd, "PONG ipad_ramdiskd v2 decmpfs\n");
         } else if (strncmp(line, "PROBE_DECMPFS ", 14) == 0) {
-            uint8_t puuid[16];
-            if (handle_probe_decmpfs(cfd, line + 14, puuid) == 0) {
-                memcpy(probed_vol_uuid, puuid, 16);
+            vol_id_t pvid;
+            if (handle_probe_decmpfs(cfd, line + 14, &pvid) == 0) {
+                probed_vol_id = pvid;
                 has_probed_vol = 1;
             }
         } else if (strncmp(line, "VOLID ", 6) == 0) {
-            uint8_t vuuid[16];
-            if (get_vol_uuid(line + 6, vuuid) == 0) {
-                char out[80];
+            vol_id_t vid;
+            if (get_vol_id(line + 6, &vid) == 0) {
+                char out[128];
                 snprintf(out, sizeof(out),
-                         "OK VOLID %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
-                         vuuid[0], vuuid[1], vuuid[2], vuuid[3],
-                         vuuid[4], vuuid[5], vuuid[6], vuuid[7],
-                         vuuid[8], vuuid[9], vuuid[10], vuuid[11],
-                         vuuid[12], vuuid[13], vuuid[14], vuuid[15]);
+                         "OK VOLID %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x:%lld.%09lld\n",
+                         vid.uuid[0], vid.uuid[1], vid.uuid[2], vid.uuid[3],
+                         vid.uuid[4], vid.uuid[5], vid.uuid[6], vid.uuid[7],
+                         vid.uuid[8], vid.uuid[9], vid.uuid[10], vid.uuid[11],
+                         vid.uuid[12], vid.uuid[13], vid.uuid[14], vid.uuid[15],
+                         (long long)vid.crtime_sec, (long long)vid.crtime_nsec);
                 send_str(cfd, out);
             } else {
                 send_str(cfd, "ERR VOLID unavailable\n");
@@ -1420,8 +1448,11 @@ static void handle_client(int cfd) {
             }
             int allow_decmpfs = 0;
             if (has_probed_vol) {
-                uint8_t cur_uuid[16];
-                if (get_vol_uuid(arg, cur_uuid) == 0 && memcmp(cur_uuid, probed_vol_uuid, 16) == 0) {
+                vol_id_t cur_vid;
+                if (get_vol_id(arg, &cur_vid) == 0 &&
+                    memcmp(cur_vid.uuid, probed_vol_id.uuid, 16) == 0 &&
+                    cur_vid.crtime_sec == probed_vol_id.crtime_sec &&
+                    cur_vid.crtime_nsec == probed_vol_id.crtime_nsec) {
                     allow_decmpfs = 1;
                 }
             }
