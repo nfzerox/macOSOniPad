@@ -721,6 +721,30 @@ print_stick_boot_instructions() {
     printf '    to boot from NVMe in ~5s with full SBU UART logging (no 46 MB USB upload).\n'
 }
 
+flash_rp2350_uf2() {
+    local vol="$1" uf2="$2" cand
+    if [ "$vol" = "PICOTOOL" ]; then
+        if ! picotool erase -a; then
+            warn "Full erase failed (possibly unknown flash size). Trying verified UF2 load."
+        fi
+        if picotool load -f -v -x "$uf2"; then
+            return 0
+        fi
+        warn "picotool load failed. Checking for a mounted BOOTSEL drive."
+        vol=""
+        for cand in /Volumes/RP2350 /Volumes/RPI-RP2; do
+            [ -f "$cand/INFO_UF2.TXT" ] || continue
+            [ -z "$vol" ] || { warn "Multiple BOOTSEL drives detected. Disconnect the extra board."; return 1; }
+            vol="$cand"
+        done
+        [ -n "$vol" ] || return 1
+    fi
+    info "Copying UF2 to $vol..."
+    cp -X "$uf2" "$vol/" || return 1
+    sync
+    sleep 2
+}
+
 cmd_flash_rp2350() {
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -773,16 +797,8 @@ cmd_flash_rp2350() {
             i=$((i + 1))
         done
 
-        if [ "$vol" = "PICOTOOL" ]; then
-            info "Detected RP2350 via picotool — erasing flash & flashing passthrough UF2..."
-            picotool erase -a
-            picotool load -f -v -x "$RP2350_UF2"
-            break
-        elif [ -n "$vol" ]; then
-            info "Detected BOOTSEL drive at $vol — copying UF2..."
-            cp "$RP2350_UF2" "$vol/"
-            sync
-            sleep 2
+        if [ -n "$vol" ]; then
+            flash_rp2350_uf2 "$vol" "$RP2350_UF2" || return 1
             break
         else
             warn "Did not detect /Volumes/RP2350 (or BOOTSEL device via picotool)."
@@ -942,16 +958,8 @@ cmd_flash_stick() {
             i=$((i + 1))
         done
 
-        if [ "$vol" = "PICOTOOL" ]; then
-            info "Detected RP2350 via picotool — erasing flash & flashing standalone stick UF2..."
-            picotool erase -a
-            picotool load -f -v -x "$uf2"
-            break
-        elif [ -n "$vol" ]; then
-            info "Detected BOOTSEL drive at $vol — copying standalone stick UF2..."
-            cp "$uf2" "$vol/"
-            sync
-            sleep 2
+        if [ -n "$vol" ]; then
+            flash_rp2350_uf2 "$vol" "$uf2" || return 1
             break
         else
             warn "Did not detect RP2350 in BOOTSEL mode."
