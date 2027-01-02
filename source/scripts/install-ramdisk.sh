@@ -140,14 +140,98 @@ def usb_hint() -> str:
     )
 
 
-def connect_with_iproxy(port: int, start_iproxy: bool) -> tuple[socket.socket, subprocess.Popen | None, bool]:
+def tar_uses_decmpfs(tar_or_dir: Path) -> bool:
+    """Fail-closed check for a MACOSONIPAD.decmpfs.archive=1 global PAX header."""
+    if tar_or_dir.is_dir():
+        return False
+    tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from pack_decmpfs_tar import inspect_decmpfs_archive
+
+    try:
+        return inspect_decmpfs_archive(tar_or_dir)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"Invalid or unreadable tar archive {tar_or_dir}: {e}")
+
+
+def require_decmpfs_daemon(tars: list[Path], has_decmpfs: bool) -> list[bool]:
+    flags = [tar_uses_decmpfs(t) for t in tars]
+    if any(flags) and not has_decmpfs:
+        raise SystemExit(
+            "One or more rootfs archives use APFS decmpfs compression, but the booted ipad_ramdiskd does not support it.\n"
+            "Rebuild and boot the updated installer ramdisk (./start.sh rebuild && ./start.sh ramdisk), "
+            "or rebuild uncompressed with: MACOSONIPAD_APFS_COMPRESS=0 ./start.sh setup"
+        )
+    return flags
+
+
+def cleanup_created_volumes(sock: socket.socket, devs: list[str]) -> None:
+    for dev in reversed(devs):
+        try:
+            rc, out = run_until_exit(sock, f"RMVOL {dev}")
+            if rc != 0:
+                print(
+                    f"Warning: failed to remove newly created volume {dev} during rollback (rc={rc}): {out}",
+                    file=sys.stderr,
+                )
+        except OSError as e:
+            print(
+                f"Warning: failed to remove newly created volume {dev} during rollback: {e}",
+                file=sys.stderr,
+            )
+
+
+def probe_decmpfs_on_dev(sock: socket.socket, target_dev: str, mnt_dir: str = "/mnt1") -> tuple[str, str, bool]:
+    """Return (status, message, unmounted) where status is 'ok', 'unsupported', or 'io_error'."""
+    rc, out = run_until_exit(sock, f"MOUNT {target_dev} {mnt_dir}")
+    if rc != 0:
+        return "io_error", f"mount_apfs failed for {target_dev}: {out}", True
+    status = "ok"
+    msg = ""
+    unmounted = False
+    try:
+        sock.sendall(f"PROBE_DECMPFS {mnt_dir}\n".encode("utf-8"))
+        probe = recv_line(sock)
+        if not probe:
+            status = "io_error"
+            msg = f"Connection dropped (<EOF>) during APFS decmpfs self-test on {target_dev}"
+        elif probe != "OK DECMPFS":
+            status = "unsupported"
+            msg = f"RestoreRamDisk APFS decmpfs self-test failed on {target_dev}: {probe}"
+        else:
+            msg = probe
+    except OSError as e:
+        status = "io_error"
+        msg = f"USB I/O error during APFS decmpfs self-test on {target_dev}: {e}"
+    finally:
+        if status != "io_error":
+            try:
+                um_rc, um_out = run_until_exit(sock, f"UMOUNT {mnt_dir}")
+                if um_rc == 0:
+                    unmounted = True
+                elif status == "ok":
+                    status = "io_error"
+                    msg = f"umount failed after decmpfs self-test on {mnt_dir} (rc={um_rc}): {um_out}"
+                else:
+                    msg = f"{msg}; additionally umount {mnt_dir} failed (rc={um_rc}): {um_out}"
+            except OSError as e:
+                if status == "ok":
+                    status = "io_error"
+                    msg = f"USB I/O error unmounting {mnt_dir} after decmpfs self-test: {e}"
+                else:
+                    msg = f"{msg}; additionally USB I/O error unmounting {mnt_dir}: {e}"
+    return status, msg, unmounted
+
+
+def connect_with_iproxy(port: int, start_iproxy: bool) -> tuple[socket.socket, subprocess.Popen | None, bool, bool]:
     if os.environ.get("MACOSONIPAD_USBMUX_DIRECT") == "1":
         s = connect_usbmux_direct()
         s.sendall(b"PING\n")
         pong = recv_line(s)
         if not pong.startswith("PONG"):
             raise SystemExit(f"ipad_ramdiskd did not answer: {pong!r}")
-        return s, None, ("v2" in pong)
+        return s, None, ("v2" in pong), ("decmpfs" in pong)
     proc = None
     if start_iproxy:
         proc = subprocess.Popen(
@@ -164,7 +248,7 @@ def connect_with_iproxy(port: int, start_iproxy: bool) -> tuple[socket.socket, s
             sock.sendall(b"PING\n")
             pong = recv_line(sock)
             if pong.startswith("PONG"):
-                return sock, proc, ("v2" in pong)
+                return sock, proc, ("v2" in pong), ("decmpfs" in pong)
             sock.close()
         except OSError as e:
             last_err = e
@@ -357,61 +441,110 @@ def create_apfs_volume(sock: socket.socket, volname: str) -> str:
 
 
 def stream_tar_to_dev(
-    sock: socket.socket, has_v2: bool, target_dev: str, tar_or_dir: Path, mnt_dir: str = "/mnt1"
+    sock: socket.socket,
+    has_v2: bool,
+    target_dev: str,
+    tar_or_dir: Path,
+    mnt_dir: str = "/mnt1",
+    expected_decmpfs: bool = False,
 ) -> None:
-    print(f"  Mounting {target_dev} -> {mnt_dir} ...")
-    rc, out = run_until_exit(sock, f"MOUNT {target_dev} {mnt_dir}")
-    if rc != 0:
-        raise SystemExit(f"mount_apfs failed for {target_dev}: {out}")
-    print(f"  Streaming {tar_or_dir} -> {mnt_dir} over USB...")
-    skip_fb = os.environ.get("MACOSONIPAD_SKIP_FB_PROGRESS", "0") == "1"
-    if tar_or_dir.is_dir() or not has_v2 or skip_fb:
-        sock.sendall(f"UNTAR {mnt_dir}\n".encode())
-    else:
-        total_hint = tar_or_dir.stat().st_size
-        sock.sendall(f"UNTAR {mnt_dir} {total_hint}\n".encode())
-    if recv_line(sock) != "READY":
-        raise SystemExit(f"Device rejected UNTAR for {target_dev}")
+    is_dir = tar_or_dir.is_dir()
+    tar_fh = None
+    logical_end = 0
+    if not is_dir:
+        tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from pack_decmpfs_tar import inspect_tar_archive
 
-    sent = 0
-    t0 = time.monotonic()
-    chunk_sz = int(os.environ.get("MACOSONIPAD_USB_CHUNK", "262144"))
-    max_mbps = float(os.environ.get("MACOSONIPAD_USB_MBPS", "0"))
-    max_bps = max_mbps * 1024 * 1024 if max_mbps > 0 else 0.0
-    next_report = 64 * 1024 * 1024
-    if tar_or_dir.is_dir():
-        tar_proc = subprocess.Popen(
-            ["tar", "--format", "pax", "--no-read-sparse", "-cf", "-", "-C", str(tar_or_dir), "."],
-            stdout=subprocess.PIPE,
-        )
-        assert tar_proc.stdout is not None
-        while True:
-            blk = tar_proc.stdout.read(chunk_sz)
-            if not blk:
-                break
-            sock.sendall(blk)
-            sent += len(blk)
-            if max_bps > 0:
-                target_t = sent / max_bps
-                sleep_s = target_t - (time.monotonic() - t0)
-                if sleep_s > 0.002:
-                    time.sleep(sleep_s)
-            if sent >= next_report:
-                next_report += 64 * 1024 * 1024
-                mb = sent / (1024 * 1024)
-                rate = mb / max(0.1, time.monotonic() - t0)
-                print(f"    streamed {mb:.0f} MiB ({rate:.1f} MiB/s)...", flush=True)
-        tar_rc = tar_proc.wait()
-        if tar_rc != 0:
-            raise SystemExit(f"Local tar failed while streaming {tar_or_dir} (exit {tar_rc})")
-    else:
-        total = tar_or_dir.stat().st_size
-        with tar_or_dir.open("rb") as f:
+        tar_fh = tar_or_dir.open("rb")
+        try:
+            actual_decmpfs, logical_end = inspect_tar_archive(tar_fh, label=str(tar_or_dir))
+            tar_fh.seek(0)
+        except (OSError, ValueError) as e:
+            tar_fh.close()
+            raise SystemExit(f"Invalid or unreadable tar archive {tar_or_dir}: {e}")
+        if actual_decmpfs != expected_decmpfs:
+            tar_fh.close()
+            exp_s = "decmpfs" if expected_decmpfs else "plain"
+            act_s = "decmpfs" if actual_decmpfs else "plain"
+            raise SystemExit(
+                f"Archive {tar_or_dir} compression format changed after preflight "
+                f"(expected {exp_s}, got {act_s}); aborting before mounting."
+            )
+
+    try:
+        print(f"  Mounting {target_dev} -> {mnt_dir} ...")
+        rc, out = run_until_exit(sock, f"MOUNT {target_dev} {mnt_dir}")
+        if rc != 0:
+            raise SystemExit(f"mount_apfs failed for {target_dev}: {out}")
+        print(f"  Streaming {tar_or_dir} -> {mnt_dir} over USB...")
+        skip_fb = os.environ.get("MACOSONIPAD_SKIP_FB_PROGRESS", "0") == "1"
+        if is_dir or not has_v2 or skip_fb:
+            sock.sendall(f"UNTAR {mnt_dir}\n".encode())
+        else:
+            sock.sendall(f"UNTAR {mnt_dir} {logical_end}\n".encode())
+        if recv_line(sock) != "READY":
+            raise SystemExit(f"Device rejected UNTAR for {target_dev}")
+
+        sent = 0
+        t0 = time.monotonic()
+        chunk_sz = int(os.environ.get("MACOSONIPAD_USB_CHUNK", "262144"))
+        max_mbps = float(os.environ.get("MACOSONIPAD_USB_MBPS", "0"))
+        max_bps = max_mbps * 1024 * 1024 if max_mbps > 0 else 0.0
+        next_report = 64 * 1024 * 1024
+        if is_dir:
+            tar_proc = subprocess.Popen(
+                ["tar", "--format", "pax", "--no-read-sparse", "-b", "1", "-cf", "-", "-C", str(tar_or_dir), "."],
+                stdout=subprocess.PIPE,
+            )
+            assert tar_proc.stdout is not None
             while True:
-                blk = f.read(chunk_sz)
+                blk = tar_proc.stdout.read(chunk_sz)
                 if not blk:
                     break
                 sock.sendall(blk)
+                sent += len(blk)
+                if max_bps > 0:
+                    target_t = sent / max_bps
+                    sleep_s = target_t - (time.monotonic() - t0)
+                    if sleep_s > 0.002:
+                        time.sleep(sleep_s)
+                if sent >= next_report:
+                    next_report += 64 * 1024 * 1024
+                    mb = sent / (1024 * 1024)
+                    rate = mb / max(0.1, time.monotonic() - t0)
+                    print(f"    streamed {mb:.0f} MiB ({rate:.1f} MiB/s)...", flush=True)
+            tar_rc = tar_proc.wait()
+            if tar_rc != 0:
+                raise SystemExit(f"Local tar failed while streaming {tar_or_dir} (exit {tar_rc})")
+        else:
+            assert tar_fh is not None
+            total = logical_end
+            rem = logical_end
+            while rem > 0:
+                blk = tar_fh.read(min(chunk_sz, rem))
+                if not blk:
+                    raise SystemExit(f"Unexpected EOF while streaming {tar_or_dir} ({rem} bytes remaining)")
+                try:
+                    sock.sendall(blk)
+                except OSError as e:
+                    daemon_msg = ""
+                    try:
+                        prev_t = sock.gettimeout()
+                        sock.settimeout(0.2)
+                        try:
+                            raw = sock.recv(512)
+                        finally:
+                            sock.settimeout(prev_t)
+                        if raw:
+                            daemon_msg = raw.decode("utf-8", errors="replace").splitlines()[0].strip()
+                    except OSError:
+                        pass
+                    if daemon_msg:
+                        raise SystemExit(f"Device aborted UNTAR on {target_dev}: {daemon_msg}") from e
+                    raise
+                rem -= len(blk)
                 sent += len(blk)
                 if max_bps > 0:
                     target_t = sent / max_bps
@@ -432,14 +565,28 @@ def stream_tar_to_dev(
                         f"({pct:.1f}%, {rate:.1f} MiB/s, ~{eta} remaining)...",
                         flush=True,
                     )
+    finally:
+        if tar_fh is not None:
+            tar_fh.close()
     resp = recv_line(sock)
     print("  Device:", resp)
     if not resp.startswith("OK"):
-        run_until_exit(sock, f"UMOUNT {mnt_dir}")
+        try:
+            run_until_exit(sock, f"UMOUNT {mnt_dir}")
+        except OSError:
+            pass
         raise SystemExit(f"Device UNTAR failed on {target_dev}: {resp or '<EOF>'}")
     if has_v2:
-        run_until_exit(sock, "SYNC")
-    run_until_exit(sock, f"UMOUNT {mnt_dir}")
+        sync_rc, sync_out = run_until_exit(sock, "SYNC")
+        if sync_rc != 0:
+            try:
+                run_until_exit(sock, f"UMOUNT {mnt_dir}")
+            except OSError:
+                pass
+            raise SystemExit(f"Device SYNC failed on {target_dev} (rc={sync_rc}): {sync_out}")
+    um_rc, um_out = run_until_exit(sock, f"UMOUNT {mnt_dir}")
+    if um_rc != 0:
+        raise SystemExit(f"Device UMOUNT failed for {mnt_dir} on {target_dev} (rc={um_rc}): {um_out}")
 
 
 def main() -> None:
@@ -506,7 +653,7 @@ def main() -> None:
 
     args = ap.parse_args()
     repo = Path(__file__).resolve().parent.parent
-    sock, iproxy_proc, has_v2 = connect_with_iproxy(args.port, not args.no_iproxy)
+    sock, iproxy_proc, has_v2, has_decmpfs = connect_with_iproxy(args.port, not args.no_iproxy)
     try:
         if args.cmd == "ping":
             print("OK: connected to ipad_ramdiskd")
@@ -613,6 +760,15 @@ def main() -> None:
             sock.sendall(data)
             print(recv_line(sock))
         elif args.cmd == "install-split":
+            sys_decmpfs, data_decmpfs, preboot_decmpfs = require_decmpfs_daemon(
+                [args.system_tar, args.data_tar, args.preboot_tar], has_decmpfs
+            )
+            if data_decmpfs or preboot_decmpfs:
+                raise SystemExit(
+                    "APFS decmpfs archives are only supported for the System (Macintosh HD) volume in install-split; "
+                    "Data and Preboot archives must be uncompressed."
+                )
+            needs_decmpfs = sys_decmpfs
             print(
                 "Note: The progress bar on the iPad screen stays static during ramdisk install "
                 "(this is expected). Watch live transfer progress in this terminal window."
@@ -620,35 +776,95 @@ def main() -> None:
             print("[1/5] Provisioning real-Mac APFS split volumes (Macintosh HD, Data, Preboot, VM)...")
             if not (args.existing_sys and args.existing_data):
                 check_free_space(sock, [args.system_tar, args.data_tar, args.preboot_tar])
-            sys_dev = args.existing_sys or create_apfs_volume(sock, "Macintosh HD")
-            data_dev = args.existing_data or create_apfs_volume(sock, "Data")
-            preboot_dev = args.existing_preboot or create_apfs_volume(sock, "Preboot")
-            vm_dev = args.existing_vm or create_apfs_volume(sock, "VM")
+            created_vols: list[str] = []
+            sys_dev = args.existing_sys
+            if not sys_dev:
+                sys_dev = create_apfs_volume(sock, "Macintosh HD")
+                created_vols.append(sys_dev)
+            if needs_decmpfs:
+                probe_status, msg, unmounted = probe_decmpfs_on_dev(sock, sys_dev)
+                if probe_status != "ok":
+                    if probe_status == "unsupported":
+                        if unmounted:
+                            cleanup_created_volumes(sock, created_vols)
+                        elif created_vols:
+                            print(
+                                f"Warning: skipped automatic RMVOL for {', '.join(created_vols)} because unmount was not confirmed.",
+                                file=sys.stderr,
+                            )
+                        raise SystemExit(
+                            f"{msg}\n"
+                            "Rebuild uncompressed with: MACOSONIPAD_APFS_COMPRESS=0 ./start.sh setup"
+                        )
+                    if created_vols:
+                        print(
+                            f"Note: created volume(s) {', '.join(created_vols)} may still exist after disconnect.",
+                            file=sys.stderr,
+                        )
+                    raise SystemExit(f"{msg}\nReconnect ramdisk and retry.")
+                print("  Verified APFS decmpfs support on target volume (LZVN inline + rsrc).")
+            data_dev = args.existing_data
+            if not data_dev:
+                data_dev = create_apfs_volume(sock, "Data")
+                created_vols.append(data_dev)
+            preboot_dev = args.existing_preboot
+            if not preboot_dev:
+                preboot_dev = create_apfs_volume(sock, "Preboot")
+                created_vols.append(preboot_dev)
+            vm_dev = args.existing_vm
+            if not vm_dev:
+                vm_dev = create_apfs_volume(sock, "VM")
+                created_vols.append(vm_dev)
 
             print(f"[2/5] Installing Macintosh HD ({sys_dev})...")
-            stream_tar_to_dev(sock, has_v2, sys_dev, args.system_tar)
+            stream_tar_to_dev(sock, has_v2, sys_dev, args.system_tar, expected_decmpfs=needs_decmpfs)
 
             print(f"[3/5] Installing Data ({data_dev})...")
-            stream_tar_to_dev(sock, has_v2, data_dev, args.data_tar)
+            stream_tar_to_dev(sock, has_v2, data_dev, args.data_tar, expected_decmpfs=False)
 
             print(f"[4/5] Installing Preboot ({preboot_dev})...")
-            stream_tar_to_dev(sock, has_v2, preboot_dev, args.preboot_tar)
+            stream_tar_to_dev(sock, has_v2, preboot_dev, args.preboot_tar, expected_decmpfs=False)
 
             print("[5/5] Updating config.env with split volume specs...")
             update_config_env_split(repo, sys_dev, data_dev, preboot_dev, vm_dev)
             print("Done. Run scripts/build-bootset.sh and ./start.sh boot to boot macOS.")
         elif args.cmd == "install":
+            (needs_decmpfs,) = require_decmpfs_daemon([args.tar_or_dir], has_decmpfs)
             if args.tar_or_dir.is_file() and args.tar_or_dir.stat().st_size >= 64 * 1024 * 1024:
                 print(
                     "Note: The progress bar on the iPad screen stays static during ramdisk install "
                     "(this is expected). Watch live transfer progress in this terminal window."
                 )
+            created_vols = []
             if args.existing_dev:
                 target_dev = args.existing_dev
             else:
                 target_dev = create_apfs_volume(sock, args.volname)
+                created_vols.append(target_dev)
+            if needs_decmpfs:
+                probe_status, msg, unmounted = probe_decmpfs_on_dev(sock, target_dev)
+                if probe_status != "ok":
+                    if probe_status == "unsupported":
+                        if unmounted:
+                            cleanup_created_volumes(sock, created_vols)
+                        elif created_vols:
+                            print(
+                                f"Warning: skipped automatic RMVOL for {', '.join(created_vols)} because unmount was not confirmed.",
+                                file=sys.stderr,
+                            )
+                        raise SystemExit(
+                            f"{msg}\n"
+                            "Rebuild uncompressed with: MACOSONIPAD_APFS_COMPRESS=0 ./start.sh setup"
+                        )
+                    if created_vols:
+                        print(
+                            f"Note: created volume(s) {', '.join(created_vols)} may still exist after disconnect.",
+                            file=sys.stderr,
+                        )
+                    raise SystemExit(f"{msg}\nReconnect ramdisk and retry.")
+                print("  Verified APFS decmpfs support on target volume (LZVN inline + rsrc).")
             slice_name = target_dev.replace("/dev/", "")
-            stream_tar_to_dev(sock, has_v2, target_dev, args.tar_or_dir)
+            stream_tar_to_dev(sock, has_v2, target_dev, args.tar_or_dir, expected_decmpfs=needs_decmpfs)
             if not args.no_config_update:
                 update_config_env(repo, slice_name)
             print("Done. Run scripts/build-bootset.sh and ./start.sh boot to boot macOS.")

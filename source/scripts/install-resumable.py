@@ -13,6 +13,7 @@ replugging.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import socket
@@ -52,7 +53,62 @@ def run_until_exit(sock: socket.socket, cmd: str) -> tuple[int, str]:
         lines.append(line)
 
 
-def connect_target(port: int, host: str | None = None, io_timeout: float = 45.0) -> tuple[socket.socket, subprocess.Popen | None]:
+MAX_TAR_ENTRY_SIZE = (1 << 63) - 1
+_VOLID_RE = re.compile(
+    r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9]+)\.([0-9]{9})$"
+)
+_ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+
+
+def inspect_open_archive(f, tar_path: Path) -> tuple[int, str, bool]:
+    """Inspect an already-opened tar fd: return (logical_end, signature, needs_decmpfs)."""
+    tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from pack_decmpfs_tar import inspect_tar_archive
+
+    st = os.fstat(f.fileno())
+    f.seek(0)
+    head = f.read(4096)
+    digest = hashlib.sha256(head).hexdigest()[:16]
+    sig = f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{digest}"
+    try:
+        needs_decmpfs, logical_end = inspect_tar_archive(f, label=str(tar_path))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"Invalid or unreadable tar archive {tar_path}: {e}")
+    return logical_end, sig, needs_decmpfs
+
+
+def lookup_volume_id(sock: socket.socket, mnt_dir: str) -> str | None:
+    sock.sendall(f"VOLID {mnt_dir}\n".encode("utf-8"))
+    resp = recv_line(sock)
+    if not resp:
+        raise ConnectionError("EOF while waiting for VOLID")
+    if resp.startswith("OK VOLID "):
+        vid = resp[len("OK VOLID "):].strip().lower()
+        m = _VOLID_RE.match(vid)
+        if m:
+            u_str, sec_s, nsec_s = m.groups()
+            if u_str != _ZERO_UUID and (int(sec_s) > 0 or int(nsec_s) > 0):
+                return vid
+    return None
+
+
+def read_checkpoint(ckpt: Path, expected_sig: str) -> int:
+    if not ckpt.exists():
+        return 0
+    parts = ckpt.read_text().strip().split()
+    if len(parts) == 2 and parts[1] == expected_sig:
+        try:
+            off = int(parts[0])
+            return off if off >= 0 else 0
+        except ValueError:
+            return 0
+    print("  [checkpoint] archive or target volume changed since previous run; starting from byte 0.", flush=True)
+    return 0
+
+
+def connect_target(port: int, host: str | None = None, io_timeout: float = 45.0) -> tuple[socket.socket, subprocess.Popen | None, bool]:
     if host:
         last_err = None
         for _ in range(15):
@@ -65,7 +121,7 @@ def connect_target(port: int, host: str | None = None, io_timeout: float = 45.0)
                 pong = recv_line(sock)
                 if pong.startswith("PONG"):
                     sock.settimeout(io_timeout)
-                    return sock, None
+                    return sock, None, ("decmpfs" in pong)
                 sock.close()
                 last_err = RuntimeError(f"bad PING reply: {pong!r}")
             except OSError as e:
@@ -87,7 +143,7 @@ def connect_target(port: int, host: str | None = None, io_timeout: float = 45.0)
             pong = recv_line(sock)
             if pong.startswith("PONG"):
                 sock.settimeout(io_timeout)
-                return sock, proc
+                return sock, proc, ("decmpfs" in pong)
             sock.close()
         except OSError as e:
             last_err = e
@@ -124,30 +180,74 @@ def parse_octal(b: bytes) -> int:
     return v
 
 
+MAX_META_SIZE = 4 * 1024 * 1024
+
+
+def _verify_ustar_checksum(hdr: bytes) -> bool:
+    if len(hdr) != 512:
+        return False
+    stored = parse_octal(hdr[148:156])
+    unsigned_sum = sum(hdr[:148]) + 8 * 32 + sum(hdr[156:])
+    if stored == unsigned_sum:
+        return True
+    signed_sum = sum(b if b < 128 else b - 256 for b in hdr[:148]) + 8 * 32 + sum(
+        b if b < 128 else b - 256 for b in hdr[156:]
+    )
+    return stored == (signed_sum & 0xFFFFFFFF)
+
+
+def _parse_strict_uint(raw: bytes) -> int | None:
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    return int(raw)
+
+
 def parse_pax_size(ebuf: bytes) -> int | None:
     cur = 0
     end = len(ebuf)
     pax_size = None
     while cur < end:
         sp = ebuf.find(b" ", cur)
-        if sp < 0:
-            break
-        try:
-            rec_len = int(ebuf[cur:sp])
-        except ValueError:
-            break
-        if rec_len <= 0 or cur + rec_len > end:
-            break
+        if sp <= cur:
+            raise SystemExit("Malformed PAX extended header (missing length delimiter)")
+        rec_len = _parse_strict_uint(ebuf[cur:sp])
+        if rec_len is None or rec_len < (sp - cur) + 4 or cur + rec_len > end:
+            raise SystemExit("Malformed PAX extended header (invalid record length)")
         rec = ebuf[sp + 1 : cur + rec_len]
-        if rec.endswith(b"\n"):
-            rec = rec[:-1]
-        if rec.startswith(b"size="):
-            try:
-                pax_size = int(rec[5:])
-            except ValueError:
-                pass
+        if not rec.endswith(b"\n"):
+            raise SystemExit("Malformed PAX extended header (missing newline terminator)")
+        rec = rec[:-1]
+        eq = rec.find(b"=")
+        if eq <= 0:
+            raise SystemExit("Malformed PAX extended header (missing key=value)")
+        if rec[:eq] == b"size":
+            val = _parse_strict_uint(rec[eq + 1 :])
+            if val is None or val > MAX_TAR_ENTRY_SIZE:
+                raise SystemExit(f"Malformed or out-of-range PAX size record: {rec[eq + 1 :]!r}")
+            pax_size = val
         cur += rec_len
     return pax_size
+
+
+def _peek_daemon_err(sock: socket.socket | None) -> str | None:
+    if sock is None:
+        return None
+    try:
+        prev_timeout = sock.gettimeout()
+        sock.settimeout(0.1)
+        try:
+            data = sock.recv(512)
+        finally:
+            sock.settimeout(prev_timeout)
+        if not data:
+            return None
+        for line in data.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if line.startswith("ERR "):
+                return line
+    except OSError:
+        return None
+    return None
 
 
 def send_paced(
@@ -206,7 +306,9 @@ def main() -> None:
     args = ap.parse_args()
 
     tar_path: Path = args.tar_file
-    total_size = tar_path.stat().st_size
+    total_size: int | None = None
+    base_sig: str | None = None
+    needs_decmpfs: bool | None = None
     dev_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", args.target_dev.strip("/"))
     ckpt = tar_path.parent / f".resume_{dev_tag}_{tar_path.name}.offset"
     reset_bin = Path(__file__).resolve().parent / "usbreset_12ac"
@@ -215,12 +317,8 @@ def main() -> None:
         ckpt.unlink()
 
     overall_t0 = time.monotonic()
-    initial_off = 0
-    if ckpt.exists():
-        try:
-            initial_off = int(ckpt.read_text().strip())
-        except ValueError:
-            initial_off = 0
+    initial_off: int | None = None
+    warned_no_volid = False
 
     max_bps = args.mbps * 1024 * 1024 if args.mbps > 0 else 0.0
     batch_limit = args.batch_mb * 1024 * 1024
@@ -228,55 +326,119 @@ def main() -> None:
     batch_num = 0
 
     for attempt in range(args.max_retries + 1):
-        start_off = 0
-        if ckpt.exists():
-            try:
-                start_off = int(ckpt.read_text().strip())
-            except ValueError:
-                start_off = 0
-        if start_off >= total_size:
-            break
-
         sock = None
         proc = None
         try:
-            sock, proc = connect_target(args.port, args.host)
-            run_until_exit(sock, f"UMOUNT {args.mnt}")
-            rc, out = run_until_exit(sock, f"MOUNT {args.target_dev} {args.mnt}")
-            if rc != 0:
-                raise ConnectionError(f"mount_apfs failed for {args.target_dev}: {out}")
-
-            if attempt == 0:
-                print(
-                    f"Streaming {tar_path.name} -> {args.target_dev} "
-                    f"(from {start_off / (1024*1024):.1f} / {total_size / (1024*1024):.1f} MiB, "
-                    f"batches: {args.batch_mb} MiB / {args.batch_entries} entries)...",
-                    flush=True,
-                )
-            else:
-                print(
-                    f"  [resumed #{resets} @ {start_off / (1024*1024):.1f} / {total_size / (1024*1024):.1f} MiB]",
-                    flush=True,
-                )
-
-            next_rep = ((start_off // (64 * 1024 * 1024)) + 1) * (64 * 1024 * 1024)
-            state = {
-                "t0": overall_t0,
-                "start_off": initial_off,
-                "total_sent": start_off,
-                "total_size": total_size,
-                "next_report": next_rep,
-                "batch_sent": 0,
-                "batch_t0": time.monotonic(),
-            }
-
             with tar_path.open("rb") as f:
+                cur_size, cur_sig, cur_needs = inspect_open_archive(f, tar_path)
+                if base_sig is None:
+                    total_size, base_sig, needs_decmpfs = cur_size, cur_sig, cur_needs
+                elif (cur_size, cur_sig, cur_needs) != (total_size, base_sig, needs_decmpfs):
+                    raise SystemExit(
+                        f"Archive {tar_path} changed during installation; aborting to avoid corrupt resume."
+                    )
+
+                sock, proc, has_decmpfs = connect_target(args.port, args.host)
+                if needs_decmpfs and not has_decmpfs:
+                    raise SystemExit(
+                        f"{tar_path.name} uses APFS decmpfs compression, but the booted ipad_ramdiskd does not support it.\n"
+                        "Rebuild and boot the updated installer ramdisk (./start.sh rebuild && ./start.sh ramdisk), "
+                        "or rebuild uncompressed with: MACOSONIPAD_APFS_COMPRESS=0 ./start.sh setup"
+                    )
+                run_until_exit(sock, f"UMOUNT {args.mnt}")
+                rc, out = run_until_exit(sock, f"MOUNT {args.target_dev} {args.mnt}")
+                if rc != 0:
+                    raise ConnectionError(f"mount_apfs failed for {args.target_dev}: {out}")
+                vol_id = lookup_volume_id(sock, args.mnt)
+                if vol_id is None:
+                    if needs_decmpfs:
+                        try:
+                            run_until_exit(sock, f"UMOUNT {args.mnt}")
+                        except OSError:
+                            pass
+                        raise SystemExit(
+                            f"Device did not return a valid volume UUID (VOLID) for {args.target_dev}; "
+                            "refusing compressed resumable install without persistent volume identity."
+                        )
+                    if not warned_no_volid:
+                        print(
+                            f"  [warn] Device VOLID unavailable on {args.target_dev}; "
+                            "ignoring on-disk checkpoints and starting from byte 0.",
+                            flush=True,
+                        )
+                        warned_no_volid = True
+                    try:
+                        ckpt.unlink(missing_ok=True)
+                    except OSError as e:
+                        raise SystemExit(
+                            f"Could not invalidate stale checkpoint {ckpt} before unverified replay: {e}"
+                        )
+                    expected_sig = None
+                    start_off = 0
+                else:
+                    expected_sig = f"{base_sig}:{vol_id}"
+                    start_off = read_checkpoint(ckpt, expected_sig)
+                if initial_off is None:
+                    initial_off = start_off
+                if start_off >= total_size:
+                    um_rc, um_out = run_until_exit(sock, f"UMOUNT {args.mnt}")
+                    if um_rc != 0:
+                        raise ConnectionError(f"Device UMOUNT failed for {args.mnt}: {um_out}")
+                    if expected_sig is not None and ckpt.exists():
+                        ckpt.unlink()
+                    return
+                if needs_decmpfs:
+                    sock.sendall(f"PROBE_DECMPFS {args.mnt}\n".encode("utf-8"))
+                    probe = recv_line(sock)
+                    if not probe:
+                        raise ConnectionError("EOF while waiting for PROBE_DECMPFS")
+                    if probe != "OK DECMPFS":
+                        try:
+                            run_until_exit(sock, f"UMOUNT {args.mnt}")
+                        except OSError:
+                            pass
+                        raise SystemExit(
+                            f"RestoreRamDisk APFS decmpfs self-test failed on {args.target_dev}: {probe}\n"
+                            "Rebuild uncompressed with: MACOSONIPAD_APFS_COMPRESS=0 ./start.sh setup"
+                        )
+
+                if attempt == 0:
+                    print(
+                        f"Streaming {tar_path.name} -> {args.target_dev} "
+                        f"(from {start_off / (1024*1024):.1f} / {total_size / (1024*1024):.1f} MiB, "
+                        f"batches: {args.batch_mb} MiB / {args.batch_entries} entries)...",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"  [resumed #{resets} @ {start_off / (1024*1024):.1f} / {total_size / (1024*1024):.1f} MiB]",
+                        flush=True,
+                    )
+
+                next_rep = ((start_off // (64 * 1024 * 1024)) + 1) * (64 * 1024 * 1024)
+                state = {
+                    "t0": overall_t0,
+                    "start_off": initial_off,
+                    "total_sent": start_off,
+                    "total_size": total_size,
+                    "next_report": next_rep,
+                    "batch_sent": 0,
+                    "batch_t0": time.monotonic(),
+                }
+
                 f.seek(start_off)
                 eof = False
                 while not eof:
                     pos_before = f.tell()
                     hdr = f.read(512)
-                    if len(hdr) < 512 or hdr == b"\x00" * 512:
+                    if len(hdr) == 0:
+                        raise SystemExit(f"Truncated tar archive {tar_path}: missing end-of-archive zero blocks")
+                    if len(hdr) < 512:
+                        raise SystemExit(f"Truncated tar header ({len(hdr)} bytes) at offset {pos_before}")
+                    if hdr == b"\x00" * 512:
+                        hdr2 = f.read(512)
+                        if len(hdr2) != 512 or hdr2 != b"\x00" * 512:
+                            raise SystemExit(f"Truncated tar end-of-archive marker at offset {pos_before}")
                         break
                     f.seek(pos_before)
 
@@ -293,17 +455,35 @@ def main() -> None:
                     pending_meta = False
 
                     while True:
+                        entry_pos = f.tell()
                         hdr = f.read(512)
-                        if len(hdr) < 512 or hdr == b"\x00" * 512:
+                        if len(hdr) != 512:
+                            raise SystemExit(f"Truncated tar header ({len(hdr)} bytes) at offset {entry_pos}")
+                        if hdr == b"\x00" * 512:
+                            if pending_meta:
+                                raise SystemExit(f"Dangling PAX/GNU metadata before end-of-archive at offset {entry_pos}")
+                            hdr2 = f.read(512)
+                            if len(hdr2) != 512 or hdr2 != b"\x00" * 512:
+                                raise SystemExit(f"Truncated tar end-of-archive marker at offset {entry_pos}")
                             eof = True
                             break
 
+                        if not _verify_ustar_checksum(hdr):
+                            raise SystemExit(f"Corrupt tar header checksum at offset {entry_pos}")
                         etype = chr(hdr[156])
                         size = (
                             pax_size
                             if (pax_size is not None and etype not in ("x", "L", "K", "g"))
                             else parse_octal(hdr[124:136])
                         )
+                        if size > MAX_TAR_ENTRY_SIZE:
+                            raise SystemExit(
+                                f"Out-of-range tar entry size ({size}) at offset {entry_pos}"
+                            )
+                        if etype in ("x", "g", "L", "K") and size > MAX_META_SIZE:
+                            raise SystemExit(
+                                f"Oversized tar metadata header ({size} bytes > {MAX_META_SIZE}) at offset {entry_pos}"
+                            )
                         pad = (512 - (size % 512)) % 512
                         payload_total = size + pad
 
@@ -350,24 +530,36 @@ def main() -> None:
 
                     sock.sendall(b"\x00" * 1024)
                     resp = recv_line(sock)
+                    if not resp:
+                        raise ConnectionError(f"EOF waiting for UNTAR reply on batch {batch_num}")
+                    if resp.startswith("ERR "):
+                        raise SystemExit(f"Device UNTAR failed on batch {batch_num}: {resp}")
                     if not resp.startswith("OK"):
-                        raise ConnectionError(f"Device UNTAR failed on batch {batch_num}: {resp or '<EOF>'}")
-                    run_until_exit(sock, "SYNC")
+                        raise ConnectionError(f"Unexpected UNTAR reply on batch {batch_num}: {resp}")
+                    sync_rc, sync_out = run_until_exit(sock, "SYNC")
+                    if sync_rc != 0:
+                        raise ConnectionError(f"Device SYNC failed after batch {batch_num}: {sync_out}")
 
                     cur_pos = f.tell()
-                    ckpt.write_text(f"{cur_pos}\n")
+                    if expected_sig is not None:
+                        ckpt.write_text(f"{cur_pos} {expected_sig}\n")
                     print(
                         f"  [batch {batch_num} synced @ {cur_pos / (1024*1024):.1f} / {total_size / (1024*1024):.1f} MiB, {batch_entries} entries] {resp}",
                         flush=True,
                     )
 
-            run_until_exit(sock, f"UMOUNT {args.mnt}")
-            if ckpt.exists():
-                ckpt.unlink()
+                um_rc, um_out = run_until_exit(sock, f"UMOUNT {args.mnt}")
+                if um_rc != 0:
+                    raise ConnectionError(f"Device UMOUNT failed for {args.mnt}: {um_out}")
+                if expected_sig is not None and ckpt.exists():
+                    ckpt.unlink()
             elapsed = time.monotonic() - overall_t0
             print(f"DONE: {tar_path.name} -> {args.target_dev} in {elapsed:.1f}s (auto-resets: {resets})", flush=True)
             return
         except (OSError, ConnectionError) as e:
+            err_line = _peek_daemon_err(sock)
+            if err_line:
+                raise SystemExit(f"Device aborted transfer: {err_line}")
             resets += 1
             print(f"  [usb drop #{resets}: {e}] auto-recovering...", flush=True)
             if sock:
