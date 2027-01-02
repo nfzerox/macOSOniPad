@@ -19,6 +19,13 @@
 // macOS controls the backlight of built-in Apple keyboards only. These keyboards have the same
 // controls (usage 0xff00/0x0f with features on page 0xff70), so a virtual device that macOS takes
 // for a built-in one offers them, and what macOS sets there is passed on to the keyboard.
+//
+// On iPadOS, HSTouchHIDService's EmbeddedTrackpadFirmwareManager sends a 9-byte Feature Report
+// (ID 0x9D) with host state (landscape orientation, coverClosed, displayOff) to Smart Connector
+// (Transport="AID") Magic Keyboard trackpads (usage 0x01/0x02). macOS's desktop TrackpadFirmwareManager
+// never sends 0x9D, leaving third-party A2261 Smart Connector clones in standby (LEDs/backlight off,
+// light-touch disabled, and physical clicks latching left-button down). Send 0x9D on attach, sleep/wake,
+// and cover open/close.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/hidsystem/IOHIDEventSystemClient.h>
@@ -40,6 +47,8 @@
 #define VENDOR_APPLE 0x05ac
 #define COVER_NOTIFICATION "com.macosonipad.cover-closed"     // from ipad_buttond
 #define MAX_REPORTS 4
+#define REPORT_HOST_STATE 0x9D
+#define ORIENT_LANDSCAPE 3
 
 struct kbd {
     IOHIDDeviceRef dev;
@@ -52,6 +61,11 @@ struct kbd {
     struct kbd *next;
 };
 
+struct aid_tp {
+    IOHIDDeviceRef dev;
+    struct aid_tp *next;
+};
+
 // Usage page << 32 | usage
 static const struct { int64_t from, to; } key_map[] = {
     { 0x700000000 | USAGE_KBD_POWER, 0x700000000 },     // state of the keyboard, not a key
@@ -62,6 +76,7 @@ static const struct { int64_t from, to; } key_map[] = {
 };
 static int asleep, covered;
 static struct kbd *kbds;
+static struct aid_tp *aid_tps;
 static io_connect_t pm_root;
 
 static void say(const char *what, long v) {
@@ -330,8 +345,50 @@ static void deliver(CFMutableArrayRef list, IOHIDElementRef e) {
     CFRelease(m); CFRelease(c);
 }
 
+static void set_tp_host_state(struct aid_tp *t) {
+    uint8_t flags = (uint8_t)((asleep ? 0x02 : 0x00) | (covered ? 0x01 : 0x00));
+    uint8_t rep[9] = { REPORT_HOST_STATE, ORIENT_LANDSCAPE, flags, ORIENT_LANDSCAPE, 0, 0, 0, 0, 0 };
+    IOReturn r = IOHIDDeviceSetReport(t->dev, kIOHIDReportTypeFeature, REPORT_HOST_STATE, rep, sizeof rep);
+    say("aid trackpad 0x9D host state set, result", r);
+}
+
+static void tp_removed(void *ctx, IOReturn res, void *sender) {
+    (void)res; (void)sender;
+    struct aid_tp *t = ctx;
+    say("aid trackpad removed", 0);
+    for (struct aid_tp **p = &aid_tps; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
+    CFRelease(t->dev);
+    free(t);
+}
+
+static int str_eq(IOHIDDeviceRef dev, CFStringRef key, CFStringRef expected) {
+    CFTypeRef v = IOHIDDeviceGetProperty(dev, key);
+    return v && CFGetTypeID(v) == CFStringGetTypeID() && CFStringCompare(v, expected, 0) == kCFCompareEqualTo;
+}
+
+static void match_aid_tp(IOHIDDeviceRef dev) {
+    if (!str_eq(dev, CFSTR(kIOHIDTransportKey), CFSTR("AID"))) return;
+    if (prop(dev, CFSTR(kIOHIDVendorIDKey)) != VENDOR_APPLE) return;
+    IOReturn r = IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone);
+    say("aid trackpad found, open", r);
+    if (r != kIOReturnSuccess) return;
+    struct aid_tp *t = calloc(1, sizeof *t);
+    if (!t) { IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone); return; }
+    t->dev = (IOHIDDeviceRef)CFRetain(dev);
+    t->next = aid_tps;
+    aid_tps = t;
+    IOHIDDeviceRegisterRemovalCallback(dev, tp_removed, t);
+    IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+    set_tp_host_state(t);
+}
+
 static void matched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
     (void)ctx; (void)res; (void)sender;
+    if (prop(dev, CFSTR(kIOHIDPrimaryUsagePageKey)) == kHIDPage_GenericDesktop &&
+        prop(dev, CFSTR(kIOHIDPrimaryUsageKey)) == kHIDUsage_GD_Mouse) {
+        match_aid_tp(dev);
+        return;
+    }
     if (prop(dev, CFSTR(kIOHIDVendorIDKey)) == VENDOR_APPLE) return;    // macOS knows these
     int page = kHIDPage_KeyboardOrKeypad, usage = USAGE_KBD_POWER;
     const void *keys[] = { CFSTR(kIOHIDElementUsagePageKey), CFSTR(kIOHIDElementUsageKey) };
@@ -387,6 +444,7 @@ static void on_system_power(void *ctx, io_service_t service, natural_t msg, void
     if (msg != kIOMessageSystemWillSleep && msg != kIOMessageSystemHasPoweredOn) return;
     asleep = msg == kIOMessageSystemWillSleep;
     for (struct kbd *k = kbds; k; k = k->next) set_backlight(k);
+    for (struct aid_tp *t = aid_tps; t; t = t->next) set_tp_host_state(t);
     if (asleep) IOAllowPowerChange(pm_root, (long)arg);
 }
 
@@ -398,16 +456,26 @@ static void cover_changed(int token) {
         k->tries = 0;
         if (k->mapped || k->map_tries >= MAX_MAP_TRIES) CFRunLoopTimerSetNextFireDate(k->timer, CFAbsoluteTimeGetCurrent());
     }
+    for (struct aid_tp *t = aid_tps; t; t = t->next) set_tp_host_state(t);
+}
+
+static CFDictionaryRef dev_match(int page, int usage, CFStringRef transport) {
+    CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    num(d, CFSTR(kIOHIDDeviceUsagePageKey), page);
+    num(d, CFSTR(kIOHIDDeviceUsageKey), usage);
+    if (transport) CFDictionarySetValue(d, CFSTR(kIOHIDTransportKey), transport);
+    return d;
 }
 
 int main(void) {
     IOHIDManagerRef mgr = IOHIDManagerCreate(NULL, kIOHIDOptionsTypeNone);
     if (!mgr) return 1;
-    int page = kHIDPage_GenericDesktop, usage = kHIDUsage_GD_Keyboard;
-    const void *keys[] = { CFSTR(kIOHIDDeviceUsagePageKey), CFSTR(kIOHIDDeviceUsageKey) };
-    const void *vals[] = { CFNumberCreate(NULL, kCFNumberIntType, &page), CFNumberCreate(NULL, kCFNumberIntType, &usage) };
-    CFDictionaryRef m = CFDictionaryCreate(NULL, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    IOHIDManagerSetDeviceMatching(mgr, m);
+    CFDictionaryRef m_kbd = dev_match(kHIDPage_GenericDesktop, kHIDUsage_GD_Keyboard, NULL);
+    CFDictionaryRef m_tp  = dev_match(kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse, CFSTR("AID"));
+    const void *matches[] = { m_kbd, m_tp };
+    CFArrayRef arr = CFArrayCreate(NULL, matches, 2, &kCFTypeArrayCallBacks);
+    IOHIDManagerSetDeviceMatchingMultiple(mgr, arr);
+    CFRelease(arr); CFRelease(m_kbd); CFRelease(m_tp);
     IOHIDManagerRegisterDeviceMatchingCallback(mgr, matched, NULL);
     IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
     IONotificationPortRef port = NULL;
