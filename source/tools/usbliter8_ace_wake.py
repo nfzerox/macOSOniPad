@@ -163,7 +163,7 @@ def wanted() -> bool:
         die(f"MACOSONIPAD_ACE_WAKE={mode}: use auto, 1 or 0")
     sys.path.insert(0, str(ROOT))
     from patcher.boards import get_board
-    return get_board(os.environ.get("BOARD") or "j417").soc == "A12X"
+    return get_board(os.environ.get("BOARD") or "j417").soc in ("A12X", "A12Z")
 
 
 def parse_header(path: Path) -> bytes:
