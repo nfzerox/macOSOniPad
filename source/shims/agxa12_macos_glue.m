@@ -657,6 +657,32 @@ static uint64_t agx_a12_ret_u64_zero(id self, SEL _cmd) {
     return 0;
 }
 
+static uint64_t agx_a12_ret_u64_one(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return 1;
+}
+
+/*
+ * Apple A12/A12X/A12Z (Apple5) hardware only supports MTLArgumentBuffersTier1 (0),
+ * whereas arm64 macOS apps that assume M1+ (Apple7) as a baseline can hard-fail at
+ * startup when argumentBuffersSupport != MTLArgumentBuffersTier2 (1), even if their
+ * core UI / Workbench paths do not need Tier 2. Never spoof globally (apps with Tier 1
+ * fallbacks would hit A12's 16-sampler indirect argument buffer limit); only enable
+ * for verified apps without a fallback or via AGX_FORCE_ARGBUF_TIER2=1 (=0 to disable).
+ */
+static bool agx_should_force_argbuf_tier2(void) {
+    const char *env = getenv("AGX_FORCE_ARGBUF_TIER2");
+    if (env && env[0] != '\0') {
+        return strcmp(env, "0") != 0;
+    }
+    const char *prog = getprogname();
+    if (prog && strcmp(prog, "Blender") == 0) {
+        return true;
+    }
+    return false;
+}
+
 static uint64_t agx_a12_timestamp_freq(id self, SEL _cmd) {
     (void)self;
     (void)_cmd;
@@ -889,6 +915,18 @@ static void agx_patch_family_class(const char *name, int fam) {
      */
     class_replaceMethod(cls, sel_registerName("isFramebufferReadSupported"),
                         (IMP)agx_a12_ret_yes, "B16@0:8");
+
+    if (fam == 0 && agx_should_force_argbuf_tier2()) {
+        SEL argbuf_sel = sel_registerName("argumentBuffersSupport");
+        class_replaceMethod(cls, argbuf_sel, (IMP)agx_a12_ret_u64_one, "Q16@0:8");
+        static const char *const a12_subclasses[] = { "AGXA12Device", "AGXA12XDevice" };
+        for (size_t i = 0; i < sizeof(a12_subclasses) / sizeof(a12_subclasses[0]); i++) {
+            Class sub = objc_getClass(a12_subclasses[i]);
+            if (sub) {
+                class_replaceMethod(sub, argbuf_sel, (IMP)agx_a12_ret_u64_one, "Q16@0:8");
+            }
+        }
+    }
 
     /*
      * Keep supportsBCTextureCompression / isBCTextureCompressionSupported = NO so apps
