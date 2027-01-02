@@ -795,6 +795,20 @@ static void decode_bc6h_block(const uint8_t *blk, uint16_t out[16][4], bool is_s
  * Region-level BC1..BC7 dispatcher
  * ============================================================================ */
 
+/* Keep full block rows constant-sized so the compiler can inline the copies.
+ * Only the right edge of a partial block needs a variable byte count. */
+static inline void store_bc_block(uint8_t *dst, size_t stride, const void *pixels,
+                                  size_t rows, size_t cols, size_t bpp) {
+    const uint8_t *src = pixels;
+    if (cols == 4) {
+        for (size_t r = 0; r < rows; ++r)
+            memcpy(dst + r * stride, src + r * 4 * bpp, 4 * bpp);
+    } else {
+        for (size_t r = 0; r < rows; ++r)
+            memcpy(dst + r * stride, src + r * 4 * bpp, cols * bpp);
+    }
+}
+
 bool agx_bc_decode_region(uint64_t bc_fmt,
                           const uint8_t *src,
                           size_t src_bpr,
@@ -837,43 +851,38 @@ bool agx_bc_decode_region(uint64_t bc_fmt,
                     case AGX_PF_BC1_RGBA_sRGB: {
                         uint8_t px[16][4];
                         decode_bc1_color(blk, px, true);
-                        for (size_t r = 0; r < rows; r++) {
-                            memcpy(dst_slice + (py0 + r) * dst_bpr + px0 * 4u, px[r * 4u], cols * 4u);
-                        }
+                        store_bc_block(dst_slice + py0 * dst_bpr + px0 * sizeof(px[0]),
+                                       dst_bpr, px, rows, cols, sizeof(px[0]));
                         break;
                     }
                     case AGX_PF_BC2_RGBA:
                     case AGX_PF_BC2_RGBA_sRGB: {
                         uint8_t px[16][4];
                         decode_bc2_block(blk, px);
-                        for (size_t r = 0; r < rows; r++) {
-                            memcpy(dst_slice + (py0 + r) * dst_bpr + px0 * 4u, px[r * 4u], cols * 4u);
-                        }
+                        store_bc_block(dst_slice + py0 * dst_bpr + px0 * sizeof(px[0]),
+                                       dst_bpr, px, rows, cols, sizeof(px[0]));
                         break;
                     }
                     case AGX_PF_BC3_RGBA:
                     case AGX_PF_BC3_RGBA_sRGB: {
                         uint8_t px[16][4];
                         decode_bc3_block(blk, px);
-                        for (size_t r = 0; r < rows; r++) {
-                            memcpy(dst_slice + (py0 + r) * dst_bpr + px0 * 4u, px[r * 4u], cols * 4u);
-                        }
+                        store_bc_block(dst_slice + py0 * dst_bpr + px0 * sizeof(px[0]),
+                                       dst_bpr, px, rows, cols, sizeof(px[0]));
                         break;
                     }
                     case AGX_PF_BC4_RUnorm: {
                         uint8_t px[16];
                         decode_bc4_unorm_block(blk, px);
-                        for (size_t r = 0; r < rows; r++) {
-                            memcpy(dst_slice + (py0 + r) * dst_bpr + px0, &px[r * 4u], cols);
-                        }
+                        store_bc_block(dst_slice + py0 * dst_bpr + px0 * sizeof(px[0]),
+                                       dst_bpr, px, rows, cols, sizeof(px[0]));
                         break;
                     }
                     case AGX_PF_BC4_RSnorm: {
                         int8_t px[16];
                         decode_bc4_snorm_block(blk, px);
-                        for (size_t r = 0; r < rows; r++) {
-                            memcpy(dst_slice + (py0 + r) * dst_bpr + px0, &px[r * 4u], cols);
-                        }
+                        store_bc_block(dst_slice + py0 * dst_bpr + px0 * sizeof(px[0]),
+                                       dst_bpr, px, rows, cols, sizeof(px[0]));
                         break;
                     }
                     case AGX_PF_BC5_RGUnorm: {
@@ -881,9 +890,8 @@ bool agx_bc_decode_region(uint64_t bc_fmt,
                         decode_bc4_unorm_block(blk, r_ch);
                         decode_bc4_unorm_block(blk + 8, g_ch);
                         for (int i = 0; i < 16; i++) { px[i][0] = r_ch[i]; px[i][1] = g_ch[i]; }
-                        for (size_t r = 0; r < rows; r++) {
-                            memcpy(dst_slice + (py0 + r) * dst_bpr + px0 * 2u, px[r * 4u], cols * 2u);
-                        }
+                        store_bc_block(dst_slice + py0 * dst_bpr + px0 * sizeof(px[0]),
+                                       dst_bpr, px, rows, cols, sizeof(px[0]));
                         break;
                     }
                     case AGX_PF_BC5_RGSnorm: {
@@ -891,27 +899,24 @@ bool agx_bc_decode_region(uint64_t bc_fmt,
                         decode_bc4_snorm_block(blk, r_ch);
                         decode_bc4_snorm_block(blk + 8, g_ch);
                         for (int i = 0; i < 16; i++) { px[i][0] = r_ch[i]; px[i][1] = g_ch[i]; }
-                        for (size_t r = 0; r < rows; r++) {
-                            memcpy(dst_slice + (py0 + r) * dst_bpr + px0 * 2u, px[r * 4u], cols * 2u);
-                        }
+                        store_bc_block(dst_slice + py0 * dst_bpr + px0 * sizeof(px[0]),
+                                       dst_bpr, px, rows, cols, sizeof(px[0]));
                         break;
                     }
                     case AGX_PF_BC6H_RGBFloat:
                     case AGX_PF_BC6H_RGBUfloat: {
                         uint16_t px[16][4];
                         decode_bc6h_block(blk, px, bc_fmt == AGX_PF_BC6H_RGBFloat);
-                        for (size_t r = 0; r < rows; r++) {
-                            memcpy(dst_slice + (py0 + r) * dst_bpr + px0 * 8u, px[r * 4u], cols * 8u);
-                        }
+                        store_bc_block(dst_slice + py0 * dst_bpr + px0 * sizeof(px[0]),
+                                       dst_bpr, px, rows, cols, sizeof(px[0]));
                         break;
                     }
                     case AGX_PF_BC7_RGBAUnorm:
                     case AGX_PF_BC7_RGBAUnorm_sRGB: {
                         uint8_t px[16][4];
                         decode_bc7_block(blk, px);
-                        for (size_t r = 0; r < rows; r++) {
-                            memcpy(dst_slice + (py0 + r) * dst_bpr + px0 * 4u, px[r * 4u], cols * 4u);
-                        }
+                        store_bc_block(dst_slice + py0 * dst_bpr + px0 * sizeof(px[0]),
+                                       dst_bpr, px, rows, cols, sizeof(px[0]));
                         break;
                     }
                     default:
